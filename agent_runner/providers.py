@@ -1001,7 +1001,11 @@ class CodexProvider(Provider):
                      "-c", "features.image_generation=true",
                      "-c", f"mcp_servers.orchestrator.url={json.dumps(spec.mcp_url)}",
                      "-c", f'mcp_servers.orchestrator.bearer_token_env_var="{self.MCP_TOKEN_ENV}"',
-                     "-c", 'mcp_servers.orchestrator.default_tools_approval_mode="approve"']
+                     "-c", 'mcp_servers.orchestrator.default_tools_approval_mode="approve"',
+                     # Some orchestrator tools wait for the person's Allow /
+                     # Deny (runner request_approval, up to 10 min); Codex's
+                     # default 60 s would cut them off.
+                     "-c", "mcp_servers.orchestrator.tool_timeout_sec=900"]
         else:
             # Dev chat: the same PreToolUse gate as Claude's (edit_lock). Codex's
             # hook payload is read as Claude's (`tool_name`/`tool_input`); NOT yet

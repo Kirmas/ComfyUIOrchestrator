@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { AgentChat } from "./components/AgentChat";
 import { AgentDock } from "./components/AgentDock";
 import { OPEN_AGENT_EVENT } from "./agentNav";
+import { OPEN_NODE_EVENT, useNodeFocus, type PlaceKind } from "./nodeNav";
+import { storeNavStack, useProjectStore } from "./state/projectStore";
 import { ApiError, getApiToken } from "./api/client";
-import { designDocApi, projectsApi, scenesApi } from "./api/endpoints";
+import { dashboardsApi, designDocApi, nodesApi, projectsApi, scenesApi } from "./api/endpoints";
 import type { DesignDocSummary, Project } from "./types";
 import { Board } from "./components/Board";
 import { ConnectionBar } from "./components/ConnectionBar";
@@ -89,6 +91,42 @@ export default function App() {
     window.addEventListener(OPEN_AGENT_EVENT, open);
     return () => window.removeEventListener(OPEN_AGENT_EVENT, open);
     // goTo only touches state setters and localStorage, so the first one is good for the app's lifetime.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // A link to a grid cell was clicked in a chat (nodeNav.ts): open its project
+  // and dashboard, then ask Grid to scroll to it.
+  useEffect(() => {
+    const open = async (ev: Event) => {
+      const { kind, id } = (ev as CustomEvent<{ kind: PlaceKind; id: string }>).detail;
+      try {
+        let loc: { project_id: string; dashboard_id: string | null; name: string };
+        if (kind === "node") {
+          const l = await nodesApi.location(id);
+          loc = { project_id: l.project_id, dashboard_id: l.dashboard_id, name: l.dashboard_name ?? "" };
+        } else if (kind === "dashboard") {
+          const d = await dashboardsApi.get(id);
+          loc = { project_id: d.project_id, dashboard_id: d.id, name: d.name };
+        } else {
+          loc = { project_id: id, dashboard_id: null, name: "" };
+        }
+        // A Grid that mounts next restores this trail itself ...
+        storeNavStack(
+          loc.project_id,
+          loc.dashboard_id ? [{ dashboardId: null, name: "" }, { dashboardId: loc.dashboard_id, name: loc.name }] : [{ dashboardId: null, name: "" }],
+        );
+        // ... one already showing this project has to be moved by hand.
+        const st = useProjectStore.getState();
+        if (st.projectId === loc.project_id && st.dashboardId !== loc.dashboard_id) await st.openScope(loc.dashboard_id, loc.name);
+        selectProject(loc.project_id);
+        goTo("grid");
+        if (kind === "node") useNodeFocus.getState().request(id);
+      } catch {
+        alert(t("agent.nodeLinkMissing"));
+      }
+    };
+    window.addEventListener(OPEN_NODE_EVENT, open);
+    return () => window.removeEventListener(OPEN_NODE_EVENT, open);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

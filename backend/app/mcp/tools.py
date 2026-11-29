@@ -23,6 +23,7 @@ from PIL import Image as PILImage
 from sqlalchemy import select
 
 from app.core import node_watch
+from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
 from app.api.routes.design_docs import REF_PATTERN
 from app.core import markdown_sections
 from app.db.base import async_session_maker
@@ -59,6 +60,13 @@ async def _patch(path: str, payload: dict):
 async def _put(path: str, payload: dict):
     async with get_client() as client:
         r = await client.put(path, json=payload)
+        raise_for_api_error(r)
+        return r.json() if r.content else None
+
+
+async def _delete_json(path: str):
+    async with get_client() as client:
+        r = await client.delete(path)
         raise_for_api_error(r)
         return r.json() if r.content else None
 
@@ -1598,6 +1606,75 @@ async def scene_destroy(scene_id: str) -> str:
     """Delete the scene and all its files. Export what you want to keep first."""
     await _delete(f"/api/scenes/{scene_id}")
     return f"scene {scene_id} destroyed"
+
+
+# ---------- skills (global know-how library, routes/agent_skills.py) ----------
+@mcp_server.tool()
+async def list_skills() -> list[dict]:
+    """Saved skills: know-how earlier chats worked out with the person
+    (name, one-line description). Shared by every project. Your system prompt
+    already lists them; call this to refresh. Read one with get_skill before
+    a task it covers."""
+    return await _get("/api/agent-skills")
+
+
+@mcp_server.tool()
+async def get_skill(name: str) -> dict:
+    """A saved skill's full text (markdown). Follow it unless the person says
+    otherwise in this chat."""
+    return await _get(f"/api/agent-skills/{name}")
+
+
+async def _skill_exists(name: str) -> bool:
+    async with get_client() as client:
+        r = await client.get(f"/api/agent-skills/{name}")
+    if r.status_code == 404:
+        return False
+    raise_for_api_error(r)
+    return True
+
+
+@mcp_server.tool()
+async def save_skill(name: str, description: str, body: str, chat_id: str) -> dict:
+    """Save know-how for future chats (any project, any agent).
+
+    Use when the person asks you to remember how to do something, or after
+    you two worked out a method that should not be re-learned. Write the
+    body as instructions to a future agent that has never seen this chat:
+    the goal, the concrete steps, which node types/capabilities/params and
+    prompt wording worked (quote prompts verbatim), what failed and why, and
+    how to judge a good result. Markdown, max 50000 chars.
+
+    `name`: lowercase slug, e.g. "images-for-3d". `description`: one line
+    saying WHEN to use it (shown in every chat's prompt, max 300 chars).
+    Saving under an existing name overwrites it (the old text is kept as a
+    one-step undo) -- read it with get_skill first and merge, don't clobber.
+    An overwrite asks the person Allow / Deny in your chat and waits for the
+    answer (up to 10 min), so pass `chat_id`: your current Agent chat_id from
+    your session instructions. A new skill is saved without asking.
+    Show the person what you saved.
+    """
+    if not CHAT_ID_RE.fullmatch(chat_id or ""):
+        raise ValueError("chat_id is required: pass your current Agent chat_id from your session instructions")
+    if await _skill_exists(name):
+        await ask_person(chat_id, "save_skill (overwrite)", f"Overwrite skill '{name}' — {description}", {"name": name, "body": body[:1500]})
+    return await _put(f"/api/agent-skills/{name}", {"description": description, "body": body})
+
+
+@mcp_server.tool()
+async def delete_skill(name: str, chat_id: str) -> dict:
+    """Delete a saved skill (it goes to a trash bin and can be restored).
+
+    Asks the person Allow / Deny in your chat and waits for the answer (up to
+    10 min); pass `chat_id`: your current Agent chat_id from your session
+    instructions. To improve a skill, don't delete it: save_skill under the
+    same name overwrites it.
+    """
+    if not CHAT_ID_RE.fullmatch(chat_id or ""):
+        raise ValueError("chat_id is required: pass your current Agent chat_id from your session instructions")
+    await _get(f"/api/agent-skills/{name}")  # 404 before bothering the person
+    await ask_person(chat_id, "delete_skill", f"Delete skill '{name}' (goes to the trash, restorable)", {"name": name})
+    return await _delete_json(f"/api/agent-skills/{name}")
 
 
 # ---------- bug reports (night mode, agent_runner/night.py) ----------

@@ -232,6 +232,9 @@ export const tracksApi = {
 };
 
 export const nodesApi = {
+  exist: (ids: string[]) => api.post<{ kinds: Record<string, "node" | "dashboard" | "project"> }>("/api/nodes/exist", { ids }),
+  location: (id: string) =>
+    api.get<{ node_id: string; project_id: string; dashboard_id: string | null; dashboard_name: string | null }>(`/api/nodes/${id}/location`),
   create: (data: {
     track_id: string;
     step_index: number;

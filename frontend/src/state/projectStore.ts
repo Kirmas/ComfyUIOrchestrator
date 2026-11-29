@@ -45,7 +45,7 @@ function readStoredNavStack(projectId: string): NavEntry[] | null {
   }
 }
 
-function storeNavStack(projectId: string, navStack: NavEntry[]) {
+export function storeNavStack(projectId: string, navStack: NavEntry[]) {
   try {
     localStorage.setItem(NAV_STACK_KEY_PREFIX + projectId, JSON.stringify(navStack));
   } catch {
@@ -90,6 +90,8 @@ interface ProjectState {
   restoreProject: (projectId: string) => Promise<void>;
   enterDashboard: (dashboardId: string, name: string) => Promise<void>;
   leaveDashboard: (toIndex: number) => Promise<void>;
+  // Jump straight to a scope (a link to a node inside a sub-dashboard).
+  openScope: (dashboardId: string | null, name: string) => Promise<void>;
   reloadTracks: (projectId: string) => Promise<void>;
   reloadLayout: (projectId: string) => Promise<void>;
   reloadAnnotations: (projectId: string) => Promise<void>;
@@ -215,6 +217,15 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (!projectId) return;
     await get().loadProject(projectId, dashboardId);
     const next = [...navStack, { dashboardId, name }];
+    set({ navStack: next });
+    storeNavStack(projectId, next);
+  },
+
+  openScope: async (dashboardId: string | null, name: string) => {
+    const { projectId } = get();
+    if (!projectId) return;
+    await get().loadProject(projectId, dashboardId);
+    const next = dashboardId === null ? [{ dashboardId: null, name: "" }] : [{ dashboardId: null, name: "" }, { dashboardId, name }];
     set({ navStack: next });
     storeNavStack(projectId, next);
   },

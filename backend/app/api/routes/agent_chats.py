@@ -137,6 +137,39 @@ async def _call(method: str, path: str, **kwargs) -> Response:
     return Response(content=res.content, status_code=res.status_code, media_type=res.headers.get("content-type"))
 
 
+CHAT_ID_RE = re.compile(r"[0-9a-f]{12}|[0-9a-fA-F-]{36}")
+
+
+async def ask_person(chat_id: str, tool: str, description: str, details: dict | None = None) -> None:
+    """Put an Allow / Deny card in the calling agent's chat (runner
+    request_approval) and wait for the person. Returns only on Allow; any
+    other outcome raises with a message meant for the agent. Python-only on
+    purpose: no REST route, so the only way an agent gets an "allow" is the
+    person clicking it."""
+    if not CHAT_ID_RE.fullmatch(chat_id or ""):
+        raise HTTPException(400, "chat_id is required: pass your current Agent chat_id from your session instructions")
+    settings = get_settings()
+    try:
+        async with httpx.AsyncClient(
+            base_url=settings.agent_runner_url,
+            headers={"Authorization": f"Bearer {settings.api_token}"},
+            timeout=httpx.Timeout(10.0, read=None),
+        ) as client:
+            res = await client.post(f"/chats/{chat_id}/approvals", json={"tool": tool, "description": description, "input": details or {}})
+    except httpx.TransportError as exc:
+        raise HTTPException(503, f"Can't ask the person: agent runner not reachable ({exc.__class__.__name__})")
+    if res.status_code != 200:
+        raise HTTPException(res.status_code, (res.json().get("detail") if res.content else None) or "Can't ask the person")
+    decision = res.json().get("decision")
+    if decision == "allow":
+        return
+    raise HTTPException(403, {
+        "deny": "The person denied this. Don't retry; ask them what they want instead.",
+        "timeout": "The person didn't answer within 10 minutes. Nothing was changed.",
+        "cancelled": "The chat was stopped. Nothing was changed.",
+    }.get(decision, f"Not approved ({decision}). Nothing was changed."))
+
+
 @router.get("")
 async def list_chats(project_id: uuid.UUID | None = None):
     return await _call("GET", "/chats", params={"project_id": str(project_id)} if project_id else None)

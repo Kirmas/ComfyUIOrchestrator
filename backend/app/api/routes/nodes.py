@@ -744,6 +744,43 @@ async def create_node(payload: NodeCreate, request: Request, db: AsyncSession = 
     return node
 
 
+@router.post("/exist")
+async def nodes_exist(payload: dict, db: AsyncSession = Depends(get_db)):
+    """What are these ids -- a grid node, a dashboard, a project? The chat uses
+    it to turn ids found in message text into links (an id there may as well be
+    an asset or a chat, which stay plain text). Returns {id: kind} for the known."""
+    ids: list[uuid.UUID] = []
+    for raw in (payload.get("ids") or [])[:200]:
+        try:
+            ids.append(uuid.UUID(str(raw)))
+        except ValueError:
+            pass
+    kinds: dict[str, str] = {}
+    if ids:
+        for model, kind in ((Node, "node"), (Dashboard, "dashboard"), (Project, "project")):
+            rows = await db.execute(select(model.id).where(model.id.in_(ids)))
+            for r in rows.scalars():
+                kinds[str(r)] = kind
+    return {"kinds": kinds}
+
+
+@router.get("/{node_id}/location")
+async def get_node_location(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """Where a node lives -- project and grid scope -- so a link to it (from a
+    chat message) can open the right project/dashboard before scrolling to it."""
+    node = await db.get(Node, node_id)
+    if not node:
+        raise HTTPException(404, "Node not found")
+    track = await db.get(Track, node.track_id)
+    dashboard = await db.get(Dashboard, track.dashboard_id) if track.dashboard_id else None
+    return {
+        "node_id": str(node.id),
+        "project_id": str(track.project_id),
+        "dashboard_id": str(track.dashboard_id) if track.dashboard_id else None,
+        "dashboard_name": dashboard.name if dashboard else None,
+    }
+
+
 @router.get("/{node_id}", response_model=NodeRead)
 async def get_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     node = await db.get(Node, node_id)

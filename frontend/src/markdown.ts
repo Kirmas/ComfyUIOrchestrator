@@ -50,6 +50,10 @@ export interface MarkdownOptions {
    * so `#anchor` and `doc:<id>#anchor` links can land on a chapter. Off for
    * stickers: several notes on one board would repeat the same ids. */
   headingIds?: boolean;
+  /** `node:`/`dashboard:`/`project:<id>` links become clickable links
+   * to that cell / grid / project (data-place + data-id; the page does the navigating -- AgentChat.tsx). Off by
+   * default: elsewhere they are resolved through `refs`. */
+  nodeLinks?: boolean;
 }
 
 /** GitHub's heading slug, so anchors written for a repo keep working here:
@@ -158,6 +162,10 @@ function inline(text: string, opts: MarkdownOptions): string {
     .replace(/(^|[\s(,;:])(#[0-9a-fA-F]{6})(?![0-9a-zA-Z_])/g, (_m, lead: string, hex: string) => lead + hold(colorChip(hex)))
     .replace(/(!?)\[([^\]]*)\]\(([^)\s]+)\)/g, (m, bang: string, label: string, target: string) => {
       const shown = emphasis(label);
+      const place = opts.nodeLinks && !bang ? /^(node|dashboard|project):([0-9a-fA-F-]{36})$/.exec(target) : null;
+      if (place) {
+        return hold(`<a class="doc-link node-link" href="#" data-place="${place[1]}" data-id="${place[2]}">${shown || "↗"}</a>`);
+      }
       if (REF_TARGET.test(target)) {
         const ref = opts.refs?.[target];
         if (!ref) return hold(`<span class="doc-ref pending">${shown || "…"}</span>`);

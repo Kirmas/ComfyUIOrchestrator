@@ -1,9 +1,10 @@
 import { LAST_AGENT_CHAT_KEY } from "../agentNav";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { agentChatsApi } from "../api/endpoints";
+import { agentChatsApi, nodesApi } from "../api/endpoints";
 import { useT } from "../i18n";
 import type { TKey } from "../locales/en";
 import { renderMarkdown } from "../markdown";
+import { openPlace, type PlaceKind } from "../nodeNav";
 import { AgentProviderIcon } from "./AgentProviderIcon";
 import { NightPanel } from "./NightPanel";
 import type {
@@ -454,6 +455,46 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
 }
 
 /** "in 2 h 2 min" / "in 3 d 4 h" until an epoch-seconds moment. */
+const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+// id -> is it a grid node? (an id in a message may as well be an asset or a chat)
+const nodeIdCache = new Map<string, PlaceKind | null>();
+
+/** Ids in message text that are grid nodes, looked up once each. The agent
+ * writes plain ids; the chat turns the ones that are nodes into links. */
+function useKnownNodeIds(texts: string[]): (id: string) => PlaceKind | null {
+  const [, bump] = useState(0);
+  const key = texts.join("\n");
+  useEffect(() => {
+    const fresh = [...new Set(key.match(UUID_RE) ?? [])].map((i) => i.toLowerCase()).filter((i) => !nodeIdCache.has(i));
+    if (!fresh.length) return;
+    fresh.forEach((i) => nodeIdCache.set(i, null));
+    nodesApi
+      .exist(fresh)
+      .then((r) => {
+        Object.entries(r.kinds).forEach(([i, k]) => nodeIdCache.set(i.toLowerCase(), k));
+        bump((n) => n + 1);
+      })
+      .catch(() => fresh.forEach((i) => nodeIdCache.delete(i)));
+  }, [key]);
+  return (id) => nodeIdCache.get(id.toLowerCase()) ?? null;
+}
+
+/** Plain (or `backticked`) node ids -> markdown links the renderer makes clickable. */
+function linkNodeIds(text: string, kindOf: (id: string) => PlaceKind | null): string {
+  return text.replace(/(`?)(?<![:\/\w-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![\w-])\1/gi, (m, _t, id: string) => {
+    const kind = kindOf(id);
+    return kind ? `[${id.slice(0, 8)}](${kind}:${id})` : m;
+  });
+}
+
+/** Click on a rendered `node:<id>` link in a message: open that grid cell. */
+function onNodeLinkClick(ev: React.MouseEvent) {
+  const a = (ev.target as HTMLElement).closest<HTMLElement>("a[data-place]");
+  if (!a?.dataset.place || !a.dataset.id) return;
+  ev.preventDefault();
+  openPlace(a.dataset.place as PlaceKind, a.dataset.id);
+}
+
 function untilText(t: ReturnType<typeof useT>, epochSeconds: number): string {
   const minutes = Math.max(0, Math.round((epochSeconds * 1000 - Date.now()) / 60000));
   if (minutes < 60) return t("agent.limits.inMin", { m: minutes });
@@ -1146,6 +1187,7 @@ export function ChatView({
 }) {
   const t = useT();
   const { events, connected } = useChatEvents(chat.id);
+  const isNodeId = useKnownNodeIds(events.flatMap((e) => (e.type === "text" || e.type === "user" ? [e.text] : [])));
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [fileAttachments, setFileAttachments] = useState<FileAttachment[]>([]);
@@ -1652,7 +1694,13 @@ export function ChatView({
                   {e.files?.map((f, i) => (
                     <div key={i} className="agent-file-chip">📎 {f.name} · {formatSize(f.size)}</div>
                   ))}
-                  {e.text}
+                  {linkNodeIds(e.text, isNodeId) !== e.text ? (
+                    // Service messages ("[orchestrator] Node ... finished") carry
+                    // a node:<id> link; renderMarkdown escapes before it formats.
+                    <div onClick={onNodeLinkClick} dangerouslySetInnerHTML={{ __html: renderMarkdown(linkNodeIds(e.text, isNodeId), { nodeLinks: true }) }} />
+                  ) : (
+                    e.text
+                  )}
                 </div>
               );
             case "media":
@@ -1682,7 +1730,8 @@ export function ChatView({
                 <div key={e.seq} className="agent-msg agent-msg-assistant">
                   <div
                     // renderMarkdown escapes before it formats (see markdown.ts).
-                    dangerouslySetInnerHTML={{ __html: renderMarkdown(e.text) }}
+                    dangerouslySetInnerHTML={{ __html: renderMarkdown(linkNodeIds(e.text, isNodeId), { nodeLinks: true }) }}
+                    onClick={onNodeLinkClick}
                   />
                   <div className="agent-msg-actions">
                     <button

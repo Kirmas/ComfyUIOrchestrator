@@ -4707,3 +4707,9 @@ button.scene-danger { color: var(--danger); border-color: var(--danger); }
 .agent-queue-item { display: flex; align-items: center; gap: 6px; opacity: 0.85; font-size: 13px; }
 .agent-queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-queue-item button { flex: none; }
+
+.node-cell-flash { animation: node-cell-flash 0.5s ease-in-out 5; }
+@keyframes node-cell-flash {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  50% { box-shadow: 0 0 0 4px var(--accent); }
+}

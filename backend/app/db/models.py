@@ -837,3 +837,24 @@ class BridgeDevice(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgentSkill(Base):
+    """Know-how an agent worked out with the person in one chat, kept for
+    every later chat (routes/agent_skills.py, MCP save_skill/get_skill). Global,
+    not per project -- the person's call: "how to make images for 3D" is useful
+    everywhere. The runner lists name + description in every project chat's
+    system prompt; the agent reads the body itself when a task matches.
+    `previous_body` is a one-step undo for an overwrite; deleting only sets
+    `deleted_at` (a trash bin, restorable), since an agent may delete."""
+
+    __tablename__ = "agent_skills"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    name: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    description: Mapped[str] = mapped_column(String(300), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    previous_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

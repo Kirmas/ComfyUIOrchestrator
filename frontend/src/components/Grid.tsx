@@ -1,3 +1,4 @@
+import { useNodeFocus } from "../nodeNav";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { annotationsApi, assetsApi, backendsApi, capabilitiesApi, dashboardsApi, nodeTemplatesApi, nodesApi, projectsApi, tracksApi } from "../api/endpoints";
 import { useProjectWs } from "../api/useProjectWs";
@@ -261,6 +262,24 @@ export function Grid({ projectId }: { projectId: string }) {
   const structuralOpRef = useRef(false);
 
   const reloadProject = () => projectsApi.get(projectId).then(setProject);
+
+  // A link to this cell was clicked somewhere else (nodeNav.ts): once the cell
+  // is drawn, bring it to the middle of the view and flash it. Gives up after
+  // 10 s so a link to a cell that never shows up can't linger.
+  const nodeFocus = useNodeFocus((s) => s.focus);
+  useEffect(() => {
+    if (!nodeFocus) return;
+    const el = cellRefs.get(nodeFocus.nodeId);
+    if (!el) {
+      const giveUp = setTimeout(() => useNodeFocus.getState().clear(), 10000);
+      return () => clearTimeout(giveUp);
+    }
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+    el.classList.add("node-cell-flash");
+    setTimeout(() => el.classList.remove("node-cell-flash"), 2500);
+    useNodeFocus.getState().clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nodeFocus, nodesById, tracks]);
 
   useEffect(() => {
     // Mounting fresh (initial load, F5, or switching projects) should land

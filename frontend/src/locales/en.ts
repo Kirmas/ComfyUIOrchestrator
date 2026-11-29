@@ -66,6 +66,7 @@ export const en = {
   "doc.linkDoc": "＋ Link to a doc",
   "doc.linkDocTitle": "Link to another design doc, or one of its chapters",
   "doc.linkWholeDoc": "The whole doc (no chapter)",
+  "agent.nodeLinkMissing": "That place no longer exists.",
   "doc.linkMissing": "That design doc no longer exists.",
   "doc.placeholder": "# Title\n\nMarkdown. ![caption](node:…) embeds a grid cell, ![caption](board:…) a sticker.",
   "doc.empty": "The design doc is empty. Press Edit to start writing.",

@@ -466,12 +466,37 @@ class ProjectProfile(Profile):
 
     def spec(self, chat):
         meta = chat.meta
+        prompt = PROJECT_PROMPT.format(project_name=meta["project_name"], project_id=meta["project_id"], chat_id=chat.id)
         return TurnSpec(
-            system_prompt=PROJECT_PROMPT.format(project_name=meta["project_name"], project_id=meta["project_id"], chat_id=chat.id),
+            system_prompt=prompt + skills_prompt(meta["mcp_url"], meta["mcp_token"]),
             isolated=True,
             mcp_url=meta["mcp_url"],
             mcp_token=meta["mcp_token"],
         )
+
+
+def skills_prompt(mcp_url: str, token: str) -> str:
+    """The global skills library (backend routes/agent_skills.py) as a prompt
+    section, read fresh every turn so a skill saved in one chat shows up in
+    the others. Best effort: if the API is down, the turn runs without it."""
+    base = mcp_url.split("/mcp")[0]
+    try:
+        req = UrlRequest(f"{base}/api/agent-skills", headers={"Authorization": f"Bearer {token}"})
+        with urlopen(req, timeout=3) as r:
+            skills = json.loads(r.read())
+    except (URLError, OSError, ValueError) as exc:
+        print(f"skills_prompt: {exc!r}", flush=True)
+        return ""
+    lines = [f"- {s['name']}: {s['description']}" for s in skills]
+    listing = "\n".join(lines) if lines else "(none saved yet)"
+    return (
+        "\nSaved skills (know-how from earlier chats, shared by all projects). "
+        "Before a task one of these covers, read it with get_skill and follow it. "
+        "When the person asks you to remember how to do something, or you two "
+        "worked out a method worth keeping, save it with save_skill; to improve "
+        "one, save_skill under the same name (overwrites). Overwriting or "
+        "delete_skill; both ask the person Allow / Deny themselves.\n" + listing + "\n"
+    )
 
 
 class DevProfile(Profile):
@@ -667,8 +692,10 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
         for task in asks:
             task.cancel()
         # A question nobody answered is moot once the process is gone.
-        for req_id in list(chat.pending):
+        for req_id, future in list(chat.pending.items()):
             await chat.emit({"type": "permission_decision", "request_id": req_id, "decision": "cancelled"})
+            if not future.done():
+                future.cancel()  # wakes request_approval, which waits on it
         chat.pending.clear()
 
     if chat.stop_requested:
@@ -1512,6 +1539,52 @@ async def answer_question(request: Request):
     return JSONResponse(public_meta(chat))
 
 
+APPROVAL_TIMEOUT_S = 600
+
+
+async def request_approval(request: Request):
+    """Allow / Deny card for an action an MCP tool wants the person's OK on
+    (delete_skill, overwriting a skill -- backend agent_chats.ask_person).
+    Provider-agnostic: it is the orchestrator asking, not the CLI, so it works
+    for Codex and Antigravity too. Blocks until the person decides; only while
+    the chat has a turn in flight (a card in an idle chat would be answered
+    into the void). Same card and decide route as a CLI permission request."""
+    chat = get_chat(request)
+    if not chat:
+        return JSONResponse({"detail": "Chat not found"}, status_code=404)
+    if chat.proc is None:
+        return JSONResponse({"detail": "This chat is not running a turn; pass your own current chat_id"}, status_code=409)
+    body = await request.json()
+    tool = str(body.get("tool") or "action")[:100]
+    description = str(body.get("description") or "")[:2000]
+    req_payload = {"tool_name": tool, "description": description, "input": body.get("input") or {}}
+    if PROFILES[chat.meta["kind"]].auto_decide(chat, req_payload):
+        return JSONResponse({"decision": "deny", "reason": "Nobody is available to answer (unattended turn)."})
+    req_id = f"mcp-{uuid.uuid4().hex[:8]}"
+    future = asyncio.get_running_loop().create_future()
+    chat.pending[req_id] = future
+    chat.turn_state.setdefault("permission_choices", {})[req_id] = ["allow", "deny"]
+    await chat.emit({
+        "type": "permission_request", "request_id": req_id, "tool": tool,
+        "description": description, "input": snippet(req_payload["input"]),
+        "allowed_decisions": ["allow", "deny"],
+    })
+    await chat.set_status("awaiting_approval")
+    try:
+        decision = await asyncio.wait_for(future, APPROVAL_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        decision = "timeout"
+    except asyncio.CancelledError:
+        return JSONResponse({"decision": "cancelled"})
+    finally:
+        chat.pending.pop(req_id, None)
+        chat.turn_state.get("permission_choices", {}).pop(req_id, None)
+    await chat.emit({"type": "permission_decision", "request_id": req_id, "decision": "deny" if decision == "timeout" else decision})
+    if not chat.pending and chat.proc is not None:
+        await chat.set_status("running")
+    return JSONResponse({"decision": decision})
+
+
 async def hook_pre_tool(request: Request):
     """Antigravity lifecycle hook IPC endpoint."""
     body = await request.json()
@@ -2284,6 +2357,7 @@ routes = [
     Route("/night/diff", night_diff, methods=["GET"]),
     Route("/night/{action}", night_finish, methods=["POST"]),
     Route("/chats/{chat_id}/permissions/{request_id}", decide, methods=["POST"]),
+    Route("/chats/{chat_id}/approvals", request_approval, methods=["POST"]),
     Route("/chats/{chat_id}/questions/{request_id}", answer_question, methods=["POST"]),
     Route("/chats/{chat_id}/handoff-targets", list_handoff_targets_route, methods=["GET"]),
     Route("/chats/{chat_id}/handoff", request_handoff_route, methods=["POST"]),

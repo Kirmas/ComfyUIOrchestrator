@@ -63,6 +63,7 @@ export const uk: Record<TKey, string> = {
   "doc.linkDoc": "＋ Посилання на діздок",
   "doc.linkDocTitle": "Посилання на інший діздок або на його главу",
   "doc.linkWholeDoc": "Увесь діздок (без глави)",
+  "agent.nodeLinkMissing": "Цього місця вже не існує.",
   "doc.linkMissing": "Цього діздоку вже не існує.",
   "doc.placeholder": "# Назва\n\nMarkdown. ![підпис](node:…) вставляє клітинку сітки, ![підпис](board:…) — стікер.",
   "doc.empty": "Діздок порожній. Натисни «Редагувати», щоб почати.",
