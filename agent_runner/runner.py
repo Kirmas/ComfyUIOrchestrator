@@ -60,6 +60,7 @@ from pathlib import Path
 import cli_updates
 import edit_lock
 import night as night_ops
+import soft_compact
 from night import NightState
 from providers import DATA_DIR, DEFAULT_PROVIDER, IMAGE_TYPES, PROVIDERS, SetupError, TurnSpec, limits, provider_of, snippet
 from handoff import HandoffConfig, build_first_message, carry_over, get_handoff_targets, limit_state, target_label
@@ -612,9 +613,45 @@ async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: s
         await provider_of(chat).answer_request(proc, req_id, request, answer)
 
 
+async def trim_chat(chat: Chat) -> Chat | None:
+    """Our own compact (soft_compact.py), by hand: open a NEW chat of the same
+    kind/provider/model carrying a text digest of this one, and mark this one
+    as trimmed (the person archives or deletes it). The old chat is not frozen:
+    its CLI session is simply too big to be worth sending to. None if there
+    was nothing to keep."""
+    digest = soft_compact.build_digest(chat.events_after(0))
+    if not digest:
+        return None
+    m = chat.meta
+    body = {k: m[k] for k in ("kind", "project_id", "project_name", "mcp_url", "mcp_token",
+                              "api_url", "api_token", "effort", "fast_mode", "orchestrator_mode",
+                              "permission_mode") if m.get(k) is not None}
+    body.update(provider=provider_of(chat).id, model=provider_of(chat).model_for(m),
+                title=f"{m.get('title') or 'Chat'} ⟳")
+    new_chat, err, _ = do_create_chat(body)
+    if not new_chat:
+        raise RuntimeError(f"Couldn't open the new chat: {err}")
+    new_chat.meta["seed_digest"] = digest
+    new_chat.meta["trimmed_from"] = {"chat_id": chat.id, "at": now()}
+    new_chat.save_meta()
+    chat.meta["trimmed_to"] = {"chat_id": new_chat.id, "at": now()}
+    chat.save_meta()
+    await chat.emit({"type": "text", "origin": "system", "text": f"Trimmed: the conversation continues in a new chat ({new_chat.id})."})
+    await new_chat.emit({"type": "text", "origin": "system",
+                         "text": f"Continued from \"{m.get('title') or chat.id}\": a text digest of it ({len(digest) // 1000 + 1} KB; "
+                                 "pictures and tool output dropped, older messages shortened) goes in front of your first message here."})
+    return new_chat
+
+
 async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     chat.stop_requested = False
     chat.turn_state = {}
+    seed = chat.meta.pop("seed_digest", None)
+    if seed:
+        chat.save_meta()
+        launch_text = f"{seed}\n\n--- Current message ---\n{text}"
+    else:
+        launch_text = text
     stderr_tail: list[str] = []
     asks: list[asyncio.Task] = []
     profile = PROFILES[chat.meta["kind"]]
@@ -627,7 +664,7 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     try:
         spec = profile.spec(chat)
         paths = [chat.attachments_dir / name for name in images]
-        launch = provider.launch(chat, spec, text, paths)
+        launch = provider.launch(chat, spec, launch_text, paths)
         proc = await asyncio.create_subprocess_exec(
             *launch.args,
             cwd=provider.cwd(chat, spec, profile.cwd(chat)),
@@ -1355,6 +1392,17 @@ async def post_message(request: Request):
         return JSONResponse({"detail": blocked}, status_code=409)
     if not chat.meta.get("title"):
         chat.meta["title"] = text.splitlines()[0][:80] if text else ("📎" if files else "🖼")
+    # Our own compact, by hand only: `/trim` opens a new chat with a digest.
+    # The CLI's own `/compact` stays as it is (it fails once the history is
+    # past the API's size limit -- that is what `/trim` is for).
+    if not busy and not images and not files and text == "/trim":
+        try:
+            new_chat = await trim_chat(chat)
+        except RuntimeError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        if not new_chat:
+            return JSONResponse({"detail": "Nothing to trim yet"}, status_code=409)
+        return JSONResponse(public_meta(new_chat), status_code=201)
     names = save_attachments(chat, images)
     saved = save_files(chat, files)
     if busy and text and not names and not saved and chat.meta.get("status") == "running" and chat.proc is not None:

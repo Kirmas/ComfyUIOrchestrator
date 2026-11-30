@@ -348,7 +348,7 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
       <span className="agent-chat-title">
         {c.origin === "agent" && <span title={t("agent.fromAgent")}>🤖 </span>}
         <AgentProviderIcon provider={c.provider} size={13} />{" "}
-        {c.title || t("agent.untitled")}
+        {c.trimmed_to ? "🗜 " : ""}{c.title || t("agent.untitled")}
       </span>
       {c.done && c.deletes_at != null && (
         <span className="agent-chat-ttl" title={t("agent.doneTtlHint")}>
@@ -1431,6 +1431,22 @@ export function ChatView({
     }
   };
 
+  // Our own compact: a new chat carrying a text digest; this one is marked.
+  const trim = async () => {
+    if (sending || running) return;
+    if (!confirm(t("agent.confirmTrim"))) return;
+    setSending(true);
+    try {
+      const next = await agentChatsApi.send(chat.id, "/trim", []);
+      onChanged();
+      if (onOpenChat) onOpenChat(next.id);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
   const lastResultEvent = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === "result") return events[i];
@@ -1923,6 +1939,16 @@ export function ChatView({
           ))}
         </div>
       )}
+      {chat.trimmed_to && (
+        <div className="agent-handoff-frozen-banner">
+          <span>🗜 {t("agent.trimmedBanner")}</span>
+          {onOpenChat && (
+            <button className="primary" onClick={() => onOpenChat(chat.trimmed_to!.chat_id)}>
+              {t("agent.handoff.open")}
+            </button>
+          )}
+        </div>
+      )}
       {chat.handed_off_to && (
         <div className="agent-handoff-frozen-banner">
           <span>
@@ -2063,23 +2089,34 @@ export function ChatView({
           rows={3}
         />
         <div className="agent-input-actions">
-          {chat.supports_compact && (
+          <div className="agent-compact-row">
+            {chat.supports_compact && (
+              <button
+                type="button"
+                className={cx("agent-compact-btn", compactPct >= 80 && "hot")}
+                style={compactStyle}
+                title={t("agent.compactHint", {
+                  used: formatTokens(contextTokens),
+                  total: formatTokens(contextWindow),
+                  pct: `${compactPct}%`,
+                })}
+                onClick={compact}
+                disabled={running || sending || isFrozen}
+              >
+                <span className="agent-compact-label">{t("agent.compact")}</span>
+                <span className="agent-compact-pct">{compactPct}%</span>
+              </button>
+            )}
             <button
               type="button"
-              className={cx("agent-compact-btn", compactPct >= 80 && "hot")}
-              style={compactStyle}
-              title={t("agent.compactHint", {
-                used: formatTokens(contextTokens),
-                total: formatTokens(contextWindow),
-                pct: `${compactPct}%`,
-              })}
-              onClick={compact}
+              className="agent-compact-btn"
+              title={t("agent.trimHint")}
+              onClick={trim}
               disabled={running || sending || isFrozen}
             >
-              <span className="agent-compact-label">{t("agent.compact")}</span>
-              <span className="agent-compact-pct">{compactPct}%</span>
+              <span className="agent-compact-label">🗜 {t("agent.trim")}</span>
             </button>
-          )}
+          </div>
           {running && (
             <button className="agent-stop" onClick={() => agentChatsApi.stop(chat.id).then(onChanged)}>
               {t("agent.stop")}

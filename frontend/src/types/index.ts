@@ -611,6 +611,9 @@ export interface AgentChat {
   // When the runner's sweeper will delete it (unix seconds); null if never.
   deletes_at?: number | null;
   // Handoff state (docs/agent-handoff/stage1-brief.md)
+  // Our own compact (/trim): this chat was continued in a new one / is the new one.
+  trimmed_to?: { chat_id: string; at: number };
+  trimmed_from?: { chat_id: string; at: number };
   handed_off_to?: {
     chat_id: string;
     target: string;

@@ -470,6 +470,8 @@ Antigravity via the existing hook bridge. Codex's `preToolUse` hook exists but i
 not wired (untested), so Codex takes the lease for the whole turn (`lease_mode`).
 Night mode's `lock` refuses changes outright.
 
+**Trim** (`agent_runner/soft_compact.py`, `runner.trim_chat`, the 🗜 button / `/trim`): a *manual* compact of our own. A CLI keeps the whole history, pictures as base64, and once a request passes the model API's limit (Gemini side: "message size ... exceeds 30.000MB") even the CLI's own `/compact` fails, since it must send that same history. `/trim` opens a **new** chat (same kind/provider/model/project) whose first turn gets a text digest from `events.jsonl` in front (pictures and tool output dropped, old messages shortened, recent ones near whole, shown assets kept by id) and marks the old one `trimmed_to` (banner + 🗜 in the list; not frozen, the person archives/deletes it). Never automatic, by the person's choice.
+
 **Agent dock** (`AgentDock.tsx`, `state/agentDock.ts`): the project chats
 are also reachable from the grid, board and design doc through a 💬 bubble
 (bottom sheet on a phone, side panel when wide). It reuses the tab's own

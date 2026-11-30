@@ -3202,6 +3202,16 @@ th, td {
   justify-content: center;
 }
 
+.agent-compact-row {
+  display: flex;
+  gap: 6px;
+}
+
+.agent-compact-row .agent-compact-btn {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .agent-compact-btn {
   position: relative;
   display: inline-flex;
