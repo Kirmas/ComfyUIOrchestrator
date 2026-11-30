@@ -1010,8 +1010,13 @@ class CodexProvider(Provider):
             # Dev chat: the same PreToolUse gate as Claude's (edit_lock). Codex's
             # hook payload is read as Claude's (`tool_name`/`tool_input`); NOT yet
             # verified against a live Codex (usage limit, 2026-11-27).
-            hook = {"matcher": "*", "hooks": [{"type": "command", "command": f"python3 {BRIDGE_SCRIPT}", "timeout": 30}]}
-            args += ["-c", f"hooks.PreToolUse=[{json.dumps(hook)}]"]
+            # `-c` values are TOML, not JSON: an inline table needs `key=value`,
+            # and anything unparseable is taken as a string, which Codex 0.172
+            # rejects at startup ("hooks: expected a sequence") -- the process
+            # exits at once and the chat reports "transport closed".
+            command = json.dumps(f"python3 {BRIDGE_SCRIPT}")
+            args += ["-c", 'hooks.PreToolUse=[{matcher="*",hooks=[{type="command",'
+                           f'command={command},timeout=30}}]}}]']
             env["COMFY_AGENT_RUNNER_IPC"] = f"http://127.0.0.1:{RUNNER_PORT}/hooks/pre-tool"
             env["COMFY_CHAT_ID"] = chat.id
         return Launch(args, env)

@@ -662,7 +662,9 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
         if (chat.turn_state.get("expects_result") and not chat.turn_state.get("result_received")
                 and not chat.turn_state.get("failed") and not chat.stop_requested):
             chat.turn_state["failed"] = True
-            await chat.emit({"type": "error", "text": "Agent transport closed before the turn completed."})
+            reason = "\n".join(s for s in stderr_tail if s)
+            await chat.emit({"type": "error", "text": "Agent transport closed before the turn completed."
+                             + (f"\n{reason}" if reason else f" (exit code {code})")})
     except SetupError as exc:
         await chat.emit({"type": "error", "text": str(exc)})
         await chat.set_status("error")
