@@ -210,6 +210,21 @@ async def write_agent_description(node_type_slug: str, description: str, source_
     )
 
 
+def _positional_inputs_only(inputs: list[dict] | None) -> list[dict]:
+    """An agent may reorder a node's slots (cell_index) but never pull in an
+    asset that does not sit in the cell before the node (explicit): it hides
+    the real wiring from the grid. Put the picture in the previous column."""
+    for entry in inputs or []:
+        if (entry or {}).get("type", "cell_index") != "cell_index":
+            raise ValueError(
+                "Only {\"type\":\"cell_index\",\"index\":N} inputs are allowed. "
+                "To feed an image, place it in a cell before the node "
+                "(an asset or a refasset in the previous column) and use its "
+                "row offset as the index."
+            )
+    return inputs or []
+
+
 @mcp_server.tool()
 async def create_node(
     track_id: str,
@@ -224,7 +239,8 @@ async def create_node(
     `inputs` (optional) binds the node's image slots, one entry per slot in
     order: {"type":"cell_index","index":N} reads the asset N rows below the
     node's own row in the previous column (0 = same row, the default for a
-    slot with no entry), or {"type":"explicit","output_id":<asset id>}.
+    slot with no entry). Only cell_index is accepted: the image must sit in
+    a cell before the node.
     See set_node_inputs.
 
     Each cell (track_id, step_index) holds at most one node. If a node already
@@ -243,7 +259,7 @@ async def create_node(
             "kind": kind,
             "node_type": node_type,
             "params": params or {},
-            "inputs": inputs or [],
+            "inputs": _positional_inputs_only(inputs),
         },
     )
 
@@ -269,10 +285,11 @@ async def set_node_inputs(node_id: str, inputs: list[dict]) -> dict:
       {"type": "cell_index", "index": N}  -- the asset in the previous column,
           N rows below this node's own row (slot 0 -> index 0, slot 1 -> 1 ...
           is the default; use e.g. [{"index":1},{"index":0}] to swap them);
-      {"type": "explicit", "output_id": "<asset id>"} -- one specific asset.
+    Only cell_index is accepted; "explicit" is rejected (place the image in
+    the previous column instead).
     Read the current value with get_node first so you keep the other slots.
     """
-    return await _patch(f"/api/nodes/{node_id}", {"inputs": inputs})
+    return await _patch(f"/api/nodes/{node_id}", {"inputs": _positional_inputs_only(inputs)})
 
 
 @mcp_server.tool()
