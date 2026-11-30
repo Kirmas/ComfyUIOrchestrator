@@ -79,6 +79,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // not JSON -- keep the raw text
     }
+    // A bare "Internal Server Error" in the client log says nothing about
+    // WHICH call failed -- name it for server errors.
+    if (res.status >= 500) message = `${message} [${init?.method ?? "GET"} ${path}]`;
     throw new ApiError(res.status, message);
   }
   if (res.status === 204) return undefined as T;

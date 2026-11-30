@@ -1578,19 +1578,28 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
     if (projectId) await reloadTracks(projectId);
   };
 
-  const updateParam = async (name: string, value: unknown) => {
-    const params = { ...node.params, [name]: value };
-    setNode({ ...node, params });
-    const updated = await nodesApi.update(node.id, { params });
-    setNode(updated);
-  };
-
+  // Every keystroke in a text field lands here. Two things used to lose text:
+  // building the next params from a render's (possibly stale) `node`, and a
+  // slower earlier PATCH response overwriting what was typed after it. So the
+  // latest params live in a ref, and only the newest request's response is
+  // applied to the store.
+  const latestParams = useRef<Record<string, unknown>>(node.params);
+  const paramSeq = useRef(0);
+  useEffect(() => {
+    if (paramSeq.current === 0) latestParams.current = node.params;
+  }, [node.params]);
   const updateParams = async (patch: Record<string, unknown>) => {
-    const params = { ...node.params, ...patch };
+    const params = { ...latestParams.current, ...patch };
+    latestParams.current = params;
+    const seq = ++paramSeq.current;
     setNode({ ...node, params });
     const updated = await nodesApi.update(node.id, { params });
-    setNode(updated);
+    if (seq === paramSeq.current) {
+      paramSeq.current = 0;
+      setNode(updated);
+    }
   };
+  const updateParam = (name: string, value: unknown) => updateParams({ [name]: value });
 
   const setSlotSource = async (slotIndex: number, ref: InputRef) => {
     const inputs = [...node.inputs];

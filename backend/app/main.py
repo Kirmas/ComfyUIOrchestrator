@@ -1,11 +1,12 @@
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
@@ -74,6 +75,15 @@ def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging()
     app = FastAPI(title="ComfyUI Orchestrator", lifespan=lifespan)
+
+    @app.exception_handler(Exception)
+    async def _log_unhandled(request: Request, exc: Exception):
+        # uvicorn's own traceback goes to stderr/journald, which the person
+        # (and /api/logs) can't read -- so a bare "Internal Server Error" in
+        # the browser was undiagnosable. Log it into the app log and name the
+        # error in the response.
+        logging.getLogger("app.http").exception("unhandled error in %s %s", request.method, request.url.path)
+        return JSONResponse(status_code=500, content={"detail": f"{type(exc).__name__}: {exc}"[:500]})
 
     # Registration order matters: Starlette wraps the *last*-registered middleware
     # outermost, so auth must be registered before CORS -- otherwise a preflight
