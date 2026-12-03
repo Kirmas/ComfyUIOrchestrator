@@ -597,6 +597,8 @@ export interface AgentChat {
   effort?: string | null;
   fast_mode?: boolean;
   orchestrator_mode?: boolean;
+  auto_resume_on_reset?: boolean;
+  quota_reset_at?: number | null;
   // Dev chats: how tool calls get approved -- auto (classifier), default
   // (ask for everything not allowlisted) or acceptEdits.
   permission_mode?: string;
@@ -669,6 +671,7 @@ export type AgentEvent = { seq: number; ts: number } & (
   | { type: "tool_result"; tool_use_id: string; is_error: boolean; content: string }
   | { type: "result"; is_error: boolean; subtype?: string; duration_ms?: number; cost_usd?: number; num_turns?: number }
   | { type: "error"; text: string }
+  | { type: "quota_resume"; auto_resume: boolean; resume_at: number | null }
   | { type: "status"; status: string }
   | { type: "model"; model: string }
   | { type: "mode"; mode: string }

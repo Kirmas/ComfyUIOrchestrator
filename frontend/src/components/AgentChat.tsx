@@ -558,6 +558,15 @@ function untilText(t: ReturnType<typeof useT>, epochSeconds: number): string {
   return t("agent.limits.inDayHour", { d: Math.floor(minutes / 1440), h: Math.floor((minutes % 1440) / 60) });
 }
 
+function formatResetClock(epochSeconds: number): string {
+  const dt = new Date(epochSeconds * 1000);
+  const hoursAhead = (epochSeconds * 1000 - Date.now()) / 3600000;
+  if (hoursAhead > 20) {
+    return dt.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+  return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 /** "5 min ago" for an epoch-seconds moment in the past. */
 function agoText(t: ReturnType<typeof useT>, epochSeconds: number): string {
   const minutes = Math.max(0, Math.round((Date.now() - epochSeconds * 1000) / 60000));
@@ -1352,6 +1361,45 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastQueueSeq]);
 
+  const { lastQuotaEvent, lastUserSeq, lastErrorSeq } = useMemo(() => {
+    let qEv: Extract<AgentEvent, { type: "quota_resume" }> | null = null;
+    let uSeq = 0;
+    let errSeq = 0;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (!qEv && e.type === "quota_resume") qEv = e;
+      if (!uSeq && e.type === "user") uSeq = e.seq;
+      if (!errSeq && e.type === "error") errSeq = e.seq;
+    }
+    return { lastQuotaEvent: qEv, lastUserSeq: uSeq, lastErrorSeq: errSeq > uSeq ? errSeq : 0 };
+  }, [events]);
+
+  useEffect(() => {
+    if (lastQuotaEvent) onChanged();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastQuotaEvent?.seq]);
+
+  const autoResume = lastQuotaEvent ? lastQuotaEvent.auto_resume : Boolean(chat.auto_resume_on_reset);
+  const quotaResetAt = status === "error"
+    ? (lastQuotaEvent && lastQuotaEvent.seq > lastUserSeq ? lastQuotaEvent.resume_at : (chat.quota_reset_at ?? null))
+    : null;
+
+  const [, setQuotaTick] = useState(0);
+  useEffect(() => {
+    if (quotaResetAt == null) return;
+    const id = setInterval(() => setQuotaTick((n) => n + 1), 15000);
+    return () => clearInterval(id);
+  }, [quotaResetAt]);
+
+  const toggleAutoResume = async (next: boolean) => {
+    try {
+      await agentChatsApi.setAutoResumeOnReset(chat.id, next);
+      onChanged();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const decisions = useMemo(() => {
     const map = new Map<string, string>();
     for (const e of events) if (e.type === "permission_decision") map.set(e.request_id, e.decision);
@@ -1520,8 +1568,27 @@ export function ChatView({
         </button>
         <span className="agent-header-title">{chat.title || t("agent.untitled")}</span>
         <span className={cx("agent-status-dot", `agent-status-${status}`)} />
-        <span className="node-cell-hint">{statusLabel(t, status)}</span>
+        <span className="node-cell-hint">
+          {statusLabel(t, status)}
+          {status === "error" && autoResume && quotaResetAt != null && quotaResetAt * 1000 > Date.now() && (
+            <> · ↻ {formatResetClock(quotaResetAt)}</>
+          )}
+        </span>
         {!connected && <span className="node-cell-hint">· {t("agent.reconnecting")}</span>}
+        {dock && !isFrozen && chat.origin !== "agent" && (
+          <label
+            className={cx("agent-auto-resume-toggle", autoResume && "active")}
+            style={{ marginLeft: "auto" }}
+            title={t("agent.autoResume.hint")}
+          >
+            <input
+              type="checkbox"
+              checked={autoResume}
+              onChange={(ev) => void toggleAutoResume(ev.target.checked)}
+            />
+            <span>↻ {t("agent.autoResume.short")}</span>
+          </label>
+        )}
         {!dock && <span className="agent-header-controls">
         <span title={provider?.label}>
           <AgentProviderIcon provider={chat.provider} />
@@ -1704,6 +1771,19 @@ export function ChatView({
             </>
           );
         })()}
+        {!isFrozen && chat.origin !== "agent" && (
+          <label
+            className={cx("agent-auto-resume-toggle", autoResume && "active")}
+            title={t("agent.autoResume.hint")}
+          >
+            <input
+              type="checkbox"
+              checked={autoResume}
+              onChange={(ev) => void toggleAutoResume(ev.target.checked)}
+            />
+            <span>↻ {t("agent.autoResume.short")}</span>
+          </label>
+        )}
         <button
           className={cx("agent-done-toggle", chat.done && "active")}
           title={chat.done ? t("agent.undone") : t("agent.markDone")}
@@ -1831,12 +1911,32 @@ export function ChatView({
                   🌙 {e.text}
                 </div>
               );
-            case "error":
+            case "error": {
+              const showQuotaToggle = !isFrozen && chat.origin !== "agent" && e.seq === lastErrorSeq && quotaResetAt != null;
+              const isPast = quotaResetAt != null && quotaResetAt * 1000 <= Date.now();
               return (
                 <div key={e.seq} className="agent-msg agent-msg-error">
                   {e.text}
+                  {showQuotaToggle && quotaResetAt != null && (
+                    <label className="agent-quota-resume-row">
+                      <input
+                        type="checkbox"
+                        checked={autoResume}
+                        onChange={(ev) => void toggleAutoResume(ev.target.checked)}
+                      />
+                      <span>
+                        {isPast
+                          ? t(autoResume ? "agent.autoResume.resumingNow" : "agent.autoResume.readyNow")
+                          : t(autoResume ? "agent.autoResume.scheduled" : "agent.autoResume.afterReset", {
+                              time: formatResetClock(quotaResetAt),
+                              until: untilText(t, quotaResetAt),
+                            })}
+                      </span>
+                    </label>
+                  )}
                 </div>
               );
+            }
             case "permission_request": {
               const decision = decisions.get(e.request_id);
               return (

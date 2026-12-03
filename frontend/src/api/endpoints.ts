@@ -430,6 +430,8 @@ export const agentChatsApi = {
   setFastMode: (id: string, fastMode: boolean) => api.patch<AgentChat>(`/api/agent-chats/${id}`, { fast_mode: fastMode }),
   setOrchestratorMode: (id: string, orchestratorMode: boolean) =>
     api.patch<AgentChat>(`/api/agent-chats/${id}`, { orchestrator_mode: orchestratorMode }),
+  setAutoResumeOnReset: (id: string, autoResume: boolean) =>
+    api.patch<AgentChat>(`/api/agent-chats/${id}`, { auto_resume_on_reset: autoResume }),
   create: (
     kind: AgentChatKind,
     projectId: string | null,

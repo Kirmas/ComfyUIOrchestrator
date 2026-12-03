@@ -95,8 +95,11 @@ class LimitsStore:
         except (OSError, ValueError):
             self.data = {}
 
-    def update(self, provider_id: str, status: str | None, windows: list[dict]) -> None:
-        self.data[provider_id] = {"status": status, "updated_at": time.time(), "windows": windows}
+    def update(self, provider_id: str, status: str | None, windows: list[dict], *, resets_at: int | float | None = None) -> None:
+        entry: dict = {"status": status, "updated_at": time.time(), "windows": windows}
+        if resets_at is not None:
+            entry["resets_at"] = resets_at
+        self.data[provider_id] = entry
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data))
@@ -645,9 +648,14 @@ class ClaudeProvider(Provider):
                 await chat.emit({"type": "error", "text": f"MCP server not connected: {', '.join(failed)}"})
         elif t == "assistant":
             self.record_context(chat, e)
+            is_api_err = bool(e.get("isApiErrorMessage") or e.get("error"))
             for c in e.get("message", {}).get("content", []):
                 if c.get("type") == "text" and c.get("text", "").strip():
-                    await chat.emit({"type": "text", "text": c["text"]})
+                    if is_api_err:
+                        chat.turn_state["last_error_text"] = c["text"]
+                        await chat.emit({"type": "error", "text": c["text"]})
+                    else:
+                        await chat.emit({"type": "text", "text": c["text"]})
                 elif c.get("type") == "tool_use":
                     await chat.emit({"type": "tool_use", "id": c.get("id"), "name": c.get("name"), "input": snippet(c.get("input"))})
         elif t == "user":
@@ -671,9 +679,23 @@ class ClaudeProvider(Provider):
             self.record_limits(e.get("rate_limit_info") or {})
         elif t == "result":
             self.record_window(chat, e.get("modelUsage") or {})
+            is_err = bool(e.get("is_error"))
+            if is_err:
+                if not chat.turn_state.get("last_error_text"):
+                    errs = e.get("errors")
+                    err_txt = (
+                        "\n".join(str(x) for x in errs if x)
+                        if isinstance(errs, list) and errs
+                        else (e.get("result") if isinstance(e.get("result"), str) and e.get("result").strip() else None)
+                    )
+                    if err_txt:
+                        chat.turn_state["last_error_text"] = err_txt
+                        await chat.emit({"type": "error", "text": err_txt})
+                if chat.turn_state.get("last_error_text"):
+                    chat.turn_state["failed"] = True
             await chat.emit({
                 "type": "result",
-                "is_error": bool(e.get("is_error")),
+                "is_error": is_err,
                 "subtype": e.get("subtype"),
                 "duration_ms": e.get("duration_ms"),
                 "cost_usd": e.get("total_cost_usd"),
@@ -713,7 +735,8 @@ class ClaudeProvider(Provider):
         (five_hour, seven_day...) with its utilization 0..1 and reset time;
         older shapes only name the window that's closest to its limit."""
         windows = [
-            {"id": name, "utilization": w.get("utilization"), "resets_at": w.get("resetsAt")}
+            {"id": name, "utilization": w.get("utilization"), "resets_at": w.get("resetsAt"),
+             **({"status": w["status"]} if w.get("status") else {})}
             for name, w in (info.get("unifiedWindows") or {}).items()
         ]
         if not windows and info.get("rateLimitType"):
@@ -722,7 +745,7 @@ class ClaudeProvider(Provider):
             # A turn's event knows the plan windows only; keep the credit
             # reading the usage endpoint added.
             kept = [w for w in (limits.data.get(self.id) or {}).get("windows", []) if w["id"] not in {n["id"] for n in windows}]
-            limits.update(self.id, info.get("status"), windows + kept)
+            limits.update(self.id, info.get("status"), windows + kept, resets_at=info.get("resetsAt"))
 
     CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
     USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -1239,7 +1262,9 @@ class CodexProvider(Provider):
                 if done:
                     await chat.emit({"type": "tool_result", "tool_use_id": item_id, **self._tool_result(normalized)})
         elif method == "error":
-            await chat.emit({"type": "error", "text": (params.get("error") or {}).get("message") or snippet(params)})
+            msg = (params.get("error") or {}).get("message") or snippet(params)
+            state["last_codex_error"] = msg
+            await chat.emit({"type": "error", "text": msg})
         elif method == "turn/completed":
             turn = params.get("turn") or {}
             # Async questions do not block model generation. Keep the server
@@ -1252,7 +1277,9 @@ class CodexProvider(Provider):
             failed = turn.get("status") != "completed" or bool(state.get("output_failed"))
             state["failed"] = failed
             if turn.get("error"):
-                await chat.emit({"type": "error", "text": turn["error"].get("message") or snippet(turn["error"])})
+                msg = turn["error"].get("message") or snippet(turn["error"])
+                if msg != state.get("last_codex_error"):
+                    await chat.emit({"type": "error", "text": msg})
             await chat.emit({"type": "result", "is_error": failed, "subtype": turn.get("status"),
                              "num_turns": 1, "usage": state.get("usage", {}),
                              "context_tokens": chat.meta.get("context_tokens"),

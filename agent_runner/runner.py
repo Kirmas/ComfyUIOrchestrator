@@ -60,6 +60,7 @@ from pathlib import Path
 import cli_updates
 import edit_lock
 import night as night_ops
+import quota_resume
 import soft_compact
 from night import NightState
 from providers import DATA_DIR, DEFAULT_PROVIDER, IMAGE_TYPES, PROVIDERS, SetupError, TurnSpec, limits, provider_of, snippet
@@ -67,6 +68,7 @@ from handoff import HandoffConfig, build_first_message, carry_over, get_handoff_
 
 handoff_config = HandoffConfig()
 _handoff_timeouts: dict[str, asyncio.Task] = {}
+_quota_timers: dict[str, asyncio.Task] = {}
 # Chats with an auto handoff in flight: two parallel hand_off calls must not
 # both get past the checks and create two continuations.
 _handoff_busy: set[str] = set()
@@ -324,6 +326,11 @@ class Chat:
         tmp.replace(self.dir / "meta.json")
 
     async def emit(self, event: dict) -> None:
+        et = event.get("type")
+        if et == "error" and event.get("text"):
+            self.turn_state["last_error_text"] = event["text"]
+        elif et in ("text", "tool_use", "image", "media") and event.get("origin") != "system":
+            self.turn_state["made_progress"] = True
         self.seq += 1
         event = {"seq": self.seq, "ts": now(), **event}
         with (self.dir / "events.jsonl").open("a") as f:
@@ -345,15 +352,56 @@ class Chat:
                         out.append(event)
         return out
 
-    async def set_status(self, status: str) -> None:
+    async def set_status(self, status: str, *, notify: bool = True) -> None:
         self.meta["status"] = status
         await self.emit({"type": "status", "status": status})
         self.save_meta()
-        if status in NOTIFY_STATUSES:
+        if notify and status in NOTIFY_STATUSES:
             fire_push_notification(self, status)
 
 
 chats: dict[str, Chat] = {}
+
+
+def _backfill_quota_reset_at(chat: Chat) -> None:
+    """Populate `quota_reset_at` for chats that errored out on a quota limit
+    before this field existed, evaluating relative/clock strings at the error
+    event's own timestamp rather than startup time."""
+    if chat.meta.get("status") != "error" or "quota_reset_at" in chat.meta:
+        return
+    if chat.meta.get("origin") == "agent" or chat.meta.get("handed_off_to"):
+        return
+    path = chat.dir / "events.jsonl"
+    if not path.is_file():
+        return
+    try:
+        tail = path.read_text(errors="replace").splitlines()[-15:]
+    except OSError:
+        return
+    provider = provider_of(chat)
+    model_id = provider.model_for(chat.meta)
+    pools = handoff_config.limits.get("pools")
+    for raw in reversed(tail):
+        if not raw.strip():
+            continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if ev.get("type") == "user":
+            break
+        txt = ev.get("text") or ""
+        # Also catch older Claude transcripts where the limit arrived as `text`
+        # right before `exit code 1`.
+        if ev.get("type") in ("error", "text") and quota_resume.is_quota_limit_error(provider.id, txt):
+            ev_ts = float(ev.get("ts") or now())
+            resume_at = quota_resume.resolve_quota_resume_at(
+                provider.id, model_id, txt, limits.data, pools=pools, now_ts=ev_ts
+            )
+            if resume_at is not None:
+                chat.meta["quota_reset_at"] = resume_at
+                chat.save_meta()
+            return
 
 
 def load_chats() -> None:
@@ -361,6 +409,7 @@ def load_chats() -> None:
     for d in CHATS_DIR.iterdir():
         if (d / "meta.json").exists():
             chat = Chat(d.name)
+            _backfill_quota_reset_at(chat)
             chats[chat.id] = chat
 
 
@@ -412,6 +461,8 @@ def public_meta(chat: Chat) -> dict:
             chat.meta["context_tokens"] = ctx
     m["context_tokens"] = ctx
     m["context_window"] = provider.get_context_window(chat)
+    m["auto_resume_on_reset"] = bool(chat.meta.get("auto_resume_on_reset"))
+    m["quota_reset_at"] = chat.meta.get("quota_reset_at") if chat.meta.get("status") == "error" else None
     m["deletes_at"] = done_chat_deadline(chat)
     return m
 
@@ -703,10 +754,12 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
             await chat.emit({"type": "error", "text": "Agent transport closed before the turn completed."
                              + (f"\n{reason}" if reason else f" (exit code {code})")})
     except SetupError as exc:
+        chat.meta.pop("quota_reset_at", None)
         await chat.emit({"type": "error", "text": str(exc)})
         await chat.set_status("error")
         return
     except Exception as exc:  # noqa: BLE001 -- anything here must end the turn visibly
+        chat.meta.pop("quota_reset_at", None)
         await chat.emit({"type": "error", "text": f"Runner failed to run the turn: {exc!r}"})
         await chat.set_status("error")
         return
@@ -738,21 +791,134 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
         chat.pending.clear()
 
     if chat.stop_requested:
+        chat.meta.pop("quota_reset_at", None)
         await chat.set_status("stopped")
         if chat.send_queue_now:
             chat.send_queue_now = False
             await drain_queue(chat)
-    elif chat.turn_state.get("failed"):
-        # The CLI exited cleanly but said the turn failed (quota, auth...);
-        # the provider already put the reason in the transcript.
-        await chat.set_status("error")
-    elif code != 0:
-        detail = "\n".join(s for s in stderr_tail if s) or f"exit code {code}"
-        await chat.emit({"type": "error", "text": detail})
-        await chat.set_status("error")
+    elif chat.turn_state.get("failed") or code != 0:
+        if not chat.turn_state.get("failed"):
+            detail = "\n".join(s for s in stderr_tail if s) or f"exit code {code}"
+            await chat.emit({"type": "error", "text": detail})
+        if chat.turn_state.get("made_progress"):
+            chat.meta.pop("quota_empty_resumes", None)
+        err_text = chat.turn_state.get("last_error_text") or ""
+        resume_at = await prepare_quota_resume(chat, err_text)
+        auto_armed = bool(resume_at and chat.meta.get("auto_resume_on_reset"))
+        await chat.set_status("error", notify=not auto_armed)
+        if resume_at is not None:
+            await chat.emit({
+                "type": "quota_resume",
+                "auto_resume": bool(chat.meta.get("auto_resume_on_reset")),
+                "resume_at": resume_at,
+            })
+            if auto_armed:
+                arm_quota_resume(chat)
     else:
+        chat.meta.pop("quota_empty_resumes", None)
+        chat.meta.pop("quota_reset_at", None)
         await chat.set_status("idle")
         await drain_queue(chat)
+
+
+def cancel_quota_resume(chat_id: str) -> None:
+    task = _quota_timers.pop(chat_id, None)
+    if task and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+
+
+async def prepare_quota_resume(chat: Chat, err_text: str) -> float | None:
+    if chat.meta.get("origin") == "agent" or chat.meta.get("handed_off_to"):
+        chat.meta.pop("quota_reset_at", None)
+        return None
+    provider = provider_of(chat)
+    if not quota_resume.is_quota_limit_error(provider.id, err_text):
+        chat.meta.pop("quota_reset_at", None)
+        return None
+    model_id = provider.model_for(chat.meta)
+    pools = handoff_config.limits.get("pools")
+    _, text_exact = quota_resume.parse_reset_from_text(err_text)
+    have_exact = text_exact or (
+        quota_resume.exhausted_window_reset(provider.id, model_id, limits.data, pools=pools) is not None
+    )
+    if not have_exact and provider.available:
+        try:
+            await asyncio.wait_for(provider.probe_limits(), timeout=10)
+        except Exception:  # noqa: BLE001 -- best-effort; text/fallback still works
+            pass
+    resume_at = quota_resume.resolve_quota_resume_at(
+        provider.id, model_id, err_text, limits.data, pools=pools
+    )
+    if resume_at is None:
+        chat.meta.pop("quota_reset_at", None)
+        return None
+    if chat.turn_origin == "system" and not chat.turn_state.get("made_progress"):
+        empty_resumes = int(chat.meta.get("quota_empty_resumes") or 0) + 1
+        chat.meta["quota_empty_resumes"] = empty_resumes
+        if empty_resumes >= quota_resume.MAX_CONSECUTIVE_EMPTY_RESUMES and (resume_at - now()) < 600:
+            chat.meta.pop("quota_reset_at", None)
+            await chat.emit({
+                "type": "error",
+                "text": "Auto-resume paused: the limit error recurred repeatedly with no progress.",
+            })
+            return None
+        resume_at = max(resume_at, now() + 120 * empty_resumes)
+    chat.meta["quota_reset_at"] = resume_at
+    return resume_at
+
+
+def arm_quota_resume(chat: Chat) -> None:
+    cancel_quota_resume(chat.id)
+    if not chat.meta.get("auto_resume_on_reset"):
+        return
+    if chat.meta.get("status") != "error" or chat.meta.get("origin") == "agent" or chat.meta.get("handed_off_to"):
+        return
+    raw_at = chat.meta.get("quota_reset_at")
+    if not isinstance(raw_at, (int, float)):
+        return
+    expected_at = float(raw_at)
+    delay = max(1.0, expected_at - now())
+
+    async def _worker():
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if _quota_timers.get(chat.id) is asyncio.current_task():
+                _quota_timers.pop(chat.id, None)
+        target = chats.get(chat.id)
+        if not target or not target.meta.get("auto_resume_on_reset"):
+            return
+        if target.meta.get("status") != "error" or target.meta.get("handed_off_to"):
+            return
+        if target.meta.get("quota_reset_at") != expected_at:
+            return
+        while (t := getattr(target, "task", None)) and not t.done():
+            try:
+                await t
+            except BaseException:
+                pass
+        if target.meta.get("status") != "error" or not target.meta.get("auto_resume_on_reset"):
+            return
+        target.meta.pop("quota_reset_at", None)
+        target.save_meta()
+        await target.emit({"type": "quota_resume", "auto_resume": True, "resume_at": None})
+        queued = target.meta.pop("queue", None) or []
+        if queued:
+            target.save_meta()
+            await target.emit({"type": "queue", "count": 0})
+            extra_text = "\n\n".join(q["text"] for q in queued if q.get("text"))
+            prompt_text = f"{quota_resume.QUOTA_RESUME_PROMPT}\n\n{extra_text}" if extra_text else quota_resume.QUOTA_RESUME_PROMPT
+            names = [n for q in queued for n in q.get("images", [])]
+            saved = [f for q in queued for f in q.get("files", [])]
+        else:
+            prompt_text = quota_resume.QUOTA_RESUME_PROMPT
+            names = []
+            saved = []
+        await start_turn(target, prompt_text, names, saved, origin="system")
+
+    _quota_timers[chat.id] = asyncio.create_task(_worker())
 
 
 async def stop_chat(chat: Chat) -> None:
@@ -929,6 +1095,8 @@ async def perform_handoff(
     }
     new_chat.save_meta()
 
+    cancel_quota_resume(source_chat.id)
+    source_chat.meta.pop("quota_reset_at", None)
     source_chat.meta.pop("pending_handoff", None)
     source_chat.meta["handed_off_to"] = {
         "chat_id": new_chat.id,
@@ -1023,6 +1191,7 @@ def do_create_chat(body: dict) -> tuple[Chat | None, str | None, int]:
         **({"effort": effort} if effort else {}),
         **({"fast_mode": True} if body.get("fast_mode") and provider.supports_fast else {}),
         **({"orchestrator_mode": True} if body.get("orchestrator_mode") and provider.orchestrator_model(model) else {}),
+        **({"auto_resume_on_reset": True} if body.get("auto_resume_on_reset") else {}),
         **({"permission_mode": body["permission_mode"]} if profile.kind == "dev" and body.get("permission_mode") in provider.permission_modes else {}),
         # This orchestrator instance's own base URL/token, so a finished turn
         # can POST itself to /api/push/notify (fire_push_notification above).
@@ -1096,6 +1265,22 @@ async def update_chat(request: Request):
     if "orchestrator_mode" in body:
         chat.meta["orchestrator_mode"] = bool(body["orchestrator_mode"])
         chat.save_meta()
+    if "auto_resume_on_reset" in body and chat.meta.get("origin") != "agent":
+        enabled = bool(body["auto_resume_on_reset"])
+        if enabled != bool(chat.meta.get("auto_resume_on_reset")):
+            chat.meta["auto_resume_on_reset"] = enabled
+            if enabled:
+                chat.meta.pop("quota_empty_resumes", None)
+            chat.save_meta()
+            if enabled and chat.meta.get("status") == "error" and chat.meta.get("quota_reset_at"):
+                arm_quota_resume(chat)
+            elif not enabled:
+                cancel_quota_resume(chat.id)
+            await chat.emit({
+                "type": "quota_resume",
+                "auto_resume": enabled,
+                "resume_at": chat.meta.get("quota_reset_at") if chat.meta.get("status") == "error" else None,
+            })
     mode = body.get("permission_mode")
     if mode is not None and chat.meta.get("kind") == "dev" and mode != provider.mode_for(chat.meta):
         if chat.meta.get("origin") == "agent":
@@ -1182,6 +1367,7 @@ async def restart_runner(request: Request):
 
 
 async def remove_chat(chat: Chat) -> None:
+    cancel_quota_resume(chat.id)
     await stop_chat(chat)
     if chat.task:
         await asyncio.gather(chat.task, return_exceptions=True)
@@ -1480,23 +1666,31 @@ async def wake_waiters(done: Chat, waiting: list[str]) -> None:
             await deliver(chat, text)
 
 
-async def start_turn(chat: Chat, text: str, names: list[str], saved: list[dict]) -> None:
+async def start_turn(chat: Chat, text: str, names: list[str], saved: list[dict], *, origin: str = "person") -> None:
+    cancel_quota_resume(chat.id)
+    if chat.meta.pop("quota_reset_at", None) is not None:
+        chat.save_meta()
     if chat.meta.get("kind") == "dev" and provider_of(chat).lease_mode == "turn":
         # This CLI offers no hook to stop a single edit, so the whole turn takes
         # the lease; behind another chat's turn the message waits in the queue.
         holder = lease.try_take(chat.id, _in_turn)
         if holder is not None:
+            if chat.meta.get("status") == "error":
+                await chat.set_status("idle", notify=False)
             lease.wait(chat.id)
             chat.meta.setdefault("queue", []).insert(
-                0, {"id": uuid.uuid4().hex[:8], "text": text, "images": names, "files": saved, "ts": now()})
+                0, {"id": uuid.uuid4().hex[:8], "text": text, "images": names, "files": saved, "ts": now(),
+                    **({"origin": origin} if origin != "person" else {})})
             chat.save_meta()
             await chat.emit({"type": "queue", "count": len(chat.meta["queue"])})
             return
     chat.meta["done"] = False
-    await chat.emit({"type": "user", "text": text, **({"images": names} if names else {}),
+    await chat.emit({"type": "user", "text": text,
+                     **({"origin": origin} if origin != "person" else {}),
+                     **({"images": names} if names else {}),
                      **({"files": [{"name": f["name"], "size": f["size"]} for f in saved]} if saved else {})})
     await chat.set_status("running")
-    chat.turn_origin = "person"
+    chat.turn_origin = origin
     prompt = text
     if saved:
         listing = "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in saved)
@@ -1513,7 +1707,8 @@ async def drain_queue(chat: Chat) -> bool:
     chat.save_meta()
     await chat.emit({"type": "queue", "count": 0})
     text = "\n\n".join(q["text"] for q in queue if q["text"])
-    await start_turn(chat, text, [n for q in queue for n in q["images"]], [f for q in queue for f in q["files"]])
+    origin = "system" if all(q.get("origin") == "system" for q in queue) else "person"
+    await start_turn(chat, text, [n for q in queue for n in q["images"]], [f for q in queue for f in q["files"]], origin=origin)
     return True
 
 
@@ -1554,6 +1749,7 @@ async def stop(request: Request):
     chat = get_chat(request)
     if not chat:
         return JSONResponse({"detail": "Chat not found"}, status_code=404)
+    cancel_quota_resume(chat.id)
     await stop_chat(chat)
     return JSONResponse(public_meta(chat))
 
@@ -2373,10 +2569,14 @@ async def lifespan(app):
             await provider_of(chat).recover_outputs(chat)
         except Exception as exc:  # noqa: BLE001 -- one bad file must not prevent startup
             print(f"recover_outputs ({chat.id}): {exc!r}", flush=True)
+        arm_quota_resume(chat)
     scheduler = asyncio.create_task(report_scheduler())
     limits_poller = asyncio.create_task(limits_scheduler())
     sweeper = asyncio.create_task(done_chat_sweeper())
     yield
+    for t in list(_quota_timers.values()):
+        t.cancel()
+    _quota_timers.clear()
     scheduler.cancel()
     limits_poller.cancel()
     sweeper.cancel()
