@@ -84,6 +84,13 @@ class HandoffDecision(BaseModel):
     decision: str  # allow_once | allow_always | deny_once | deny_always
 
 
+class ChatTransferCreate(BaseModel):
+    provider: str
+    model: str | None = None
+    effort: str | None = None
+    auto_start: bool = False
+
+
 class HandoffProfileUpdate(BaseModel):
     target: str = Field(max_length=200)
     good_for: str = Field(max_length=300)
@@ -402,6 +409,13 @@ async def decide_handoff(chat_id: str, request_id: str, payload: HandoffDecision
     if not re.fullmatch(r"[0-9a-f]{12}|[0-9a-fA-F-]{36}", chat_id):
         raise HTTPException(400, "Invalid chat id or session UUID")
     return await _call("POST", f"/chats/{chat_id}/handoffs/{request_id}", json=payload.model_dump())
+
+
+@router.post("/{chat_id}/transfer")
+async def transfer_chat(chat_id: str, payload: ChatTransferCreate):
+    if not re.fullmatch(r"[0-9a-f]{12}|[0-9a-fA-F-]{36}", chat_id):
+        raise HTTPException(400, "Invalid chat id or session UUID")
+    return await _call("POST", f"/chats/{chat_id}/transfer", json=payload.model_dump())
 
 
 # --- night mode (agent_runner/night.py) -------------------------------------

@@ -348,7 +348,7 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
       <span className="agent-chat-title">
         {c.origin === "agent" && <span title={t("agent.fromAgent")}>🤖 </span>}
         <AgentProviderIcon provider={c.provider} size={13} />{" "}
-        {c.trimmed_to ? "🗜 " : ""}{c.title || t("agent.untitled")}
+        {c.trimmed_to ? "🗜 " : c.transferred_to ? "↪ " : ""}{c.title || t("agent.untitled")}
       </span>
       {c.done && c.deletes_at != null && (
         <span className="agent-chat-ttl" title={t("agent.doneTtlHint")}>
@@ -441,6 +441,7 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
             key={selected.id}
             chat={selected}
             provider={providers.find((p) => p.id === (selected.provider ?? "claude"))}
+            providers={providers}
             onBack={() => select(null)}
             onChanged={reload}
             onSetDone={(done) => setDone(selected, done)}
@@ -1229,6 +1230,7 @@ function describeSceneView(v: AgentSceneView | null): string {
 export function ChatView({
   chat,
   provider,
+  providers,
   onBack,
   onChanged,
   onSetDone,
@@ -1237,6 +1239,7 @@ export function ChatView({
 }: {
   chat: Chat;
   provider: AgentProviderInfo | undefined;
+  providers?: AgentProviderInfo[];
   onBack: () => void;
   onChanged: () => void;
   onSetDone: (done: boolean) => void;
@@ -1253,6 +1256,14 @@ export function ChatView({
   const [uploadFraction, setUploadFraction] = useState<number | null>(null);
   const [readingFiles, setReadingFiles] = useState(0);
   const [sending, setSending] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const eligibleProviders = useMemo(
+    () => (providers ?? []).filter((p) => p.available && (chat.kind !== "project" || p.supports_project)),
+    [providers, chat.kind],
+  );
+  const [transferProvider, setTransferProvider] = useState<AgentProviderId | "">("");
+  const [transferModel, setTransferModel] = useState<string>("");
+  const [transferAutoStart, setTransferAutoStart] = useState<boolean>(chat.status === "error");
   const [legacyModelsChatId, setLegacyModelsChatId] = useState<string | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -1379,8 +1390,8 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastQuotaEvent?.seq]);
 
-  const autoResume = lastQuotaEvent ? lastQuotaEvent.auto_resume : Boolean(chat.auto_resume_on_reset);
-  const quotaResetAt = status === "error"
+  const autoResume = chat.transferred_to ? false : (lastQuotaEvent ? lastQuotaEvent.auto_resume : Boolean(chat.auto_resume_on_reset));
+  const quotaResetAt = status === "error" && !chat.transferred_to
     ? (lastQuotaEvent && lastQuotaEvent.seq > lastUserSeq ? lastQuotaEvent.resume_at : (chat.quota_reset_at ?? null))
     : null;
 
@@ -1535,6 +1546,35 @@ export function ChatView({
     setSending(true);
     try {
       const next = await agentChatsApi.send(chat.id, "/trim", []);
+      onChanged();
+      if (onOpenChat) onOpenChat(next.id);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const openTransfer = () => {
+    const curId = chat.provider ?? "claude";
+    const def = eligibleProviders.find((p) => p.id !== curId) ?? eligibleProviders[0];
+    if (!def) return;
+    setTransferProvider(def.id);
+    setTransferModel(def.default);
+    setTransferAutoStart(status === "error");
+    setTransferOpen((v) => !v);
+  };
+
+  const doTransfer = async () => {
+    if (sending || !transferProvider) return;
+    setSending(true);
+    try {
+      const next = await agentChatsApi.transfer(chat.id, {
+        provider: transferProvider,
+        model: transferModel || undefined,
+        auto_start: transferAutoStart,
+      });
+      setTransferOpen(false);
       onChanged();
       if (onOpenChat) onOpenChat(next.id);
     } catch (err) {
@@ -2094,6 +2134,18 @@ export function ChatView({
           )}
         </div>
       )}
+      {chat.transferred_to && (
+        <div className="agent-handoff-frozen-banner">
+          <span>
+            ↪ {t("agent.transferredBanner", { target: chat.transferred_to.target_label || `${chat.transferred_to.provider}:${chat.transferred_to.model}` })}
+          </span>
+          {onOpenChat && (
+            <button className="primary" onClick={() => onOpenChat(chat.transferred_to!.chat_id)}>
+              {t("agent.handoff.open")}
+            </button>
+          )}
+        </div>
+      )}
       {chat.handed_off_to && (
         <div className="agent-handoff-frozen-banner">
           <span>
@@ -2170,6 +2222,57 @@ export function ChatView({
               </button>
             </span>
           ))}
+        </div>
+      )}
+      {transferOpen && eligibleProviders.length > 0 && (
+        <div className="agent-transfer-panel" style={{ padding: "8px 12px", borderTop: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8, background: "var(--bg-elevated, var(--bg))" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <strong style={{ fontSize: 13 }}>↪ {t("agent.transferTitle")}</strong>
+            <button type="button" onClick={() => setTransferOpen(false)} aria-label="Close">✕</button>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <select
+              value={transferProvider}
+              onChange={(e) => {
+                const pid = e.target.value as AgentProviderId;
+                setTransferProvider(pid);
+                const p = eligibleProviders.find((x) => x.id === pid);
+                setTransferModel(p?.default ?? "");
+              }}
+            >
+              {eligibleProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            <select
+              value={transferModel}
+              onChange={(e) => setTransferModel(e.target.value)}
+            >
+              {(eligibleProviders.find((p) => p.id === transferProvider)?.models ?? []).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={transferAutoStart}
+              onChange={(e) => setTransferAutoStart(e.target.checked)}
+            />
+            <span>{t("agent.transferAutoStart")}</span>
+          </label>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" onClick={() => setTransferOpen(false)} disabled={sending}>
+              {t("common.cancel")}
+            </button>
+            <button type="button" className="primary" onClick={doTransfer} disabled={sending || !transferProvider}>
+              ↪ {t("agent.transferStart")}
+            </button>
+          </div>
         </div>
       )}
       <div
@@ -2261,6 +2364,17 @@ export function ChatView({
             >
               <span className="agent-compact-label">🗜 {t("agent.trim")}</span>
             </button>
+            {eligibleProviders.length > 0 && (
+              <button
+                type="button"
+                className="agent-compact-btn"
+                title={t("agent.transferHint")}
+                onClick={openTransfer}
+                disabled={sending || isFrozen}
+              >
+                <span className="agent-compact-label">↪ {t("agent.transfer")}</span>
+              </button>
+            )}
           </div>
           {running && (
             <button className="agent-stop" onClick={() => agentChatsApi.stop(chat.id).then(onChanged)}>

@@ -30,3 +30,22 @@ def test_drop_last_user_and_empty():
 def test_too_big_error():
     assert sc.is_too_big_error("FAILED_PRECONDITION (code 400): The message size (48136296 bytes) exceeds 30.000MB limit.")
     assert not sc.is_too_big_error("quota reached")
+
+
+def test_transfer_digest_captures_unfinished_turn_and_git_status():
+    ev = [
+        _ev(type="user", text="Initial task"),
+        _ev(type="text", text="Done step 1"),
+        _ev(type="result", is_error=False, subtype="success"),
+        _ev(type="user", text="Fix slider and remove texture", images=["shot.png"]),
+        _ev(type="tool_use", id="t1", name="Bash", input="python3 patch.py"),
+        _ev(type="error", text="You've hit your usage limit."),
+    ]
+    digest, unfinished = sc.build_transfer_digest(ev, "Codex (gpt-6.2-astra)", git_status=" M frontend/src/components/AgentChat.tsx\n")
+    assert unfinished is not None
+    assert unfinished["images"] == ["shot.png"]
+    assert "Fix slider and remove texture" in digest
+    assert "You've hit your usage limit." in digest
+    assert "no result (interrupted before completion)" in digest
+    assert "Working tree status (git status -s)" in digest
+    assert "Initial task" in digest

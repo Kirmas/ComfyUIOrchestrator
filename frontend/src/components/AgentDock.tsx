@@ -152,6 +152,7 @@ export function AgentDock({
             key={chat.id}
             chat={chat}
             provider={providers.find((p) => p.id === (chat.provider ?? "claude"))}
+            providers={providers}
             onBack={() => setOpen(false)}
             onChanged={reload}
             onSetDone={async (done) => {

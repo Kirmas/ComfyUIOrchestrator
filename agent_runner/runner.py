@@ -694,6 +694,129 @@ async def trim_chat(chat: Chat) -> Chat | None:
     return new_chat
 
 
+async def _git_status_short(cwd: Path) -> str:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "status", "-s",
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        return out.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+    except (OSError, asyncio.TimeoutError):
+        return ""
+
+
+async def transfer_chat(
+    chat: Chat,
+    prov_id: str,
+    model: str | None = None,
+    effort: str | None = None,
+    auto_start: bool = False,
+) -> tuple[Chat | None, str | None, int]:
+    """Manually transfer a chat (dev or project) to another provider/model.
+
+    Unlike `handoff` (agent-initiated, project-only, freezes source), this is
+    user-initiated for any chat (e.g. when a provider hit usage limits mid-turn).
+    """
+    target_prov = PROVIDERS.get(prov_id)
+    if not target_prov:
+        return None, f"Unknown provider: {prov_id!r}", 400
+    target_model = model or target_prov.default_model
+    m = chat.meta
+    body = {k: m[k] for k in ("kind", "project_id", "project_name", "mcp_url", "mcp_token",
+                              "api_url", "api_token", "fast_mode", "orchestrator_mode",
+                              "permission_mode") if m.get(k) is not None}
+    title_base = m.get("title") or "Chat"
+    body.update(provider=prov_id, model=target_model, title=f"{title_base} ↪")
+    chosen_effort = effort if effort is not None else m.get("effort")
+    if chosen_effort and chosen_effort in target_prov.efforts_for(target_model):
+        body["effort"] = chosen_effort
+
+    # Validate target creation before stopping/modifying the source chat.
+    new_chat, err, code = do_create_chat(body)
+    if not new_chat:
+        return None, err, code
+
+    if (chat.proc and chat.proc.returncode is None) or chat.meta.get("status") in BUSY:
+        await stop_chat(chat)
+
+    old_prov = provider_of(chat)
+    old_model = old_prov.model_for(m)
+    old_label = f"{old_prov.label} ({old_model})"
+    tgt_label = f"{target_prov.label} ({target_model})"
+
+    git_status = await _git_status_short(PROFILES["dev"].cwd(chat)) if m.get("kind") == "dev" else ""
+    digest, unfinished = soft_compact.build_transfer_digest(chat.events_after(0), old_label, git_status=git_status)
+
+    cancel_quota_resume(chat.id)
+    had_quota = chat.meta.pop("quota_reset_at", None) is not None or bool(chat.meta.get("auto_resume_on_reset"))
+    if chat.meta.get("auto_resume_on_reset"):
+        chat.meta["auto_resume_on_reset"] = False
+
+    copied_images: list[str] = []
+    if (
+        auto_start
+        and unfinished
+        and unfinished.get("images")
+        and PROFILES[new_chat.meta["kind"]].accepts_images
+        and target_prov.accepts_images
+    ):
+        new_chat.attachments_dir.mkdir(parents=True, exist_ok=True)
+        for name in unfinished["images"]:
+            if not ATTACHMENT_NAME.fullmatch(name):
+                continue
+            src = chat.attachments_dir / name
+            if src.is_file() and not src.is_symlink():
+                shutil.copy2(src, new_chat.attachments_dir / name)
+                copied_images.append(name)
+
+    ts = now()
+    if digest:
+        new_chat.meta["seed_digest"] = digest
+    new_chat.meta["transferred_from"] = {
+        "chat_id": chat.id,
+        "provider": old_prov.id,
+        "model": old_model,
+        "target_label": old_label,
+        "at": ts,
+    }
+    new_chat.save_meta()
+
+    chat.meta["transferred_to"] = {
+        "chat_id": new_chat.id,
+        "provider": prov_id,
+        "model": target_model,
+        "target_label": tgt_label,
+        "at": ts,
+    }
+    chat.save_meta()
+
+    if had_quota:
+        await chat.emit({"type": "quota_resume", "auto_resume": False, "resume_at": None})
+    await chat.emit({"type": "text", "origin": "system",
+                     "text": f"Transferred to {tgt_label} in a new chat ({new_chat.id})."})
+    if auto_start:
+        await new_chat.emit({"type": "text", "origin": "system",
+                             "text": f"Transferred from {old_label} (\"{title_base}\"): continuing the task."})
+        prompt = (
+            "Continue from where the previous agent stopped and finish the last unfinished request."
+            if unfinished
+            else "Continue the work from the previous chat."
+        )
+        await start_turn(new_chat, prompt, copied_images, [], origin="person")
+    elif digest:
+        await new_chat.emit({"type": "text", "origin": "system",
+                             "text": f"Transferred from {old_label} (\"{title_base}\"): a digest of it ({len(digest) // 1000 + 1} KB) "
+                                     "will go in front of your first message here."})
+    else:
+        await new_chat.emit({"type": "text", "origin": "system",
+                             "text": f"Transferred from {old_label} (\"{title_base}\")."})
+
+    return new_chat, None, 201
+
+
 async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     chat.stop_requested = False
     chat.turn_state = {}
@@ -1267,7 +1390,8 @@ async def update_chat(request: Request):
         chat.save_meta()
     if "auto_resume_on_reset" in body and chat.meta.get("origin") != "agent":
         enabled = bool(body["auto_resume_on_reset"])
-        if enabled != bool(chat.meta.get("auto_resume_on_reset")):
+        changed = enabled != bool(chat.meta.get("auto_resume_on_reset"))
+        if changed:
             chat.meta["auto_resume_on_reset"] = enabled
             if enabled:
                 chat.meta.pop("quota_empty_resumes", None)
@@ -2031,6 +2155,28 @@ async def request_handoff_route(request: Request):
     return JSONResponse({"status": "awaiting_person"})
 
 
+async def transfer_chat_route(request: Request):
+    chat = get_chat(request)
+    if not chat:
+        return JSONResponse({"detail": "Chat not found"}, status_code=404)
+    if chat.meta.get("handed_off_to"):
+        return JSONResponse({"detail": "This chat was already handed off"}, status_code=409)
+    body = await request.json()
+    prov_id = body.get("provider")
+    if not prov_id:
+        return JSONResponse({"detail": "provider is required"}, status_code=400)
+    new_chat, err, code = await transfer_chat(
+        chat,
+        prov_id,
+        model=body.get("model") or None,
+        effort=body.get("effort") or None,
+        auto_start=bool(body.get("auto_start")),
+    )
+    if not new_chat:
+        return JSONResponse({"detail": err}, status_code=code)
+    return JSONResponse(public_meta(new_chat), status_code=201)
+
+
 async def decide_handoff_route(request: Request):
     chat = get_chat(request)
     if not chat:
@@ -2612,6 +2758,7 @@ routes = [
     Route("/chats/{chat_id}/handoff-targets", list_handoff_targets_route, methods=["GET"]),
     Route("/chats/{chat_id}/handoff", request_handoff_route, methods=["POST"]),
     Route("/chats/{chat_id}/handoffs/{request_id}", decide_handoff_route, methods=["POST"]),
+    Route("/chats/{chat_id}/transfer", transfer_chat_route, methods=["POST"]),
     Route("/chats/{chat_id}/messages", post_message, methods=["POST"]),
     Route("/chats/{chat_id}/stop", stop, methods=["POST"]),
     Route("/chats/{chat_id}/queue/{qid}/now", queue_now, methods=["POST"]),

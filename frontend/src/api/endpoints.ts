@@ -464,6 +464,8 @@ export const agentChatsApi = {
     api.post<{ status: string; chat_id?: string }>(`/api/agent-chats/${id}/handoff`, payload),
   decideHandoff: (id: string, requestId: string, decision: HandoffDecision) =>
     api.post<{ status: string; chat_id?: string }>(`/api/agent-chats/${id}/handoffs/${requestId}`, { decision }),
+  transfer: (id: string, payload: { provider: AgentProviderId; model?: string; effort?: string; auto_start?: boolean }) =>
+    api.post<AgentChat>(`/api/agent-chats/${id}/transfer`, payload),
   getHandoffRules: () => api.get<HandoffRules>("/api/agent-chats/handoff-rules"),
   updateHandoffRules: (rules: Record<string, "allow" | "deny">) => api.put<HandoffRules>("/api/agent-chats/handoff-rules", { rules }),
   getHandoffProfiles: () => api.get<HandoffProfiles>("/api/agent-chats/handoff-profiles"),

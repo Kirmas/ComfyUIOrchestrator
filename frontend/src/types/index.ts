@@ -616,6 +616,9 @@ export interface AgentChat {
   // Our own compact (/trim): this chat was continued in a new one / is the new one.
   trimmed_to?: { chat_id: string; at: number };
   trimmed_from?: { chat_id: string; at: number };
+  // Manual transfer to another provider/model.
+  transferred_to?: { chat_id: string; provider: string; model: string; target_label?: string; at: number };
+  transferred_from?: { chat_id: string; provider: string; model: string; target_label?: string; at: number };
   handed_off_to?: {
     chat_id: string;
     target: string;
