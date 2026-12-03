@@ -275,5 +275,41 @@ class TestDelivery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             tripo_nodes.arguments("texture_model", {"mesh": mesh, "front": img})
 
+    async def test_workflow_completion_notifies_chat_and_watchers(self):
+        from app.core import node_watch
+        async with async_session_maker() as db:
+            src = await db.get(Node, self.node)
+            mesh = Asset(node_id=src.id, storage_key="mesh", kind="mesh", mime_type="model/fbx", selected=True, meta={"tripo_id": "cached"})
+            node = Node(track_id=src.track_id, step_index=1, node_type="native.tripo_uv_unwrap", kind="workflow", inputs=[], params={})
+            db.add_all([mesh, node])
+            await db.commit()
+            nid = node.id
+        with patch.object(studio, "ask_person", AsyncMock()):
+            queued = await studio.start_workflow(nid, self.chat, "notify-done", self.chat)
+        self.assertIn("subscribed", queued)
+        extra_chat = uuid.uuid4().hex[:12]
+        node_watch.watch([str(nid)], extra_chat)
+        with patch.object(node_watch, "_api", AsyncMock()) as api:
+            async with async_session_maker() as db:
+                job = await db.get(TripoDelivery, uuid.UUID(queued["job_id"]))
+                job.state = "done"
+                await studio.sync_workflow(db, job)
+        notified = {call.args[1].split("/")[3] for call in api.await_args_list}
+        self.assertEqual(notified, {self.chat, extra_chat})
+        self.assertEqual(api.await_count, 2)
+        self.assertIn(f"Node {nid} finished: done.", api.await_args_list[0].args[2]["text"])
+
+        node_watch.WATCHES.clear()
+        with patch.object(studio, "ask_person", AsyncMock()):
+            ui_job = await studio.start_workflow(nid, "000000000000", "ui-run", confirmation=20)
+        self.assertNotIn("subscribed", ui_job)
+        with patch.object(node_watch, "_api", AsyncMock()) as api:
+            async with async_session_maker() as db:
+                job = await db.get(TripoDelivery, uuid.UUID(ui_job["job_id"]))
+                job.state = "failed"
+                job.detail = "boom"
+                await studio.sync_workflow(db, job)
+        api.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

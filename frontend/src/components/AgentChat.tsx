@@ -75,6 +75,7 @@ const FAMILY_HINTS: Record<string, TKey> = {
   sonnet: "agent.modelFamily.sonnet",
   haiku: "agent.modelFamily.haiku",
   neon: "agent.modelFamily.neon",
+  carbon: "agent.modelFamily.carbon",
   argon: "agent.modelFamily.argon",
   hydrogen: "agent.modelFamily.hydrogen",
   oss: "agent.modelFamily.oss",
@@ -121,6 +122,8 @@ const LIMIT_GROUP_LABELS: Record<string, TKey> = {
   "Claude and GPT models": "agent.limits.group3p",
   "Gemini 4 Argon": "agent.limits.groupArgon",
 };
+const limitWindowOrder = (id: string) =>
+  id === "five_hour" || id.endsWith("-5h") ? 0 : id === "seven_day" || id.endsWith("-weekly") ? 1 : 2;
 const SHOW_DONE_KEY = "comfy-orchestrator:agentShowDone";
 // The runner owns the list (and its order); these are just the names shown.
 const MODE_LABELS: Record<string, TKey> = {
@@ -639,6 +642,9 @@ function LimitsPanel({ providers }: { providers: AgentProviderInfo[] }) {
             } else {
               groups.push({ name: gName, windows: [w] });
             }
+          }
+          for (const grp of groups) {
+            grp.windows.sort((a, b) => limitWindowOrder(a.id) - limitWindowOrder(b.id));
           }
         }
         return (

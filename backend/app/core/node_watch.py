@@ -6,6 +6,7 @@ a message sent to a busy chat and delivers it as the next turn, so there is
 nothing to retry and no 409. State is in memory (like agent_task.TASKS): a
 deploy forgets subscriptions, the same "manual re-roll" rule as the jobs.
 """
+from collections.abc import Iterable
 import logging
 
 from app.core.agent_task import _api  # the app's own REST API, in-process
@@ -20,9 +21,14 @@ def watch(node_ids: list[str], chat_id: str) -> None:
         WATCHES.setdefault(str(node_id), set()).add(chat_id)
 
 
-async def notify_finished(node_id, status: str, error: str | None) -> None:
+async def notify_finished(
+    node_id,
+    status: str,
+    error: str | None,
+    extra_chats: Iterable[str] = (),
+) -> None:
     """Called when a node reaches a terminal state; no-op without watchers."""
-    chats = WATCHES.pop(str(node_id), None)
+    chats = WATCHES.pop(str(node_id), set()) | {c for c in extra_chats if c}
     if not chats:
         return
     text = f"[orchestrator] Node {node_id} finished: {status}."

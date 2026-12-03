@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
 from app.api.routes.tripo import studio_session, verify
-from app.core import tripo_nodes
+from app.core import node_watch, tripo_nodes
 from app.core.storage import get_storage
 from app.core.upload_type import resolve_upload
 from app.core.ws_manager import ws_manager
@@ -101,8 +101,11 @@ async def set_budget(chat_id, limit, authenticated):
 
 
 def summary(job):
-    return {"job_id": str(job.id), "operation": job.tool, "status": job.state, "task_id": job.task_id,
-            "node_id": str(job.node_id), "estimated_credits": job.estimate, "detail": job.detail, **job.result}
+    out = {"job_id": str(job.id), "operation": job.tool, "status": job.state, "task_id": job.task_id,
+           "node_id": str(job.node_id), "estimated_credits": job.estimate, "detail": job.detail, **job.result}
+    if job.chat_id and job.chat_id != "000000000000" and job.state in ACTIVE:
+        out["subscribed"] = "You will be messaged in this chat when it finishes. Do not poll."
+    return out
 
 
 async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, confirmed=False):
@@ -157,6 +160,8 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
                 if workflow:
                     for changed in (info["workflow_id"], str(node.id)):
                         await ws_manager.broadcast(str(track.project_id), {"type":"node", "node_id":changed, "status":"running"})
+                if chat != "000000000000":
+                    node_watch.watch([str(node_id)], chat)
                 return summary(job)
         price = f"≈ {estimate} Studio-кредитів" if estimate is not None else "точна оцінка недоступна"
         await ask_person(chat, "Tripo " + op, f"{op}: {price}. Окремий дозвіл на один запуск.",
@@ -412,19 +417,26 @@ async def advance(db, job):
 
 
 async def sync_workflow(db, job):
+    if job.state not in ("done", "failed", "uncertain", "cancelled"):
+        return
     workflow_id = job.result.get("workflow_id")
-    if workflow_id and job.state in ("done", "failed", "uncertain", "cancelled"):
+    status = NodeStatus.done if job.state == "done" else NodeStatus.error
+    error = None if status == NodeStatus.done else job.detail
+    if workflow_id:
         node = await db.get(Node, uuid.UUID(workflow_id))
-        status = NodeStatus.done if job.state == "done" else NodeStatus.error
         if node and node.status != NodeStatus.discarded:
             node.status = status
-            node.error = None if status == NodeStatus.done else job.detail
+            node.error = error
         dest = await db.get(Node, job.node_id)
         if dest and dest.status == NodeStatus.running:
             dest.status = status
             dest.error = node.error if node else job.detail
-        await db.commit()
+    await db.commit()
+    if workflow_id:
         await ws_manager.broadcast(str(job.project_id), {"type":"node","node_id": workflow_id,"status":status.value})
+    target_id = workflow_id or str(job.node_id)
+    extra = (job.chat_id,) if job.chat_id and job.chat_id != "000000000000" else ()
+    await node_watch.notify_finished(target_id, status.value, error, extra_chats=extra)
 
 
 async def worker():

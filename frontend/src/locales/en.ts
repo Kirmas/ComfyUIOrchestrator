@@ -323,6 +323,7 @@ export const en = {
   "agent.modelFamily.sonnet": "⚡ efficient · simpler tasks",
   "agent.modelFamily.haiku": "🪙 fastest · quick answers",
   "agent.modelFamily.neon": "⚖️ balanced · main coding & reasoning",
+  "agent.modelFamily.carbon": "💎 flagship · complex engineering & deep reasoning",
   "agent.modelFamily.argon": "💎 premium · separate weekly quota",
   "agent.modelFamily.hydrogen": "🪙 fast · quick tasks & generous limits",
   "agent.modelFamily.oss": "🪶 open weights · simple tasks",

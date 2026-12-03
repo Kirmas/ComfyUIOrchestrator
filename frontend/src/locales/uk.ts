@@ -320,6 +320,7 @@ export const uk: Record<TKey, string> = {
   "agent.modelFamily.sonnet": "⚡ ощадлива · простіші задачі",
   "agent.modelFamily.haiku": "🪙 найшвидша · короткі відповіді",
   "agent.modelFamily.neon": "⚖️ баланс · основна для коду й агентів",
+  "agent.modelFamily.carbon": "💎 флагман · складна інженерія й глибоке мислення",
   "agent.modelFamily.argon": "💎 преміум · окремий тижневий ліміт",
   "agent.modelFamily.hydrogen": "🪙 швидка · прості задачі й щедрі ліміти",
   "agent.modelFamily.oss": "🪶 відкрита · прості задачі",
