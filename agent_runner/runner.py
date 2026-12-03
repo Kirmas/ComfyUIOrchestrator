@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hmac
 import json
 import os
 import re
@@ -173,6 +174,12 @@ uploads and generated images, preserving original bytes. Do not pass local
 generated file paths to upload_reference_image: the server cannot read the
 runner's private directories.
 
+For Studio asset operations use tripo_submit with an existing destination cell.
+The Orchestrator saves the result after the chat ends. When the person specifies a
+Tripo allowance, use tripo_chat_budget to request that total once (0 disables).
+Use tripo_delivery to inspect progress. A budget is permission for requested work,
+not a request to start generating.
+
 You are bound to one project: "{project_name}" (project_id {project_id}).
 Unless the user explicitly names another project, every tool call concerns
 this one -- pass this project_id wherever a tool asks for one.
@@ -203,7 +210,8 @@ show_in_chat(chat_id="{chat_id}", asset_id=<asset id>, caption=<optional descrip
 If this Dev session has no orchestrator MCP connection, the same capability
 is available via POST $ORCH_API_URL/api/agent-chats/$ORCH_CHAT_ID/media with
 JSON {{"asset_id":"...","caption":"..."}} and Bearer $ORCH_API_TOKEN.
-These environment variables are provided by the runner; never print the token.
+For chat-budgeted MCP calls use ORCH_CHAT_MCP_TOKEN as the bearer at /mcp/.
+These environment variables are provided by the runner; never print tokens.
 To copy an existing chat attachment into a graph node, use list_chat_attachments
 and import_chat_attachment with this chat_id, the exact name, and node_id.
 This works for both user uploads and generated images without local paths.
@@ -501,6 +509,11 @@ class Profile:
         return None
 
 
+def chat_mcp_token(key: str, chat_id: str) -> str:
+    identity = f"mcp-chat-v1.{chat_id}"
+    return identity + "." + hmac.digest(key.encode(), identity.encode(), "sha256").hex()
+
+
 class ProjectProfile(Profile):
     kind = "project"
     accepts_images = True
@@ -523,7 +536,7 @@ class ProjectProfile(Profile):
             system_prompt=prompt + skills_prompt(meta["mcp_url"], meta["mcp_token"]),
             isolated=True,
             mcp_url=meta["mcp_url"],
-            mcp_token=meta["mcp_token"],
+            mcp_token=chat_mcp_token(meta["mcp_token"], chat.id),
         )
 
 
@@ -844,6 +857,7 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
             cwd=provider.cwd(chat, spec, profile.cwd(chat)),
             env={**os.environ, **launch.env,
                  "ORCH_CHAT_ID": chat.id,
+                 "ORCH_CHAT_MCP_TOKEN": chat_mcp_token(chat.meta["api_token"], chat.id) if chat.meta.get("api_token") else "",
                  "ORCH_API_URL": chat.meta.get("api_url") or "",
                  "ORCH_API_TOKEN": chat.meta.get("api_token") or ""},
             stdin=asyncio.subprocess.PIPE,
@@ -1400,6 +1414,7 @@ async def update_chat(request: Request):
                 arm_quota_resume(chat)
             elif not enabled:
                 cancel_quota_resume(chat.id)
+        if changed or not enabled:
             await chat.emit({
                 "type": "quota_resume",
                 "auto_resume": enabled,

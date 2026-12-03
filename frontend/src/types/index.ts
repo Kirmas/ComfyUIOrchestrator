@@ -72,6 +72,15 @@ export interface ParamField {
   default?: unknown;
   min?: number;
   max?: number;
+  slider?: {
+    field?: string;
+    toggle: string;
+    when: boolean;
+    default: boolean;
+    max: number;
+    by?: Record<string, { max: number; toggleMax?: number }>;
+  };
+  when?: { field: string; values: string[] };
   options?: string[];
   // "image"/"file" slots only: which AssetKind this slot's resolved picture
   // is semantically expected to be (defaults to "image" when absent) -- e.g.

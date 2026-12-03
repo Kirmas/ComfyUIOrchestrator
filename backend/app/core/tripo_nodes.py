@@ -1,0 +1,154 @@
+"""Studio workflow templates. Grid directions always refer to the project's views."""
+from app.core.job_backend import AssetInput
+
+GENERATORS = {
+    "smart_low_poly_image": ("smart_mesh", "image_to_model"),
+    "smart_low_poly_multiview": ("smart_mesh", "multiview_to_model"),
+    "high_poly_image": ("hd", "image_to_model"),
+    "high_poly_multiview": ("hd", "multiview_to_model"),
+}
+TEXTURERS = {
+    "texture_model": "Multiview",
+    "texture_image": "Image",
+    "texture_text": "Text",
+}
+OPS = {
+    **{slug: "Tripo · " + ("Smart Low Poly Mesh" if family == "smart_mesh" else "High Poly Mesh") +
+       (" · Image" if tool == "image_to_model" else " · Multiview")
+       for slug, (family, tool) in GENERATORS.items()},
+    "uv_unwrap": "Tripo · Smart UV",
+    "texture_model": "Tripo · Multiview Texture",
+    "texture_image": "Tripo · Image Texture",
+    "texture_text": "Tripo · Text Texture",
+    "generate_pbr": "Tripo · PBR",
+}
+PREFIX = "native.tripo_"
+VIEWS = ("front", "left", "right", "back")
+SMART_VERSIONS = {
+    "P2.0": ("Nexus-v2.0-20260801", True, 20000, 25000),
+    "P1.0 - Fast": ("Nexus-v1.0-20260214", False, 20000, 20000),
+}
+HD_VERSIONS = {
+    "H3.5": ("v3.5-20261108", True, 2000000, 5000000),
+    "H3.1": ("v3.1-20260211", True, 1000000, 2000000),
+    "H3.0": ("v3.0-20250812", False, 1000000, 1000000),
+    "H2.5": ("v2.5-20250123", False, 1000000, 1000000),
+}
+SMART_BY_ID = {v[0]: v for v in SMART_VERSIONS.values()}
+HD_BY_ID = {v[0]: v for v in HD_VERSIONS.values()}
+
+
+def provider_tool(op):
+    if op in GENERATORS:
+        return GENERATORS[op][1]
+    if op in TEXTURERS:
+        return "texture_model"
+    return op
+
+
+def fields(op):
+    result = []
+    family, tool = GENERATORS.get(op, (None, op))
+    if not family:
+        result.append(dict(name="mesh", type="file", label="Mesh", required=True))
+    if tool == "image_to_model" or op == "texture_image":
+        result.append(dict(name="image", type="image", label="Image", required=True))
+    if tool in ("multiview_to_model", "texture_model"):
+        result.extend(dict(name=v, label=v.title(), type="image", required=v == "front") for v in VIEWS)
+    if op == "texture_text":
+        result.append(dict(name="prompt_text", type="text", label="Prompt", default=""))
+    if family == "smart_mesh":
+        by = {k: {"max": max_tri, "toggleMax": max_quad} for k, (_, _, max_quad, max_tri) in SMART_VERSIONS.items()}
+        result.extend([
+            dict(name="model_version", type="enum", label="Model", options=list(SMART_VERSIONS), default="P2.0"),
+            dict(name="face_limit", type="int", label="Smart Mesh polygon count", default=4000, min=500, max=25000,
+                 slider=dict(field="model_version", toggle="quad", when=True, default=True, max=20000, by=by)),
+            dict(name="quad", type="bool", label="Smart Mesh quads", default=True,
+                 when=dict(field="model_version", values=[k for k, (_, q, _, _) in SMART_VERSIONS.items() if q])),
+        ])
+    if family == "hd":
+        by = {k: {"max": max_det, "toggleMax": max_std} for k, (_, _, max_std, max_det) in HD_VERSIONS.items()}
+        result.extend([
+            dict(name="model_version", type="enum", label="Model", options=list(HD_VERSIONS), default="H3.5"),
+            dict(name="hd_faces", type="int", label="HD triangle count", default=2000000, min=20000, max=5000000,
+                 slider=dict(field="model_version", toggle="ultra", when=False, default=False, max=2000000, by=by)),
+            dict(name="ultra", type="bool", label="HD detailed geometry", default=False,
+                 when=dict(field="model_version", values=[k for k, (_, u, _, _) in HD_VERSIONS.items() if u])),
+        ])
+    if op in TEXTURERS:
+        result.extend([
+            dict(name="texture_quality", type="enum", label="Texture resolution", options=["2K", "4K", "8K"], default="4K"),
+            dict(name="delight", type="bool", label="Remove lighting", default=True),
+        ])
+    return result
+
+
+def arguments(op, values, with_assets=True):
+    if op not in OPS:
+        raise ValueError("Unknown Tripo workflow")
+    params = {f["name"]: f["default"] for f in fields(op) if "default" in f}
+    params.update(values)
+    args = {}
+    if op in GENERATORS:
+        family, tool = GENERATORS[op]
+        raw_ver = params["model_version"]
+        if family == "smart_mesh":
+            spec = SMART_VERSIONS.get(raw_ver) or SMART_BY_ID.get(raw_ver)
+            if not spec:
+                raise ValueError("Unknown Smart Mesh model version")
+            version, has_quad, max_quad, max_tri = spec
+            quad = bool(params["quad"]) if has_quad else False
+            max_faces = max_quad if quad else max_tri
+            face_limit = params["face_limit"]
+            if not 500 <= face_limit <= max_faces:
+                raise ValueError(f"Smart Mesh allows 500–{max_faces} {'quads' if quad else 'triangles'}")
+            args.update(family=family, model_version=version, texture=False, face_limit=face_limit, quad=quad)
+        if family == "hd":
+            spec = HD_VERSIONS.get(raw_ver) or HD_BY_ID.get(raw_ver)
+            if not spec:
+                raise ValueError("Unknown HD model version")
+            version, has_ultra, max_std, max_det = spec
+            ultra = bool(params["ultra"]) if has_ultra else False
+            max_faces = max_det if ultra else max_std
+            face_limit = params["hd_faces"]
+            if not 20000 <= face_limit <= max_faces:
+                raise ValueError("HD polygon count is outside the range for this geometry quality")
+            args.update(family=family, model_version=version, texture=False, quad=False, face_limit=face_limit)
+            if has_ultra:
+                args["geometry_quality"] = "detailed" if ultra else "standard"
+    if op in TEXTURERS:
+        args.update(texture_quality={"2K": "standard", "4K": "detailed", "8K": "extreme"}[params["texture_quality"]],
+                    delight=bool(params["delight"]))
+        if op == "texture_text" and with_assets:
+            prompt = str(params.get("prompt_text") or "").strip()
+            if not prompt:
+                raise ValueError("Missing prompt_text")
+            args["prompt_text"] = prompt
+    if with_assets:
+        views = {}
+        for f in fields(op):
+            if f["type"] not in ("file", "image"):
+                continue
+            name = f["name"]
+            value = values.get(name)
+            if not isinstance(value, AssetInput):
+                if f["required"]:
+                    raise ValueError("Missing input cell: " + name)
+                continue
+            if value.kind != ("mesh" if name == "mesh" else "image"):
+                raise ValueError("Unexpected asset type for " + name)
+            if name == "mesh":
+                args["source_model_id"] = "asset:" + value.asset_id
+            elif name == "image":
+                args["image_key"] = "asset:" + value.asset_id
+            else:
+                views[{"left":"right", "right":"left"}.get(name, name)] = "asset:" + value.asset_id
+        if op == "texture_model":
+            if len(views) < 2:
+                raise ValueError("Multiview requires at least two views")
+            args["images"] = views
+        elif provider_tool(op) == "multiview_to_model":
+            if len(views) < 2:
+                raise ValueError("Multiview requires at least two views")
+            args.update(views)
+    return args

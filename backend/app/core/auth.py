@@ -1,3 +1,6 @@
+import hmac
+import re
+
 from fastapi import Request, WebSocket, status
 from fastapi.responses import JSONResponse
 
@@ -24,6 +27,11 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
 
     token = _extract_token(request.headers.get("authorization"), request.query_params.get("token"))
+    if path.rstrip("/") == "/mcp" and token:
+        scoped = re.fullmatch(r"(mcp-chat-v1\.([0-9a-f]{12}|[0-9a-fA-F-]{36}))\.([0-9a-f]{64})", token)
+        if scoped and hmac.compare_digest(hmac.digest(settings.api_token.encode(), scoped[1].encode(), "sha256").hex(), scoped[3]):
+            request.state.tripo_chat_id = scoped[2]
+            return await call_next(request)
     if token != settings.api_token:
         # Raising HTTPException here would NOT be caught into a clean response --
         # Starlette's ExceptionMiddleware sits *inside* custom `@app.middleware("http")`

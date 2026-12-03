@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ElementType, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
+import { MeshUvLayout } from "./MeshUvLayout";
 import { assetsApi } from "../api/endpoints";
 import { assetDownloadUrl, resolveAssetUrl } from "../api/client";
 import { useT } from "../i18n";
@@ -558,6 +559,7 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
   const ready = useModelViewerReady();
   const viewerRef = useRef<ModelViewerElement | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [showUv, setShowUv] = useState(false);
   const [wireframe, setWireframe] = useState(false);
   const [normals, setNormals] = useState(false);
   const [bones, setBones] = useState(false);
@@ -700,7 +702,13 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
           style={{ width: "100%", height: "100%" }}
         />
       )}
+      {loaded && showUv && <MeshUvLayout scene={viewerRef.current && threeSceneOf(viewerRef.current)} />}
       <div className="mesh-viewer-toolbar" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className={cx("mesh-tool", showUv && "active")}
+          disabled={!loaded} aria-pressed={showUv} onClick={() => setShowUv(v => !v)}>
+          {t("mesh.uv")}
+        </button>
+        {!showUv && <>
         <button
           type="button"
           className={cx("mesh-tool", wireframe && "active")}
@@ -744,6 +752,7 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
         )}
         {stats && <span className="mesh-viewer-stats">{stats}</span>}
         <MeshAnimationBar anim={anim} />
+        </>}
       </div>
       {!loaded && <div className="mesh-viewer-loading">{t("mesh.loading")}</div>}
     </div>

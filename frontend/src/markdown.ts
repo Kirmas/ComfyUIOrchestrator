@@ -194,6 +194,14 @@ function inline(text: string, opts: MarkdownOptions): string {
       if (target.startsWith("#") && !bang) {
         return hold(`<a class="doc-link" href="#" data-anchor="${decodeAnchor(target.slice(1))}">${shown}</a>`);
       }
+      // Agent replies can cite a checkout file with an optional line number.
+      if (opts.nodeLinks && !bang) {
+        const file = /^\/home\/keresh\/comfy-orchestrator\/([A-Za-z0-9_./-]+?)(?::([1-9]\d*))?$/.exec(target);
+        if (file && file[1].split("/").every(part => part && part !== "." && part !== "..")) {
+          const line = file[2] ? "#L" + file[2] : "";
+          target = "https://github.com/Kirmas/ComfyUIOrchestrator/blob/main/" + file[1] + line;
+        }
+      }
       if (!/^https?:\/\//.test(target)) {
         if (/^[a-z][a-z0-9+.-]*:/i.test(target)) return m;
         return hold(

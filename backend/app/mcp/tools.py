@@ -22,6 +22,7 @@ from pathlib import Path
 from PIL import Image as PILImage
 from sqlalchemy import select
 
+from app.core import tripo_jobs as studio
 from app.core import node_watch
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
 from app.api.routes.design_docs import REF_PATTERN
@@ -75,6 +76,12 @@ async def _delete(path: str) -> None:
     async with get_client() as client:
         r = await client.delete(path)
         raise_for_api_error(r)
+
+
+@mcp_server.tool()
+async def tripo_list_model_assets() -> dict:
+    """Read the connected Tripo Studio MCP model catalogue, using its default page."""
+    return studio.metadata_only(await _get("/api/tripo/models"))
 
 
 # ---------- projects / tracks ----------
@@ -675,6 +682,9 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
     is watching. Which GPU actually takes the job is the scheduler's business,
     not the caller's.
     """
+    node = await _get(f"/api/nodes/{node_id}")
+    if (node.get("node_type") or "").startswith(studio.tripo_nodes.PREFIX):
+        return await studio.start_workflow(uuid.UUID(node_id), chat_id, str(uuid.uuid4()), _tripo_chat())
     use_api = backend == "api"
     if use_api and session_mode == "auto":
         node = await _get(f"/api/nodes/{node_id}")
@@ -1776,3 +1786,168 @@ async def hand_off(chat_id: str, target: str, task: str, reason: str, done_so_fa
         "done_so_far": done_so_far or "",
         "focus": focus or [],
     })
+
+
+@mcp_server.tool()
+async def tripo_save_model(model_id: uuid.UUID, node_id: uuid.UUID, chat_id: str | None = None) -> dict:
+    """Durably download an existing model into node_id. Returns a local delivery job."""
+    return await tripo_submit(chat_id or _tripo_chat() or "000000000000", node_id, "get_model_asset", {"model_id": str(model_id)})
+
+
+def _tripo_chat():
+    request = mcp_server.get_context().request_context.request
+    return getattr(request.state, "tripo_chat_id", None) if request else None
+
+
+@mcp_server.tool()
+async def tripo_catalog(operation: str | None = None) -> dict:
+    """List Studio tools or read one live input schema. Use the full tripo_ name."""
+    from app.api.routes.tripo import verify
+    return await verify(operation)
+
+
+@mcp_server.tool()
+async def tripo_read(operation: str, arguments: dict) -> dict:
+    """Read catalogues, asset metadata, task progress or recovery records. To download a file use tripo_submit with its getter and destination cell."""
+    op = operation.removeprefix("tripo_")
+    if op not in TRIPO_READS:
+        raise ValueError("Expected a Studio read operation")
+    return studio.metadata_only(await studio.call(op, arguments))
+
+
+@mcp_server.tool()
+async def tripo_upload_input(asset_id: uuid.UUID, model: bool = False) -> dict:
+    """Upload a local input for Studio tools. Use model=True for a mesh. Returns its object key."""
+    return {"object_key": await studio.upload_local(str(asset_id), model=model)}
+
+
+TRIPO_READS = {
+    "get_image_asset", "get_image_task", "get_image_task_by_idempotency_key", "get_model_asset",
+    "get_model_export", "get_model_task", "get_model_task_by_idempotency_key", "get_model_task_progress",
+    "get_motion_asset", "list_active_model_tasks", "list_image_assets", "list_model_assets", "list_model_exports",
+    "list_model_tasks", "list_motion_assets", "list_motion_presets",
+}
+
+
+@mcp_server.tool()
+async def tripo_get_model_task(task_id: uuid.UUID) -> dict:
+    """Read the remote Studio task."""
+    return studio.metadata_only(await studio.call("get_model_task", {"task_id": str(task_id)}))
+
+
+@mcp_server.tool()
+async def tripo_submit(chat_id: str, node_id: uuid.UUID, operation: str, arguments: dict) -> dict:
+    """Queue one Studio asset operation; destination asset.single cell is required.
+    Read tripo_catalog for the Studio input schema. Supply idempotency_key in arguments.
+    For local inputs pass asset:<Orchestrator asset UUID> in upload-key fields or view slots.
+    Backend uploads, submits, polls and saves all results even after chat termination.
+    Returns local job_id; inspect with tripo_delivery. Never submit a second intent to poll."""
+    op = operation.removeprefix("tripo_")
+    if op in ("image_to_model", "multiview_to_model"):
+        raise ValueError("Choose tripo_smart_low_poly_image, tripo_smart_low_poly_multiview, tripo_high_poly_image or tripo_high_poly_multiview.")
+    if op in studio.tripo_nodes.OPS:
+        raise ValueError(f"Create a native.tripo_{op} workflow cell, connect its grid inputs and call run_node with chat_id.")
+    return await studio.enqueue(chat_id, operation.removeprefix("tripo_"), arguments, node_id, _tripo_chat())
+
+
+@mcp_server.tool()
+async def tripo_delivery(job_id: uuid.UUID) -> dict:
+    """Read the local job's state, remote task ID and saved Orchestrator asset IDs."""
+    from app.db.models import TripoDelivery
+    async with async_session_maker() as db:
+        job = await db.get(TripoDelivery, job_id)
+        if not job:
+            raise ValueError("Unknown Tripo job")
+        return studio.summary(job)
+
+
+@mcp_server.tool()
+async def tripo_chat_deliveries(chat_id: str, node_id: uuid.UUID | None = None) -> list[dict]:
+    """Recover delivery handles after a chat interruption, optionally for one destination cell."""
+    from app.db.models import TripoDelivery
+    studio.check_chat(chat_id, _tripo_chat())
+    query = select(TripoDelivery).where(TripoDelivery.chat_id == chat_id)
+    if node_id:
+        query = query.where(TripoDelivery.node_id == node_id)
+    async with async_session_maker() as db:
+        return [studio.summary(job) for job in (await db.scalars(query)).all()]
+
+
+@mcp_server.tool()
+async def tripo_account() -> dict:
+    """Read the configured Tripo Studio plan and estimated remaining credits."""
+    from app.core.tripo_account import status
+    return await status()
+
+
+@mcp_server.tool()
+async def tripo_chat_budget(chat_id: str, total_limit: int | None = None) -> dict:
+    """Read chat allowance. To set its cumulative limit, ask for one human Allow card.
+    Zero disables it. Raising/lowering does not reset spent credits. Within a confirmed
+    allowance known estimates need no individual card. Unknown/excess costs ask separately."""
+    authenticated = _tripo_chat()
+    studio.check_chat(chat_id, authenticated)
+    if total_limit is None:
+        return await studio.budget(chat_id)
+    return await studio.set_budget(chat_id, total_limit, authenticated)
+
+
+@mcp_server.tool()
+async def tripo_cancel_model_task(chat_id: str, task_id: uuid.UUID) -> dict:
+    """Request confirmation before cancelling a remote Studio task."""
+    studio.check_chat(chat_id, _tripo_chat())
+    await ask_person(chat_id, "Tripo cancel", f"Скасувати задачу {task_id}?", {})
+    return await studio.call("cancel_model_task", {"task_id": str(task_id)})
+
+
+@mcp_server.tool()
+async def tripo_import_fbx(chat_id: str, node_id: uuid.UUID, asset_id: uuid.UUID, idempotency_key: str) -> dict:
+    """Import an FBX, preserve scale, and save the Studio result to node_id."""
+    return await tripo_submit(chat_id, node_id, "import_model", {
+        "resource_key": f"asset:{asset_id}", "skip_normalization": True, "idempotency_key": idempotency_key})
+
+
+
+
+@mcp_server.tool()
+async def tripo_run_workflow(chat_id: str, track_id: uuid.UUID, step_index: int, operation: str,
+                             idempotency_key: str, params: dict, inputs: list[dict] | None = None) -> dict:
+    """Create or reuse a visible Tripo workflow at this grid position and run it once.
+    Use for uv_unwrap, texture_model or generate_pbr. Mesh generation also has dedicated Smart Low Poly and High Poly tools.
+    Inputs follow create_node's cell_index convention, in project view order Front, Left, Right, Back.
+    Model-processing nodes take the mesh first. Saves results in a bound output cell.
+    Reuse the intent key on a retry. For other Studio operations use tripo_submit."""
+    auth = _tripo_chat()
+    studio.check_chat(chat_id, auth)
+    if operation not in studio.tripo_nodes.OPS:
+        raise ValueError("Unknown Studio workflow type")
+    kind = studio.tripo_nodes.PREFIX + operation
+    async with async_session_maker() as db:
+        from app.api.routes.nodes import _node_at
+        node = await _node_at(db, track_id, step_index)
+        if node:
+            if node.node_type != kind or any(node.params.get(k) != v for k,v in params.items()) or (inputs is not None and inputs != node.inputs):
+                raise ValueError("This cell already contains a different workflow or settings")
+            nid = node.id
+        else:
+            created = await create_node(str(track_id), step_index, kind, params, inputs=inputs)
+            nid = uuid.UUID(created["id"])
+    return await studio.start_workflow(nid, chat_id, idempotency_key, auth)
+
+
+def register_mesh_workflow(slug):
+    async def run(chat_id: str, track_id: uuid.UUID, step_index: int, idempotency_key: str,
+                  params: dict, inputs: list[dict] | None = None) -> dict:
+        return await tripo_run_workflow(chat_id, track_id, step_index, slug, idempotency_key, params, inputs)
+
+    title = studio.tripo_nodes.OPS[slug]
+    fields = studio.tripo_nodes.fields(slug)
+    slots = ", ".join(f["name"] for f in fields if f["type"] == "image")
+    options = ", ".join(f["name"] for f in fields if f["type"] != "image")
+    mcp_server.tool(name="tripo_" + slug, description=f"{title}. Create or reuse the grid node and run it. "
+                    f"Input cell slots in order: {slots}. Params (empty dict uses defaults): {options}. "
+                    "Reuse idempotency_key when retrying. Results are saved automatically.")(run)
+
+
+for mesh_slug in studio.tripo_nodes.GENERATORS:
+    register_mesh_workflow(mesh_slug)

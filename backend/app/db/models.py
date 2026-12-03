@@ -858,3 +858,29 @@ class AgentSkill(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class TripoBudget(Base):
+    __tablename__ = "tripo_budgets"
+    chat_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    ceiling: Mapped[int] = mapped_column(Integer)
+    spent: Mapped[int] = mapped_column(Integer)
+
+
+class TripoDelivery(Base):
+    __tablename__ = "tripo_deliveries"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    chat_id: Mapped[str] = mapped_column(String(36))
+    tool: Mapped[str] = mapped_column(String(80))
+    intent: Mapped[str] = mapped_column(String(128))
+    node_id: Mapped[uuid.UUID] = mapped_column(GUID())
+    project_id: Mapped[uuid.UUID] = mapped_column(GUID())
+    arguments: Mapped[dict] = mapped_column(JSONVariant)
+    estimate: Mapped[int | None] = mapped_column(Integer)
+    budgeted: Mapped[bool] = mapped_column(Boolean, default=False)
+    state: Mapped[str] = mapped_column(String(24))
+    task_id: Mapped[str | None] = mapped_column(String(64))
+    result: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    next_check: Mapped[float] = mapped_column(Float, default=0)
+    detail: Mapped[str | None] = mapped_column(Text)
+    __table_args__ = (UniqueConstraint("chat_id", "tool", "intent"),)

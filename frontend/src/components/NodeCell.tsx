@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
-import { assetDownloadUrl, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
+import { api, assetDownloadUrl, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
 import { assetsApi, dashboardsApi, nodesApi, nodeTemplatesApi } from "../api/endpoints";
 import { detectCropGroups, resolveCropImageField } from "../cropUtils";
 import { isFileDrag } from "../dragUtils";
@@ -12,7 +12,7 @@ import { resolveSlotAsset } from "../slotResolution";
 import { useProjectStore } from "../state/projectStore";
 import { defaultInputsForSchema, groupTemplatesByCategory, slotFields } from "../templateUtils";
 import { openAgentChat } from "../agentNav";
-import type { Asset, AssetKind, Backend, Capability, Dashboard, InputRef, Job, NodeItem, NodeStatus, NodeTemplate } from "../types";
+import type { Asset, AssetKind, Backend, Capability, Dashboard, InputRef, Job, NodeItem, NodeStatus, NodeTemplate, ParamField } from "../types";
 import { useT, type TFunc } from "../i18n";
 import { backendColors, cx, formatDuration } from "../utils";
 import { capabilityUsesMultiAngleLora } from "../multiAngleLora";
@@ -28,6 +28,7 @@ import { MultiAngleBuilder } from "./MultiAngleBuilder";
 import { MeshThumb, MeshViewer, meshViewUrl } from "./Mesh3D";
 import { AssetNameDialog } from "./AssetNameDialog";
 import { BridgeSendButton } from "./BridgeSend";
+import { refreshTripoBalance, useTripoBalance } from "./TripoPlan";
 import { ReferencePicker } from "./ReferencePicker";
 import { ZoomableImage } from "./ZoomableImage";
 
@@ -1263,6 +1264,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
   // BaseAssetNodeView's compact size). Everything else (slot sources, param
   // fields, variants, backend) lives behind this modal so the node stays the
   // same footprint whether it has 2 fields or 20.
+  const picker = useRef<HTMLDialogElement>(null);
   const [paramsOpen, setParamsOpen] = useState(false);
   // Which text field currently has the "from ideas" picker open, if any.
   const [ideaPickerField, setIdeaPickerField] = useState<string | null>(null);
@@ -1599,7 +1601,19 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       setNode(updated);
     }
   };
-  const updateParam = (name: string, value: unknown) => updateParams({ [name]: value });
+  const updateParam = (name: string, value: unknown) => {
+    const patch: Record<string, unknown> = { [name]: value };
+    const nextParams = { ...latestParams.current, ...patch };
+    const allFields = template?.param_schema.fields ?? [];
+    for (const field of allFields) {
+      if (field.slider && (field.slider.toggle === name || field.slider.field === name)) {
+        const nextMax = sliderMax(field, allFields, nextParams);
+        const count = Number(nextParams[field.name] ?? field.default);
+        if (count > nextMax) patch[field.name] = nextMax;
+      }
+    }
+    return updateParams(patch);
+  };
 
   const setSlotSource = async (slotIndex: number, ref: InputRef) => {
     const inputs = [...node.inputs];
@@ -1608,7 +1622,31 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
     setNode(updated);
   };
 
+  const studioOp = node.node_type?.startsWith("native.tripo_") ? node.node_type.slice("native.tripo_".length) : null;
+  const studioBalance = useTripoBalance(Boolean(studioOp));
+  const [studioPrice, setStudioPrice] = useState<number | null>(null);
+  const [studioError, setStudioError] = useState("");
+  useEffect(() => {
+    let active = true;
+    setStudioPrice(null);
+    setStudioError("");
+    if (studioOp) api.post<{credits:number}>("/api/tripo/estimate", {operation:studioOp, params:node.params ?? {}})
+      .then(result => { if (active) setStudioPrice(result.credits); })
+      .catch(e => { if (active) setStudioError(String(e)); });
+    return () => { active = false; };
+  }, [studioOp, node.params]);
+
   const generate = async () => {
+    if (studioOp) {
+      if (studioPrice === null) return;
+      try {
+        setStudioError("");
+        await api.post("/api/tripo/workflows/" + node.id + "/run", {credits:studioPrice, intent:crypto.randomUUID?.() ?? String(Date.now()) + "-" + node.id});
+        setNode(await nodesApi.get(node.id));
+        void refreshTripoBalance();
+      } catch (e) { setStudioError(String(e)); }
+      return;
+    }
     const updated = await nodesApi.generate(node.id);
     setNode(updated);
   };
@@ -1638,7 +1676,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
   const [payConfirmAction, setPayConfirmAction] = useState<null | "generate" | "reroll">(null);
 
   const requestGenerate = () => {
-    if (node.use_api && apiCapability) setPayConfirmAction("generate");
+    if (studioOp || (node.use_api && apiCapability)) setPayConfirmAction("generate");
     else generate();
   };
   const requestReroll = () => {
@@ -1734,13 +1772,14 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
           f.type !== "seed" &&
           !cropFieldNames.has(f.name) &&
           !maskFieldNames.has(f.name) &&
-          !layerMaskFieldNames.has(f.name),
+          !layerMaskFieldNames.has(f.name) &&
+          isFieldVisible(f, template.param_schema.fields, node.params),
       )
       .map((field) => (
         <div key={field.name} className="field-row">
           <label>{field.label ?? field.name}</label>
           {field.type === "enum" ? (
-            <select value={(node.params[field.name] as string) ?? ""} onChange={(e) => updateParam(field.name, e.target.value)}>
+            <select value={(node.params[field.name] as string) ?? (field.default as string) ?? ""} onChange={(e) => updateParam(field.name, e.target.value)}>
               {(field.options ?? []).map((opt) => (
                 <option key={opt} value={opt}>
                   {opt}
@@ -1862,6 +1901,10 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                 </button>
               )}
             </>
+          ) : field.slider ? (
+            <PolygonSlider label={field.label ?? field.name} value={Number(node.params[field.name] ?? field.default)}
+              min={field.min!} max={sliderMax(field, template.param_schema.fields, node.params)}
+              onCommit={value => updateParam(field.name, value)} />
           ) : field.type === "bool" ? (
             <input
               type="checkbox"
@@ -1899,10 +1942,10 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       title={canEditParams ? t("cell.editParamsHint") : undefined}
     >
       <div className="node-cell-header">
-        <span title={customLabel ? template?.name : undefined}>{displayName}</span>
+        <span title={customLabel ? template?.name : undefined}>{studioOp && <img className="tripo-mark" src="/tripo-studio.png" alt="Tripo" />}{studioOp && !customLabel && !collapseInfo ? displayName.replace(/^Tripo · /, "") : displayName}</span>
         {isNative && !collapseInfo && (
-          <span className="native-pill" title={t("cell.nativeTitle")}>
-            {t("cell.native")}
+          <span className="native-pill" title={studioOp ? "Tripo Studio MCP" : t("cell.nativeTitle")}>
+            {studioOp ? "API" : t("cell.native")}
           </span>
         )}
         {collapseInfo && (
@@ -1983,39 +2026,47 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       </div>
 
       {!template && (
-        <select onChange={(e) => chooseTemplate(e.target.value)} value="" onClick={(e) => e.stopPropagation()}>
-          <option value="" disabled>
-            {t("cell.selectNodeType")}
-          </option>
-          {/* Grouped so native (code-registry, no DB row) and template.<slug>
-              (uploaded workflow.json) types are visually distinguishable
-              here too, not just on the placed cell. */}
-          <optgroup label={t("cell.groupNative")}>
-            {templates
-              .filter((t) => t.node_type.startsWith("native."))
-              .map((t) => (
-                <option key={t.id} value={t.id}>
-                  ⚡ {t.name}
-                </option>
-              ))}
-          </optgroup>
-          {groupTemplatesByCategory(templates).map(([category, items, only]) => (
-            <optgroup
-              key={category}
-              label={
-                only
-                  ? t("cell.groupTemplates")
-                  : `${t("cell.groupTemplates")} · ${category || t("cell.categoryOther")}`
-              }
-            >
-              {items.map((tpl) => (
-                <option key={tpl.id} value={tpl.id}>
-                  {tpl.name}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
+        <>
+          <button aria-haspopup="dialog" onClick={event => {
+            event.stopPropagation();
+            const dialog = picker.current;
+            if (!dialog) return;
+            dialog.showModal();
+            const anchor = event.currentTarget.getBoundingClientRect();
+            dialog.style.left = Math.max(4, Math.min(anchor.left, window.innerWidth - dialog.offsetWidth - 4)) + "px";
+            dialog.style.top = Math.max(4, Math.min(anchor.bottom, window.innerHeight - dialog.offsetHeight - 4)) + "px";
+          }}>{t("cell.selectNodeType")} ▾</button>
+          {createPortal(<dialog ref={picker} className="workflow-type-picker" aria-label={t("cell.selectNodeType")}
+            onDoubleClick={e => e.stopPropagation()}
+            onClick={e => {
+              e.stopPropagation();
+              if (e.target === e.currentTarget) e.currentTarget.close();
+            }}
+            onKeyDown={e => {
+              if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+              const buttons = Array.from(e.currentTarget.querySelectorAll("button"));
+              const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+              buttons[(index + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+              e.preventDefault();
+            }}>
+            {[
+              [t("cell.groupNative"), templates.filter(i => i.node_type.startsWith("native.") && !i.node_type.startsWith("native.tripo_"))],
+              [t("cell.groupExternalApi"), templates.filter(i => i.node_type.startsWith("native.tripo_"))],
+              ...groupTemplatesByCategory(templates).map(([category, items, only]) =>
+                [only ? t("cell.groupTemplates") : t("cell.groupTemplates") + " · " + (category || t("cell.categoryOther")), items] as const),
+            ].map(entry => {
+              const [label, items] = entry as readonly [string, typeof templates];
+              return items.length > 0 && <section key={label} aria-label={label}>
+                <strong>{label}</strong>
+                {items.map(item => <button key={item.id} onClick={() => {
+                  picker.current?.close();
+                  void chooseTemplate(item.id);
+                }}>{item.node_type.startsWith("native.tripo_") ? <><img className="tripo-mark" src="/tripo-studio.png" alt="Tripo" />{item.name.replace(/^Tripo · /, "")}</>
+                  : (item.node_type.startsWith("native.") ? "⚡ " : "") + item.name}</button>)}
+              </section>;
+            })}
+          </dialog>, document.body)}
+        </>
       )}
 
       {template && (
@@ -2171,6 +2222,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       {/* An agent task fails for a reason only the job carries (the agent's own
           words: "the mesh has no head"); the node's own message is the generic
           "all variants failed". */}
+      {studioError && <div role="alert">{studioError}</div>}
       {agentJobError && <div className="error-text">{agentJobError}</div>}
       {agentChatId && (
         <div onClick={(e) => e.stopPropagation()}>
@@ -2192,15 +2244,15 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
 
       {template && !collapseInfo && (
         <div className="node-actions" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-          <button className="primary" onClick={requestGenerate} disabled={node.status === "queued" || node.status === "running"}>
-            {t("cell.generate")}
+          <button className="primary" onClick={requestGenerate} disabled={(!!studioOp && studioPrice === null) || node.status === "queued" || node.status === "running"}>
+            {t("cell.generate")}{studioOp && ` · ≈ ${studioPrice ?? "…"} Tripo`}
           </button>
           {(node.status === "queued" || node.status === "running") && (
             <button onClick={cancel} title={t("cell.cancelRunTitle")}>
               {t("common.cancel")}
             </button>
           )}
-          {(node.status === "done" || node.status === "error") && (
+          {!studioOp && (node.status === "done" || node.status === "error") && (
             <button onClick={requestReroll} title={t("cell.rerollTitle")}>
               {t("cell.reroll")}
             </button>
@@ -2208,22 +2260,32 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
           <button onClick={discard} disabled={node.status === "discarded"}>
             {t("cell.discard")}
           </button>
+          {studioOp && studioBalance !== null && (
+            <span style={{ fontSize: 11, color: "var(--muted)", alignSelf: "center" }}>
+              {t("tripo.balanceShort", { balance: studioBalance.toLocaleString() })}
+            </span>
+          )}
         </div>
       )}
 
       {payConfirmAction &&
         createPortal(
           <div className="image-modal-backdrop" onClick={() => setPayConfirmAction(null)}>
-            <div className="image-modal-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 380 }}>
+            <div className="params-modal-content confirm-modal" onClick={(e) => e.stopPropagation()}>
               <div className="node-cell-header">
                 <span>{t("cell.paidTitle")}</span>
               </div>
               <p style={{ fontSize: 13 }}>
                 {t("cell.paidBodyPrefix")}
-                <strong>{apiBackend?.name ?? apiBackend?.provider ?? t("cell.paidApiFallback")}</strong>
+                <strong>{studioOp ? `Tripo Studio · ≈ ${studioPrice ?? "…"}` : apiBackend?.name ?? apiBackend?.provider ?? t("cell.paidApiFallback")}</strong>
                 {apiCapability?.config.model_id ? ` (${apiCapability.config.model_id as string})` : ""}
                 {t("cell.paidBodySuffix")}
               </p>
+              {studioOp && studioBalance !== null && (
+                <p style={{ fontSize: 12, color: "var(--muted)", marginTop: -4 }}>
+                  {t("tripo.balanceShort", { balance: studioBalance.toLocaleString() })}
+                </p>
+              )}
               <div className="node-actions">
                 <button className="primary" onClick={confirmPaidAction}>
                   {t("cell.confirmPaid")}
@@ -2833,4 +2895,47 @@ export function NodeCell(props: Props) {
     return <View {...props} />;
   }
   return props.node.kind === "asset" ? <BaseAssetNodeView {...props} /> : <BaseWorkflowNodeView {...props} />;
+}
+
+function isFieldVisible(field: ParamField, fields: ParamField[], params: Record<string, unknown>): boolean {
+  if (!field.when) return true;
+  const controller = fields.find((f) => f.name === field.when!.field);
+  const val = String(params[field.when.field] ?? controller?.default ?? "");
+  return field.when.values.includes(val);
+}
+
+function sliderMax(field: ParamField, fields: ParamField[], params: Record<string, unknown>): number {
+  const s = field.slider!;
+  const controller = s.field ? fields.find((f) => f.name === s.field) : undefined;
+  const key = s.field ? String(params[s.field] ?? controller?.default ?? "") : "";
+  const limits = key ? s.by?.[key] : undefined;
+  const toggled = (params[s.toggle] ?? s.default) === s.when;
+  if (limits) return toggled ? (limits.toggleMax ?? limits.max) : limits.max;
+  return toggled ? s.max : field.max!;
+}
+
+function PolygonSlider({ label, value, min, max, onCommit }: {
+  label: string; value: number; min: number; max: number; onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    const commit = () => {
+      setDraft(null);
+      if (el.valueAsNumber !== value) onCommit(el.valueAsNumber);
+    };
+    el.addEventListener("change", commit);
+    return () => el.removeEventListener("change", commit);
+  }, [value, onCommit]);
+  const current = Math.min(max, Math.max(min, draft ?? value));
+  return <div>
+    <output>{current.toLocaleString()}</output>
+    <input ref={input} type="range" aria-label={label} min={min} max={max} step={1} value={current}
+      onInput={event => setDraft(event.currentTarget.valueAsNumber)} style={{width:"100%"}} />
+    <div style={{display:"flex", justifyContent:"space-between", color:"var(--muted)"}}>
+      <span>{min.toLocaleString()}</span><span>{max.toLocaleString()}</span>
+    </div>
+  </div>;
 }

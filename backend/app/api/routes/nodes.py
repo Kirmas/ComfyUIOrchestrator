@@ -709,6 +709,9 @@ async def create_node(payload: NodeCreate, request: Request, db: AsyncSession = 
         await set_scope_start_kind(db, track.project_id, track.dashboard_id, start_kind)
     resolved_kind = _kind_for_step(start_kind, payload.step_index)
 
+    if (payload.node_type or "").startswith("native.tripo_") and resolved_kind != NodeKind.workflow:
+        raise HTTPException(422, "Choose a workflow column for Tripo")
+
     data = payload.model_dump(mode="json")
     data["kind"] = resolved_kind
     by_agent = request.headers.get(AGENT_ACTOR_HEADER) == "agent"
@@ -1162,6 +1165,8 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         raise HTTPException(404, "Node not found")
     if node.kind != NodeKind.workflow:
         raise HTTPException(400, "Only workflow-kind nodes can be generated -- asset nodes are filled by upload or by their source workflow")
+    if (node.node_type or "").startswith("native.tripo_"):
+        raise HTTPException(409, "Run the Studio workflow with a confirmed estimate or chat approval")
     await _reject_if_locked(db, node)
     if node.status in (NodeStatus.queued, NodeStatus.running):
         raise HTTPException(409, "Node is already generating")
@@ -1200,6 +1205,14 @@ async def cancel_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     node = await db.get(Node, node_id)
     if not node:
         raise HTTPException(404, "Node not found")
+    if (node.node_type or "").startswith("native.tripo_"):
+        from app.core.tripo_jobs import cancel_workflow
+        try:
+            await cancel_workflow(db, node)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        await db.refresh(node)
+        return node
     result = await db.execute(
         select(Job.id).where(
             Job.node_id == node_id,
@@ -1237,6 +1250,8 @@ async def reroll_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         raise HTTPException(404, "Node not found")
     if old.kind != NodeKind.workflow:
         raise HTTPException(400, "Only workflow-kind nodes can be re-rolled -- re-upload to an asset node instead")
+    if (old.node_type or "").startswith("native.tripo_"):
+        raise HTTPException(409, "Use the Studio workflow Generate button for a fresh result")
     await _reject_if_locked(db, old)
 
     # Discard every output the old node ever produced too (own_output_nodes,

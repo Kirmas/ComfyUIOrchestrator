@@ -1,0 +1,502 @@
+"""Studio submissions and downloads are owned by the API worker, independently of the MCP request."""
+import asyncio
+import json
+import logging
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+import jsonschema
+from sqlalchemy import select, update
+
+from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
+from app.api.routes.tripo import studio_session, verify
+from app.core import tripo_nodes
+from app.core.storage import get_storage
+from app.core.upload_type import resolve_upload
+from app.core.ws_manager import ws_manager
+from app.db.base import async_session_maker
+from app.db.models import Asset, Node, NodeStatus, Track, TripoBudget, TripoDelivery
+
+log = logging.getLogger(__name__)
+IMAGE = {"generate_multiview_images", "split_image", "upscale_image"}
+MODELING = {"text_to_model", "image_to_model", "multiview_to_model"}
+FETCH = {"get_model_asset": "model", "get_image_asset": "image", "get_motion_asset": "motion", "get_model_export": "export"}
+FIXED = {**dict.fromkeys(FETCH, 0), "complete_model": 0, "import_model": 0, "copy_model": 0, "export_model": 0, "generate_multiview_images": 0,
+         "split_image": 0, "upscale_image": 10, "uv_unwrap": 20, "generate_pbr": 5, "segment_model": 40,
+         "smart_low_poly_model": 30, "rig_model": 20, "retarget_model": 10}
+WRITES = {*IMAGE, *MODELING, *FIXED, "complete_model", "remesh_model", "text_to_motion", "texture_model", "texture_upscale"}
+ACTIVE = ("queued", "submitting", "polling")
+# Deployment runs a single uvicorn service. Serialize admission and deduplicate concurrent retries.
+admission_lock = asyncio.Lock()
+
+
+def cost(op, args):
+    if op in FIXED:
+        return FIXED[op]
+    if op == "text_to_motion" and len(args["segments"]) == 1:
+        return 20  # multiple segments have no documented unit price
+    if op == "texture_upscale":
+        return 10 if args.get("texture_quality") == "detailed" else None
+    if op == "remesh_model":
+        return 10 if args.get("quad") else 5
+    texture = {"standard": 10, "detailed": 20, "extreme": 30}.get(args.get("texture_quality", "standard"))
+    if op == "texture_model" and texture is not None:
+        return texture + (5 if args.get("style_image_key") else 0)
+    if op in MODELING:
+        version = args.get("model_version")
+        base = {"v2.5-20250123": 15, "v3.0-20250812": 15, "v3.1-20260211": 15, "v3.5-20261108": 30,
+                "Nexus-v1.0-20260214": 35, "Nexus-v2.0-20260801": 100}.get(version)
+        if base is None or texture is None:
+            return None
+        return (base + (texture if args.get("texture") else 0) + (5 if args.get("pbr") else 0)
+                + (5 if args.get("family") == "hd" and args.get("quad") else 0)
+                + (15 if args.get("geometry_quality") == "detailed" else 0) + (30 if args.get("generate_parts") else 0))
+    # No reliable unit price: never spend an allowance on this operation.
+    return None
+
+
+async def call(op, args):
+    async with studio_session() as session:
+        result = await session.call_tool("tripo_" + op, args)
+    if result.isError:
+        detail = " ".join(getattr(c, "text", "") for c in result.content).lower()
+        if op.startswith("get_") and any(v in detail for v in ("not found", "not_found", "does not exist", "404")):
+            raise FileNotFoundError(op)
+        raise RuntimeError(f"Tripo rejected {op}")
+    return result.structuredContent or json.loads(result.content[0].text)
+
+
+def check_chat(claimed, authenticated):
+    if not CHAT_ID_RE.fullmatch(claimed) or (authenticated and claimed != authenticated):
+        raise ValueError("Use the current Orchestrator chat ID")
+
+
+async def budget(chat_id):
+    async with async_session_maker() as db:
+        row = await db.get(TripoBudget, chat_id)
+        return {"limit": row.ceiling if row else 0, "reserved": row.spent if row else 0,
+                "remaining": max(0, row.ceiling-row.spent) if row else 0}
+
+
+async def set_budget(chat_id, limit, authenticated):
+    check_chat(chat_id, authenticated)
+    if limit < 0 or limit > 2_000_000_000:
+        raise ValueError("Invalid credit limit")
+    if limit and not authenticated:
+        raise ValueError("A chat-bound MCP connection is required to enable a budget")
+    await ask_person(chat_id, "Tripo Studio budget",
+                     f"Ліміт цього чату: {limit} Studio-кредитів за оцінкою. Уже зарезервовані витрати враховуються.",
+                     {"chat_id": chat_id, "total_limit": limit})
+    async with admission_lock, async_session_maker() as db:
+        row = await db.get(TripoBudget, chat_id)
+        if row:
+            row.ceiling = limit
+        else:
+            db.add(TripoBudget(chat_id=chat_id, ceiling=limit, spent=0))
+        await db.commit()
+    return await budget(chat_id)
+
+
+def summary(job):
+    return {"job_id": str(job.id), "operation": job.tool, "status": job.state, "task_id": job.task_id,
+            "node_id": str(job.node_id), "estimated_credits": job.estimate, "detail": job.detail, **job.result}
+
+
+async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, confirmed=False):
+    check_chat(chat, authenticated)
+    if op not in WRITES:
+        raise ValueError("Unsupported asset operation")
+    schema = (await verify("tripo_" + op))["schema"]
+    validation = dict(args)
+    for field in ("source_model_id", "model_id", "image_id"):
+        if isinstance(validation.get(field), str) and validation[field].startswith("asset:"):
+            validation[field] = str(uuid.UUID(validation[field][6:]))
+    jsonschema.validate(validation, schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER)
+    key = str(node_id) + ":" + str(next(iter(args.values()))) if op in FETCH else args["idempotency_key"]
+    if not key.strip() or key != key.strip():
+        raise ValueError("Invalid idempotency key")
+    estimate = cost(op, args)
+    approved = confirmed
+    while True:
+        async with admission_lock, async_session_maker() as db:
+            row = await db.scalar(select(TripoDelivery).where(TripoDelivery.chat_id == chat,
+                                 TripoDelivery.tool == op, TripoDelivery.intent == key))
+            if row:
+                if row.arguments != args or (row.result.get("workflow_id") != str(node_id) if workflow else row.node_id != node_id):
+                    raise ValueError("This intent already belongs to another destination or request")
+                return summary(row)
+            node = await db.get(Node, node_id)
+            expected = tripo_nodes.PREFIX + workflow if workflow else "asset.single"
+            if not node or node.node_type != expected or node.status == NodeStatus.discarded:
+                raise ValueError("Choose an existing asset.single destination cell")
+            track = await db.get(Track, node.track_id)
+            reserved = False
+            if authenticated and estimate and not approved:
+                reserved = bool((await db.execute(update(TripoBudget).where(
+                    TripoBudget.chat_id == chat, TripoBudget.ceiling - TripoBudget.spent >= estimate
+                ).values(spent=TripoBudget.spent + estimate))).rowcount)
+            if estimate == 0 or approved or reserved:
+                info = {}
+                if workflow:
+                    from app.worker.tasks import _claim_new_output_cell
+                    from app.api.routes.nodes import _reject_if_locked
+                    await _reject_if_locked(db, node)
+                    if node.status in (NodeStatus.queued, NodeStatus.running):
+                        raise ValueError("Workflow is already running")
+                    info["workflow_id"] = str(node.id)
+                    node.status = NodeStatus.running
+                    node.error = None
+                    node = await _claim_new_output_cell(db, node, True)
+                job = TripoDelivery(chat_id=chat, tool=op, intent=key, node_id=node.id, project_id=track.project_id,
+                                    arguments=args, estimate=estimate, budgeted=reserved, state="queued", result=info, next_check=0)
+                db.add(job)
+                await db.commit()
+                if workflow:
+                    for changed in (info["workflow_id"], str(node.id)):
+                        await ws_manager.broadcast(str(track.project_id), {"type":"node", "node_id":changed, "status":"running"})
+                return summary(job)
+        price = f"≈ {estimate} Studio-кредитів" if estimate is not None else "точна оцінка недоступна"
+        await ask_person(chat, "Tripo " + op, f"{op}: {price}. Окремий дозвіл на один запуск.",
+                         {"node_id": str(node_id), "operation": op, "settings": args})
+        approved = True
+
+
+async def upload_local(asset_id, model=False):
+    async with async_session_maker() as db:
+        asset = await db.get(Asset, uuid.UUID(asset_id))
+        if not asset:
+            raise ValueError("Local input asset does not exist")
+        uploaded = (asset.meta or {}).get("tripo_uploaded_image_id")
+        if uploaded and not model:
+            try:
+                await call("get_image_asset", {"image_id": uploaded})
+                return uploaded
+            except FileNotFoundError:
+                pass
+        data = await asyncio.to_thread(get_storage().get_object, asset.storage_key)
+        mime = asset.mime_type
+    if model:
+        fmt = {"model/fbx": "fbx", "model/gltf-binary": "glb", "model/stl": "stl", "model/obj": "obj"}.get(mime)
+        if not fmt or not 0 < len(data) <= 100*1024**2:
+            raise ValueError("Unsupported model format or size")
+        op, args, content_type = "create_model_upload_grant", {"format": fmt}, "application/octet-stream"
+    else:
+        if mime not in ("image/jpeg", "image/png", "image/webp") or not 0 < len(data) <= 20*1024**2:
+            raise ValueError("Unsupported reference image format or size")
+        op, args, content_type = "create_image_upload_grant", {"content_type": mime}, mime
+    grant = (await call(op, {**args, "size_bytes": len(data)}))["upload_grant"]
+    if not grant["upload_url"].startswith("https://"):
+        raise ValueError("Invalid upload grant")
+    async with httpx.AsyncClient(timeout=120) as client:
+        res = await client.put(grant["upload_url"], content=data, headers={"Content-Type": content_type, **grant["required_headers"]})
+    if not res.is_success:
+        raise RuntimeError("Tripo upload failed")
+    if not model and grant.get("image_id"):
+        async with async_session_maker() as db:
+            asset = await db.get(Asset, uuid.UUID(asset_id))
+            asset.meta = {**(asset.meta or {}), "tripo_uploaded_image_id": grant["image_id"]}
+            await db.commit()
+    return grant["object_key"]
+
+
+class InputPending(Exception):
+    pass
+
+
+async def local_model(db, job, asset_id):
+    asset = await db.get(Asset, uuid.UUID(asset_id))
+    if not asset:
+        raise ValueError("Missing local mesh")
+    meta = dict(asset.meta or {})
+    rid = meta.get("tripo_id")
+    if rid:
+        try:
+            await call("get_model_asset", {"model_id": rid})
+            return rid
+        except FileNotFoundError:
+            meta.pop("tripo_id")
+    pending = meta.get("tripo_import")
+    if not pending:
+        key = await upload_local(asset_id, model=True)
+        pending = {"key": str(uuid.uuid4()), "object": key}
+        meta["tripo_import"] = pending
+        asset.meta = meta.copy()
+        await db.commit()
+        response = await call("import_model", {"resource_key": key, "skip_normalization": True,
+                              "use_original_uv": True, "idempotency_key": pending["key"]})
+    elif pending.get("task"):
+        response = await call("get_model_task", {"task_id": pending["task"]})
+    else:
+        response = await call("get_model_task_by_idempotency_key", {"creation_tool": "tripo_import_model",
+                              "idempotency_key": pending["key"]})
+        if not response.get("found") or response.get("admission_unconfirmed"):
+            raise ValueError("Studio model import could not be confirmed")
+    task = response.get("task", response)
+    if task.get("status") == "success":
+        rid = task["model_ids"][0]
+        meta.pop("tripo_import", None)
+        asset.meta = {**meta, "tripo_id": rid}
+        await db.commit()
+        return rid
+    if task.get("status", "").lower() in {"failed","error","cancelled","expired","rejected"}:
+        meta.pop("tripo_import", None)
+        asset.meta = meta
+        await db.commit()
+        raise ValueError("Studio model import failed")
+    asset.meta = {**meta, "tripo_import": {**pending, "task": task["task_id"]}}
+    await db.commit()
+    raise InputPending()
+
+
+async def prepare(job, db=None):
+    args = dict(job.arguments)
+    # Namespace provider keys: two chats can both call their first job "first".
+    args["idempotency_key"] = str(job.id)
+    def is_local(value):
+        return isinstance(value, str) and value.startswith("asset:")
+    for field in ("source_model_id", "model_id"):
+        if is_local(args.get(field)):
+            args[field] = await local_model(db, job, args[field][6:])
+    if is_local(args.get("image_id")):
+        aid = args.pop("image_id")[6:]
+        asset = await db.get(Asset, uuid.UUID(aid))
+        rid = (asset.meta or {}).get("tripo_id") if asset else None
+        if rid and job.tool in IMAGE:
+            try:
+                await call("get_image_asset", {"image_id": rid})
+                args["image_id"] = rid
+            except FileNotFoundError:
+                pass
+        if "image_id" not in args:
+            field = "resource_key" if job.tool in ("upscale_image", "split_image") else "image_key"
+            args[field] = "asset:" + aid
+    for field in ("image_key", "resource_key", "style_image_key", "front", "back", "left", "right"):
+        if is_local(args.get(field)):
+            args[field] = await upload_local(args[field][6:], model=job.tool == "import_model")
+    if "images" in args:
+        args["images"] = {k: await upload_local(v[6:]) if is_local(v) else v for k,v in args["images"].items()}
+    return args
+
+
+def metadata_only(value):
+    """Expose stable metadata to the agent; file retrieval goes through a destination cell."""
+    if isinstance(value, dict):
+        return {key: metadata_only(item) for key, item in value.items()
+                if not key.endswith("_url") and key != "url"}
+    if isinstance(value, list):
+        return [metadata_only(item) for item in value]
+    return value
+
+
+def outputs(task):
+    """Use authoritative result IDs so temporary download URLs can be refreshed."""
+    retarget = task.get("retarget_result")
+    if retarget:
+        return [("clip", retarget["model_id"], retarget.get("animation_clip", ""))]
+    if task.get("export_id"):
+        return [("export", task["export_id"], "")]
+    if task.get("motion_id"):
+        return [("motion", task["motion_id"], "")]
+    items = [("model", mid, "") for mid in task.get("model_ids", [])]
+    images = task.get("image_ids") or task.get("result_images") or task.get("images") or []
+    if isinstance(images, dict):
+        images = [{"result_key": k, "image_id": v} for k,v in images.items()]
+    for image in images:
+        if isinstance(image, str):
+            items.append(("image", image, ""))
+        else:
+            items.append(("image", image["image_id"], image.get("result_key", "")))
+    return items
+
+
+async def file_url(kind, rid, label, task):
+    if kind == "clip":
+        if task["retarget_result"].get("download_url"):
+            return task["retarget_result"]["download_url"]
+        data = await call("get_model_asset", {"model_id": rid})
+        for clip in data.get("model", data).get("animations", []):
+            if clip.get("animation_clip") == label:
+                return clip["download_url"]
+        raise ValueError("Animation download unavailable")
+    tool = "get_model_export" if kind == "export" else f"get_{kind}_asset"
+    data = await call(tool, {kind + "_id": rid})
+    item = data.get(kind, data)
+    return item["model_url" if kind == "model" else "download_url"]
+
+
+async def deliver(db, job, task):
+    items = outputs(task)
+    if not items:
+        raise ValueError("Tripo returned no downloadable result IDs")
+    ids = []
+    for kind, rid, label in items:
+        aid = uuid.uuid5(job.id, f"{kind}:{rid}:{label}")
+        ids.append(str(aid))
+        if await db.get(Asset, aid):
+            continue
+        url = await file_url(kind, rid, label, task)
+        if not url.startswith("https://"):
+            raise ValueError("Missing secure file URL")
+        async with httpx.AsyncClient(timeout=180) as client:
+            file = await client.get(url)
+        if not file.is_success or not file.content:
+            raise RuntimeError("Tripo result download unavailable")
+        declared = file.headers.get("content-type", "").split(";")[0]
+        mime, asset_kind = resolve_upload(file.content, declared)
+        node = await db.get(Node, job.node_id, populate_existing=True)
+        in_cell = node and node.node_type == "asset.single" and node.status != NodeStatus.discarded
+        prefix = f"projects/{job.project_id}"
+        if in_cell:
+            prefix += f"/nodes/{node.id}"
+        key = await get_storage().put_object(file.content, mime, prefix=prefix, kind=asset_kind)
+        db.add(Asset(id=aid, node_id=node.id if in_cell else None, project_id=None if in_cell else job.project_id,
+                     storage_key=key, mime_type=mime, kind=asset_kind, selected=True,
+                     meta={"tripo_id": rid, "tripo_result_label": label, "tripo_job": str(job.id), "extension": Path(urlsplit(url).path).suffix}))
+        if in_cell:
+            node.status = NodeStatus.done
+        else:
+            job.detail = "Destination was removed; saved to project library"
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            if await db.get(Asset, aid) is None:
+                get_storage().delete_object(key)
+            raise
+    if job.detail != "Destination was removed; saved to project library":
+        await ws_manager.broadcast(str(job.project_id), {"type": "node", "node_id": str(job.node_id), "status": "done"})
+    job.result = {**job.result, "asset_ids": ids, "studio_ids": [rid for _,rid,_ in items]}
+    job.state = "done"
+
+
+async def advance(db, job):
+    if job.tool in FETCH:
+        kind = FETCH[job.tool]
+        value = job.arguments[kind + "_id"]
+        field = kind + "_ids" if kind in ("model", "image") else kind + "_id"
+        await deliver(db, job, {field: [value] if field.endswith("_ids") else value})
+        return
+    family = "image" if job.tool in IMAGE else "model"
+    if job.state == "queued":
+        args = await prepare(job, db)
+        job.result = {**job.result, "submitted_at": time.time()}
+        job.state = "submitting"
+        await db.commit()  # after this point an interrupted write is only ever looked up
+        response = await call(job.tool, args)
+    elif job.state == "submitting":
+        response = await call(f"get_{family}_task_by_idempotency_key",
+                              {"creation_tool": "tripo_" + job.tool, "idempotency_key": str(job.id)})
+        if not response.get("found") or response.get("admission_unconfirmed"):
+            job.state = "uncertain"
+            job.detail = "Submission unconfirmed; no replacement submitted"
+            return
+    else:
+        response = await call(f"get_{family}_task", {"task_id": job.task_id})
+    task = response.get("task", response)
+    job.task_id = task["task_id"]
+    job.state = "polling"
+    status = task.get("status", "")
+    job.detail = status
+    if status == "success":
+        resource = job.arguments.get("resource_key", "")
+        if job.tool == "import_model" and resource.startswith("asset:") and task.get("model_ids"):
+            source = await db.get(Asset, uuid.UUID(resource[6:]))
+            if source:
+                source.meta = {**(source.meta or {}), "tripo_id": task["model_ids"][0]}
+        await deliver(db, job, task)
+    elif status.lower() in {"error", "fail", "failed", "failure", "cancel", "cancelled", "canceled", "expire", "expired", "rejected"}:
+        job.state = "failed"
+
+
+async def sync_workflow(db, job):
+    workflow_id = job.result.get("workflow_id")
+    if workflow_id and job.state in ("done", "failed", "uncertain", "cancelled"):
+        node = await db.get(Node, uuid.UUID(workflow_id))
+        status = NodeStatus.done if job.state == "done" else NodeStatus.error
+        if node and node.status != NodeStatus.discarded:
+            node.status = status
+            node.error = None if status == NodeStatus.done else job.detail
+        dest = await db.get(Node, job.node_id)
+        if dest and dest.status == NodeStatus.running:
+            dest.status = status
+            dest.error = node.error if node else job.detail
+        await db.commit()
+        await ws_manager.broadcast(str(job.project_id), {"type":"node","node_id": workflow_id,"status":status.value})
+
+
+async def worker():
+    """The deployment has one API process. A persisted intent survives loss of either client or server."""
+    while True:
+        try:
+            async with execution_lock, async_session_maker() as db:
+                job = await db.scalar(select(TripoDelivery).where(TripoDelivery.state.in_(ACTIVE),
+                                      TripoDelivery.next_check <= time.time()).order_by(TripoDelivery.next_check).limit(1))
+                if job:
+                    jid = job.id
+                    try:
+                        await advance(db, job)
+                        await sync_workflow(db, job)
+                        job.next_check = time.time() + 12
+                        await db.commit()
+                    except Exception as exc:
+                        await db.rollback()
+                        job = await db.get(TripoDelivery, jid)
+                        job.detail = str(exc) if isinstance(exc, ValueError) else f"{job.state}: {type(exc).__name__}"
+                        if job.state == "queued" and isinstance(exc, ValueError):
+                            job.state = "failed"
+                            if job.budgeted:
+                                await db.execute(update(TripoBudget).where(TripoBudget.chat_id == job.chat_id)
+                                                 .values(spent=TripoBudget.spent-job.estimate))
+                                job.budgeted = False
+                        await sync_workflow(db, job)
+                        job.next_check = time.time() + (6 if isinstance(exc, InputPending) else 30)
+                        await db.commit()
+                    continue
+        except Exception as exc:
+            log.warning("Studio delivery worker: %s", type(exc).__name__)
+        await asyncio.sleep(2)
+
+
+async def start_workflow(node_id, chat, intent, authenticated=None, *, confirmation=None):
+    from app.worker.tasks import resolve_node_inputs
+    async with async_session_maker() as db:
+        node = await db.get(Node, node_id)
+        if not node or node.kind != "workflow" or not (node.node_type or "").startswith(tripo_nodes.PREFIX):
+            raise ValueError("Choose a Tripo workflow cell")
+        op = node.node_type.removeprefix(tripo_nodes.PREFIX)
+        values = await resolve_node_inputs(db, node, {"fields":tripo_nodes.fields(op)}, by_reference=True)
+        args = tripo_nodes.arguments(op, values)
+    provider = tripo_nodes.provider_tool(op)
+    if confirmation is not None and confirmation != cost(provider, args):
+        raise ValueError("Studio estimate changed; review the price again")
+    args["idempotency_key"] = intent
+    return await enqueue(chat, provider, args, node_id, authenticated, workflow=op, confirmed=confirmation is not None)
+
+
+execution_lock = asyncio.Lock()
+
+
+async def cancel_workflow(db, node):
+    async with execution_lock:
+        dest_ids = select(Node.id).where(Node.created_by_node_id == node.id)
+        job = await db.scalar(select(TripoDelivery).where(TripoDelivery.node_id.in_(dest_ids), TripoDelivery.state.in_(ACTIVE)))
+        if not job:
+            return
+        if job.state == "submitting":
+            raise ValueError("Studio is confirming submission. Try Stop again once its task ID appears.")
+        if job.task_id:
+            await call("cancel_model_task", {"task_id":job.task_id})
+            job.detail = "Cancellation requested"
+            job.next_check = 0
+        else:
+            job.state = "cancelled"
+            job.detail = "Cancelled before submission"
+            if job.budgeted:
+                await db.execute(update(TripoBudget).where(TripoBudget.chat_id == job.chat_id)
+                                 .values(spent=TripoBudget.spent-job.estimate))
+                job.budgeted = False
+            await sync_workflow(db,job)
+        await db.commit()

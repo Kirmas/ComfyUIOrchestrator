@@ -336,7 +336,11 @@ async def _set_name(db: AsyncSession, request: Request, asset: Asset, name: str 
     dashboard = await result_of_dashboard(db, asset.id)
     if dashboard is not None:
         raise HTTPException(409, f"This asset is the result of dashboard {dashboard.id} and is named after it; rename the dashboard instead")
-    if request.headers.get(AGENT_ACTOR_HEADER) == "agent" and asset.name:
+    # Older Studio deliveries put the provider UUID in the display-name field.
+    # Allow an agent to replace that exact placeholder with a real name once.
+    rid = (asset.meta or {}).get("tripo_id")
+    placeholder = bool(rid and asset.name == f"Tripo-{rid}" and clean_name(name))
+    if request.headers.get(AGENT_ACTOR_HEADER) == "agent" and asset.name and not placeholder:
         raise HTTPException(409, f"Asset already has a name ({asset.name!r}); only the person can change it")
     asset.name = clean_name(name)
     await db.commit()

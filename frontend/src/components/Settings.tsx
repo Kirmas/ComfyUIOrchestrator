@@ -1,3 +1,4 @@
+import { TripoConnection } from "./TripoConnection";
 import { BridgeSection } from "./BridgeSend";
 import { useEffect, useRef, useState } from "react";
 import { assetsApi, backendsApi, capabilitiesApi, nodeTemplatesApi, projectsApi, systemApi } from "../api/endpoints";
@@ -1492,6 +1493,7 @@ export function Settings() {
       {loadError && <div className="error-text">{loadError}</div>}
       <LanguageSection />
       <NotificationsSection />
+      <TripoConnection />
       <BridgeSection />
       <StorageSection />
       <BackendsSection items={backends} reload={reloadBackends} />

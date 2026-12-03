@@ -345,3 +345,15 @@ try:
     NATIVE_NODE_TYPES.update(LOCAL_NATIVE_NODE_TYPES)
 except ImportError:
     pass
+
+from app.core import tripo_nodes
+
+for operation, title in tripo_nodes.OPS.items():
+    slug = "tripo_" + operation
+    fields = tripo_nodes.fields(operation)
+    NATIVE_NODE_TYPES[slug] = NativeNodeType(
+        slug=slug, name=title, param_schema={"fields": fields},
+        defaults={f["name"]: f["default"] for f in fields if "default" in f},
+        backend_cls=NativeBackend,
+        prompt_instruction="Run this Studio workflow with run_node and the current chat_id. Inputs come from grid cells.",
+    )

@@ -1412,6 +1412,12 @@ th, td {
   overflow: hidden;
 }
 
+.params-modal-content.confirm-modal {
+  width: min(380px, 94vw);
+  height: auto;
+  max-height: 90vh;
+}
+
 .annotation-thread > * {
   flex-shrink: 0;
 }
@@ -4786,3 +4792,46 @@ button.scene-danger { color: var(--danger); border-color: var(--danger); }
   0%, 100% { box-shadow: 0 0 0 0 transparent; }
   50% { box-shadow: 0 0 0 4px var(--accent); }
 }
+
+.mesh-uv-layout {
+  position: absolute;
+  inset: 0;
+  background: #15171c;
+  display: grid;
+  place-items: center;
+  padding: 48px 8px 8px;
+  container-type: size;
+}
+.mesh-uv-layout canvas {
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
+}
+.mesh-uv-layout span { position: absolute; color: #ddd; }
+.mesh-uv-material { position: absolute; bottom: 8px; left: 8px; max-width: 85%; }
+
+.workflow-type-picker {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-height: min(60vh, 32rem);
+  max-width: calc(100vw - 8px);
+  overflow: auto;
+  padding: 4px;
+  background: var(--panel, #1c2028);
+  color: inherit;
+  border: 1px solid var(--border, #505764);
+  border-radius: 5px;
+}
+.workflow-type-picker::backdrop { background: transparent; }
+.workflow-type-picker strong { display: block; padding: 4px 6px; }
+.workflow-type-picker button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 4px 10px;
+}
+.workflow-type-picker button:is(:hover, :focus-visible) { background: #43536c; }
+.tripo-mark { width: 1.15em; height: 1.15em; object-fit: contain; vertical-align: -0.2em; margin-right: 0.35em; }

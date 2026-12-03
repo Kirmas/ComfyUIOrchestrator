@@ -1,0 +1,279 @@
+"""Offline regression tests for budget admission, crash recovery and asset delivery."""
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+scratch = tempfile.TemporaryDirectory()
+os.environ.update(DATABASE_URL="sqlite+aiosqlite:///"+scratch.name+"/test.db", MEDIA_DIR=scratch.name+"/media")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+
+import httpx
+from sqlalchemy import select
+from app.core import tripo_jobs as studio
+from app.core.storage import get_storage
+from app.db.base import Base, async_session_maker, engine
+from app.db.models import Asset, Node, Project, Track, TripoDelivery
+
+
+class TestDelivery(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.chat = uuid.uuid4().hex[:12]
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with async_session_maker() as db:
+            project = Project(name="Test")
+            db.add(project)
+            await db.flush()
+            track = Track(project_id=project.id)
+            db.add(track)
+            await db.flush()
+            node = Node(kind="asset", node_type="asset.single", step_index=0, track_id=track.id)
+            db.add(node)
+            await db.commit()
+            self.node = node.id
+        self.schema = patch.object(studio, "verify", AsyncMock(return_value={"schema":{"type":"object"}}))
+        self.schema.start()
+        self.addCleanup(self.schema.stop)
+
+    async def asyncTearDown(self):
+        await engine.dispose()
+
+    async def test_budget_and_crash_recovery(self):
+        async def submit(key):
+            return await studio.enqueue(self.chat, "uv_unwrap", {"source_model_id": str(self.node),
+                                         "idempotency_key":key}, self.node, self.chat)
+        with patch.object(studio, "ask_person", AsyncMock()) as card:
+            await studio.set_budget(self.chat, 40, self.chat)
+            jobs = await asyncio.gather(submit("one"), submit("one"), submit("two"))
+            self.assertEqual(jobs[0]["job_id"],jobs[1]["job_id"])
+            self.assertEqual(card.await_count,1)
+            self.assertEqual((await studio.budget(self.chat))["remaining"],0)
+            card.side_effect = PermissionError("denied")
+            with self.assertRaises(PermissionError):
+                await submit("over-limit")
+            with self.assertRaises(ValueError):
+                await studio.enqueue(self.chat,"uv_unwrap",{},self.node,"abcdef123456")
+
+        job_id = uuid.UUID(jobs[0]["job_id"])
+        # Connection lost after submission; a fresh worker may only look up that intent.
+        with patch.object(studio, "call", AsyncMock(side_effect=TimeoutError)):
+            async with async_session_maker() as db:
+                with self.assertRaises(TimeoutError):
+                    await studio.advance(db, await db.get(TripoDelivery,job_id))
+        recovered = {"found": True,"task":{"task_id":"task1","status":"running"}}
+        with patch.object(studio, "call", AsyncMock(return_value=recovered)) as lookup:
+            async with async_session_maker() as db:
+                job=await db.get(TripoDelivery,job_id)
+                await studio.advance(db,job)
+                await db.commit()
+                self.assertEqual(job.state,"polling")
+            lookup.assert_awaited_once_with("get_model_task_by_idempotency_key",
+                          {"creation_tool":"tripo_uv_unwrap","idempotency_key": str(job_id)})
+
+        content = b"test-delivery-payload"
+        async def mock_studio(op,args):
+            if op=="get_model_task":
+                return {"task":{"task_id":"task1","status":"success","model_ids":["model1","model2"]}}
+            self.assertEqual(op,"get_model_asset")
+            return {"model":{"model_url":"https://files.example/model.glb"}}
+        client = httpx.AsyncClient
+        transport=httpx.MockTransport(lambda req:httpx.Response(200,content=content))
+        with patch.object(studio, "call", mock_studio), patch.object(studio.httpx, "AsyncClient",lambda **kw:client(transport=transport)):
+            async with async_session_maker() as db:
+                job=await db.get(TripoDelivery,job_id)
+                await studio.advance(db,job)
+                await db.commit()
+                self.assertEqual(job.state,"done")
+                self.assertEqual(len(job.result["asset_ids"]),2)
+                # Replay delivery after a simulated crash following the file commit.
+                await studio.deliver(db,job,{"model_ids":["model1","model2"]})
+                assets=(await db.scalars(select(Asset).where(Asset.node_id==self.node))).all()
+                self.assertEqual(len(assets),2)
+                for asset in assets:
+                    self.assertEqual(get_storage().get_object(asset.storage_key),content)
+
+    async def test_read_only_scope_unknown_cost_and_unconfirmed(self):
+        with patch.object(studio,"ask_person",AsyncMock()) as card:
+            await studio.set_budget(self.chat,300,self.chat)
+            card.side_effect=PermissionError()
+            args={"idempotency_key":"first","source_model_id":str(self.node)}
+            with self.assertRaises(PermissionError):
+                await studio.enqueue(self.chat,"uv_unwrap",args,self.node,None)
+            with self.assertRaises(PermissionError):
+                await studio.enqueue(self.chat,"texture_upscale",args,self.node,self.chat)
+            self.assertEqual((await studio.budget(self.chat))["remaining"],300)
+            self.assertEqual(card.await_count,3)
+
+    async def test_multiple_views_and_deleted_destination(self):
+        views = {"front": "front-id", "back": "back-id"}
+        self.assertEqual(studio.outputs({"image_ids": views}),
+                         [("image", "front-id", "front"), ("image", "back-id", "back")])
+        self.assertEqual(studio.outputs({"motion_id": "motion"}), [("motion", "motion", "")])
+        self.assertEqual(studio.outputs({"export_id": "export"}), [("export", "export", "")])
+        self.assertEqual(studio.outputs({"retarget_result": {"model_id": "rig", "animation_clip": "walk.fbx"}}),
+                         [("clip", "rig", "walk.fbx")])
+        result = await studio.enqueue(self.chat, "get_image_asset", {"image_id": str(uuid.uuid4())}, self.node, None)
+        async with async_session_maker() as db:
+            await db.delete(await db.get(Node, self.node))
+            await db.commit()
+        client = httpx.AsyncClient
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=b"result"))
+        with patch.object(studio, "call", AsyncMock(return_value={"image": {"download_url": "https://files.example/ref"}})), \
+             patch.object(studio.httpx, "AsyncClient", lambda **kw: client(transport=transport)):
+            async with async_session_maker() as db:
+                job = await db.get(TripoDelivery, uuid.UUID(result["job_id"]))
+                await studio.advance(db, job)
+                await db.commit()
+                asset = await db.get(Asset, uuid.UUID(job.result["asset_ids"][0]))
+                self.assertIsNone(asset.node_id)
+                self.assertEqual(asset.project_id, job.project_id)
+
+    async def test_uncertain_write_never_submits_again(self):
+        key = "recover"
+        args = {"idempotency_key": key, "source_model_id": str(uuid.uuid4())}
+        with patch.object(studio, "ask_person", AsyncMock()):
+            result = await studio.enqueue(self.chat, "uv_unwrap", args, self.node, None)
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, uuid.UUID(result["job_id"]))
+            job.state = "submitting"
+            await db.commit()
+            with patch.object(studio, "call", AsyncMock(return_value={"found": False})) as lookup:
+                await studio.advance(db, job)
+                self.assertEqual(job.state, "uncertain")
+                self.assertNotIn(job.state, studio.ACTIVE)
+                lookup.assert_awaited_once_with("get_model_task_by_idempotency_key",
+                                               {"creation_tool": "tripo_uv_unwrap", "idempotency_key": str(job.id)})
+
+    async def test_grid_workflow_resolves_local_mesh_and_recovers(self):
+        async with async_session_maker() as db:
+            src = await db.get(Node, self.node)
+            mesh = Asset(node_id=src.id, storage_key="mesh", kind="mesh", mime_type="model/fbx", selected=True, meta={"tripo_id":"cached"})
+            node = Node(track_id=src.track_id, step_index=1, node_type="native.tripo_uv_unwrap", kind="workflow", inputs=[], params={})
+            db.add_all([mesh,node])
+            await db.commit()
+            nid = node.id
+        with patch.object(studio,"ask_person",AsyncMock()) as approve:
+            queued = await studio.start_workflow(nid,self.chat,"stable",self.chat)
+            replay = await studio.start_workflow(nid,self.chat,"stable",self.chat)
+            self.assertEqual(queued["job_id"], replay["job_id"])
+            approve.assert_awaited_once()
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, uuid.UUID(queued["job_id"]))
+            dest = await db.get(Node, job.node_id)
+            self.assertEqual(dest.created_by_node_id, nid)
+            with patch.object(studio,"call",AsyncMock(return_value={"model":{}})) as lookup:
+                args = await studio.prepare(job,db)
+                self.assertEqual(args["source_model_id"], "cached")
+                lookup.assert_awaited_once_with("get_model_asset",{"model_id":"cached"})
+            node = await db.get(Node,nid)
+            await studio.cancel_workflow(db,node)
+            self.assertEqual(job.state,"cancelled")
+
+    async def test_expired_mesh_import_is_recovered_before_use(self):
+        async with async_session_maker() as db:
+            mesh = Asset(node_id=self.node, storage_key="mesh", kind="mesh", mime_type="model/fbx", selected=True, meta={"tripo_id":"old"})
+            db.add(mesh)
+            await db.commit()
+            queued = {"task":{"task_id":"import","status":"running"}}
+            done = {"task":{"task_id":"import","status":"success","model_ids":["new"]}}
+            with patch.object(studio,"call",AsyncMock(side_effect=[FileNotFoundError(),queued,done])) as calls, patch.object(studio,"upload_local",AsyncMock(return_value="object")) as upload:
+                with self.assertRaises(studio.InputPending):
+                    await studio.local_model(db,None,str(mesh.id))
+                self.assertEqual(await studio.local_model(db,None,str(mesh.id)),"new")
+                upload.assert_awaited_once()
+                self.assertEqual([x.args[0] for x in calls.await_args_list],["get_model_asset","import_model","get_model_task"])
+                self.assertEqual(mesh.meta["tripo_id"],"new")
+
+    def test_hd_and_project_view_order(self):
+        from app.core.job_backend import AssetInput
+        from app.core.tripo_nodes import arguments
+        inputs = {"front":AssetInput("front","image","image/png"),"left":AssetInput("left","image","image/png")}
+        args = arguments("high_poly_multiview", dict(inputs, texture=True, pbr=True, ultra=True))
+        self.assertEqual(args["right"], "asset:left")
+        self.assertFalse(args["quad"])
+        self.assertFalse(args["texture"])
+        self.assertNotIn("pbr", args)
+        self.assertEqual(studio.cost("multiview_to_model",args),45)
+
+    def test_single_image_and_multiview_generators(self):
+        from app.core.job_backend import AssetInput
+        from app.core import tripo_nodes
+        for slug, (family, tool) in tripo_nodes.GENERATORS.items():
+            image = AssetInput("ref","image","image/png")
+            values = {"image":image} if tool == "image_to_model" else {"front":image,"back":image}
+            args = tripo_nodes.arguments(slug, values)
+            self.assertEqual(args["family"],family)
+            self.assertEqual("image_key" in args,tool == "image_to_model")
+            self.assertEqual(studio.cost(tool,args),100 if family == "smart_mesh" else 30)
+
+    def test_model_version_variants(self):
+        from app.core.tripo_nodes import arguments
+        p1 = arguments("smart_low_poly_image", {"model_version": "P1.0 - Fast", "quad": True, "face_limit": 15000}, with_assets=False)
+        self.assertEqual(p1["model_version"], "Nexus-v1.0-20260214")
+        self.assertFalse(p1["quad"])
+        self.assertEqual(studio.cost("image_to_model", p1), 35)
+        with self.assertRaises(ValueError):
+            arguments("smart_low_poly_image", {"model_version": "P1.0 - Fast", "quad": False, "face_limit": 22000}, with_assets=False)
+
+        p2_tri = arguments("smart_low_poly_image", {"model_version": "P2.0", "quad": False, "face_limit": 25000}, with_assets=False)
+        self.assertEqual(p2_tri["model_version"], "Nexus-v2.0-20260801")
+        self.assertEqual(studio.cost("image_to_model", p2_tri), 100)
+
+        h31 = arguments("high_poly_image", {"model_version": "H3.1", "ultra": True, "hd_faces": 2000000}, with_assets=False)
+        self.assertEqual(h31["model_version"], "v3.1-20260211")
+        self.assertEqual(h31["geometry_quality"], "detailed")
+        self.assertEqual(studio.cost("image_to_model", h31), 30)
+
+        h30 = arguments("high_poly_image", {"model_version": "H3.0", "ultra": True, "hd_faces": 1000000}, with_assets=False)
+        self.assertEqual(h30["model_version"], "v3.0-20250812")
+        self.assertNotIn("geometry_quality", h30)
+        self.assertEqual(studio.cost("image_to_model", h30), 15)
+        with self.assertRaises(ValueError):
+            arguments("high_poly_image", {"model_version": "H3.0", "hd_faces": 1500000}, with_assets=False)
+
+    def test_short_month_reset(self):
+        from datetime import datetime, timezone
+        from app.core.tripo_account import cycle_start
+        self.assertEqual(cycle_start(datetime(2026,3,1,tzinfo=timezone.utc),31).day,28)
+
+    async def test_tripo_account_mcp_tool(self):
+        from app.mcp.tools import tripo_account
+        with patch("app.core.tripo_account.status", AsyncMock(return_value={"configured": True, "balance": 1234})):
+            res = await tripo_account()
+            self.assertTrue(res["configured"])
+            self.assertEqual(res["balance"], 1234)
+
+    def test_texture_nodes(self):
+        from app.core.job_backend import AssetInput
+        from app.core import tripo_nodes
+        mesh = AssetInput("m1", "mesh", "model/fbx")
+        img = AssetInput("i1", "image", "image/png")
+
+        for slug in ("texture_model", "texture_image", "texture_text"):
+            self.assertEqual(tripo_nodes.provider_tool(slug), "texture_model")
+            defaults = {f["name"]: f["default"] for f in tripo_nodes.fields(slug) if "default" in f}
+            self.assertTrue(defaults["delight"])
+
+        img_args = tripo_nodes.arguments("texture_image", {"mesh": mesh, "image": img})
+        self.assertEqual(img_args["source_model_id"], "asset:m1")
+        self.assertEqual(img_args["image_key"], "asset:i1")
+        self.assertTrue(img_args["delight"])
+        self.assertEqual(studio.cost("texture_model", img_args), 20)
+
+        txt_args = tripo_nodes.arguments("texture_text", {"mesh": mesh, "prompt_text": "worn brass"})
+        self.assertEqual(txt_args["prompt_text"], "worn brass")
+        self.assertTrue(txt_args["delight"])
+        self.assertEqual(studio.cost("texture_model", txt_args), 20)
+        with self.assertRaises(ValueError):
+            tripo_nodes.arguments("texture_text", {"mesh": mesh, "prompt_text": "   "})
+
+        with self.assertRaises(ValueError):
+            tripo_nodes.arguments("texture_model", {"mesh": mesh, "front": img})
+
+if __name__=="__main__":
+    unittest.main()
