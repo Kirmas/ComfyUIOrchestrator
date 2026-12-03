@@ -102,6 +102,24 @@ function stillKey(asset: Asset, front: number[] | null): string {
   return front ? `${base}@${front.map((v) => v.toFixed(3)).join(",")}` : base;
 }
 
+/** Object URL of a mesh asset's cached still image, or null if not yet captured. */
+export function useMeshStill(asset: Asset): string | null {
+  const front = useFront(asset);
+  const key = stillKey(asset, front);
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setUrl(null);
+    loadStill(key).then((found) => {
+      if (alive) setUrl(found);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [key]);
+  return url;
+}
+
 /** What the 3D viewer loads: a GLB. The original (`url`) is only that when the
  * mesh is stored as GLB; otherwise the server hands out a converted rendition. */
 export function meshViewUrl(asset: Asset): string {

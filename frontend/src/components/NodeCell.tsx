@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { api, assetDownloadUrl, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
-import { assetsApi, dashboardsApi, nodesApi, nodeTemplatesApi } from "../api/endpoints";
+import { agentChatsApi, assetsApi, dashboardsApi, nodesApi, nodeTemplatesApi } from "../api/endpoints";
 import { detectCropGroups, resolveCropImageField } from "../cropUtils";
 import { isFileDrag } from "../dragUtils";
 import { detectLayerMaskGroups, detectMaskGroups, resolveMaskImageField } from "../maskUtils";
@@ -12,7 +12,7 @@ import { resolveSlotAsset } from "../slotResolution";
 import { useProjectStore } from "../state/projectStore";
 import { defaultInputsForSchema, groupTemplatesByCategory, slotFields } from "../templateUtils";
 import { openAgentChat } from "../agentNav";
-import type { Asset, AssetKind, Backend, Capability, Dashboard, InputRef, Job, NodeItem, NodeStatus, NodeTemplate, ParamField } from "../types";
+import type { AgentProviderInfo, Asset, AssetKind, Backend, Capability, Dashboard, InputRef, Job, NodeItem, NodeStatus, NodeTemplate, ParamField } from "../types";
 import { useT, type TFunc } from "../i18n";
 import { backendColors, cx, formatDuration } from "../utils";
 import { capabilityUsesMultiAngleLora } from "../multiAngleLora";
@@ -25,12 +25,20 @@ import { VideoTrimPreview } from "./VideoTrimPreview";
 import { VideoExtractFramePreview } from "./VideoExtractFramePreview";
 import { IdeaTextPicker, MacroPreview } from "./IdeaTextPicker";
 import { MultiAngleBuilder } from "./MultiAngleBuilder";
-import { MeshThumb, MeshViewer, meshViewUrl } from "./Mesh3D";
+import { MeshThumb, MeshViewer, meshViewUrl, useMeshStill } from "./Mesh3D";
 import { AssetNameDialog } from "./AssetNameDialog";
 import { BridgeSendButton } from "./BridgeSend";
 import { refreshTripoBalance, useTripoBalance } from "./TripoPlan";
 import { ReferencePicker } from "./ReferencePicker";
 import { ZoomableImage } from "./ZoomableImage";
+
+function MeshRefThumb({ asset }: { asset: Asset }) {
+  const url = useMeshStill(asset);
+  if (url) {
+    return <img src={url} alt="" style={{ width: 18, height: 18, objectFit: "cover", borderRadius: 2 }} />;
+  }
+  return <span>🧊</span>;
+}
 
 const STATUS_LABEL_KEY: Record<NodeStatus, `status.${NodeStatus}`> = {
   draft: "status.draft",
@@ -1321,6 +1329,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       let pictureCount = 0;
       let videoCount = 0;
       let audioCount = 0;
+      let meshCount = 0;
       for (let i = 0; i < slots.length; i++) {
         const field = slots[i];
         const asset = await resolveSlotAsset(node, i, tracks, nodesById);
@@ -1336,6 +1345,10 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
           audioCount++;
           tag = `<Audio ${audioCount}>`;
           altTag = `<audio${audioCount}>`;
+        } else if (kind === "mesh") {
+          meshCount++;
+          tag = `<Mesh ${meshCount}>`;
+          altTag = `<mesh${meshCount}>`;
         } else {
           pictureCount++;
           tag = `<Picture ${pictureCount}>`;
@@ -1357,6 +1370,23 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       cancelled = true;
     };
   }, [paramsOpen, template, node.inputs, tracks, nodesById]);
+
+  const [agentProviders, setAgentProviders] = useState<AgentProviderInfo[] | null>(null);
+  useEffect(() => {
+    if (!paramsOpen || node.node_type !== "native.agent_task") return;
+    let cancelled = false;
+    agentChatsApi
+      .providers()
+      .then((res) => {
+        if (!cancelled) setAgentProviders(res.providers ?? []);
+      })
+      .catch(() => {
+        // Fallback to plain text input if runner/providers list is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paramsOpen, node.node_type]);
 
   // Backgrounds to draw the layout over: this node's own generated images and
   // nothing else. A text-to-image node has no input slots, and its outputs
@@ -1779,13 +1809,58 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
         <div key={field.name} className="field-row">
           <label>{field.label ?? field.name}</label>
           {field.type === "enum" ? (
-            <select value={(node.params[field.name] as string) ?? (field.default as string) ?? ""} onChange={(e) => updateParam(field.name, e.target.value)}>
+            <select
+              value={(node.params[field.name] as string) ?? (field.default as string) ?? ""}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (node.node_type === "native.agent_task" && field.name === "provider") {
+                  const nextInfo = agentProviders?.find((p) => p.id === next);
+                  const curModel = (node.params.model as string) ?? "";
+                  if (curModel && nextInfo && !nextInfo.models.some((m) => m.id === curModel)) {
+                    updateParams({ [field.name]: next, model: "" });
+                    return;
+                  }
+                }
+                updateParam(field.name, next);
+              }}
+            >
               {(field.options ?? []).map((opt) => (
                 <option key={opt} value={opt}>
                   {opt}
                 </option>
               ))}
             </select>
+          ) : field.type === "text" && field.multiline === false ? (
+            (() => {
+              const curVal = (node.params[field.name] as string) ?? "";
+              if (node.node_type === "native.agent_task" && field.name === "model") {
+                const providerId = (node.params.provider as string) ?? "claude";
+                const providerInfo = agentProviders?.find((p) => p.id === providerId);
+                if (providerInfo && providerInfo.models.length > 0) {
+                  const known = providerInfo.models.some((m) => m.id === curVal);
+                  return (
+                    <select value={curVal} onChange={(e) => updateParam(field.name, e.target.value)}>
+                      <option value="">
+                        {providerInfo.default ? `Default (${providerInfo.default})` : "Default"}
+                      </option>
+                      {curVal && !known && <option value={curVal}>{curVal}</option>}
+                      {providerInfo.models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}{m.resolved ? ` (${m.resolved})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  );
+                }
+              }
+              return (
+                <input
+                  type="text"
+                  value={curVal}
+                  onChange={(e) => updateParam(field.name, e.target.value)}
+                />
+              );
+            })()
           ) : field.type === "text" ? (
             <>
               {resolvedSlotRefs.length > 0 && (
@@ -1807,6 +1882,8 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                     >
                       {r.kind === "audio" ? (
                         <span>🎵</span>
+                      ) : r.kind === "mesh" ? (
+                        <MeshRefThumb asset={r.asset} />
                       ) : (
                         <img
                           src={resolveAssetPreviewUrl(r.asset)}

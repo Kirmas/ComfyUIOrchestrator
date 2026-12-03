@@ -82,6 +82,9 @@ export interface ParamField {
   };
   when?: { field: string; values: string[] };
   options?: string[];
+  // "text" only: when false, renders a plain single-line <input type="text">
+  // without prompt helpers (Refs bar, idea picker, macro preview).
+  multiline?: boolean;
   // "image"/"file" slots only: which AssetKind this slot's resolved picture
   // is semantically expected to be (defaults to "image" when absent) -- e.g.
   // "mask" for a slot that feeds an ImageToMask inside the workflow. NOT the

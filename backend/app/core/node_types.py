@@ -320,7 +320,7 @@ NATIVE_NODE_TYPES["agent_task"] = NativeNodeType(
             {"name": "instruction", "type": "text", "label": "What should the agent do?"},
             *[{"name": name, "type": "file", "label": f"Input {i}", "required": False} for i, name in enumerate(INPUT_SLOTS, 1)],
             {"name": "provider", "type": "enum", "label": "Agent", "options": ["claude", "codex", "agy"], "default": "claude"},
-            {"name": "model", "type": "text", "label": "Model (empty = the agent's own default)", "optional": True},
+            {"name": "model", "type": "text", "label": "Model (empty = the agent's own default)", "optional": True, "multiline": False},
             {"name": "timeout_min", "type": "int", "label": "Time limit (minutes)", "default": 30, "min": 2, "max": 240},
         ]
     },
