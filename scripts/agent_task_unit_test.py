@@ -51,23 +51,26 @@ class FakeApi:
         return [c for c in self.calls if c[0] == "POST" and c[1].endswith(suffix)]
 
 
-def new_state(task_id="chat1"):
-    state = at.TaskState(task_id=task_id, node_id="n", project_id="p")
+def new_state(task_id="chat1", *, recovered=False):
+    state = at.TaskState(task_id=task_id, node_id="n", project_id="p", recovered=recovered)
     at.TASKS[task_id] = state
     return state
 
 
-async def run_watch(api, timeout_s=5.0):
+async def run_watch(api, *, recovered=False):
     at._api = api
-    state = new_state()
-    await at.AgentTaskBackend()._watch(state, timeout_s)
+    state = new_state(recovered=recovered)
+    await at.AgentTaskBackend()._watch(state)
     return state
 
 
 async def main():
     backend = at.AgentTaskBackend()
     print("worker contract")
-    check(backend.agentic and not backend.retryable and backend.job_timeout_s > 3600, "agentic, not retryable, long budget")
+    check(
+        backend.agentic and not backend.retryable and backend.recoverable and backend.job_timeout_s is None,
+        "agentic, not retryable, recoverable, no timeout",
+    )
 
     print("watcher")
     api = FakeApi(["running", "running", "idle", "running", "idle", "idle"])
@@ -81,10 +84,20 @@ async def main():
     check(state.status == "error" and "'error'" in state.error, f"a chat that errors fails the task: {state.error}")
     check(not api.posts("/messages"), "no nudge for an errored chat")
 
-    api = FakeApi(["running"] * 1000)
-    state = await run_watch(api, timeout_s=0.15)
-    check(state.status == "error" and "limit" in state.error, f"time limit: {state.error}")
-    check(len(api.posts("/stop")) == 1, "the chat is stopped on timeout")
+    api = FakeApi(["idle", "running", "idle"])
+    state = await run_watch(api, recovered=True)
+    check(len(api.posts("/messages")) == 1, "recovered idle chat gets one nudge")
+    nudge_text = api.posts("/messages")[0][2]["text"]
+    check("restarted" in nudge_text and 'finish_task(task_id="chat1"' in nudge_text, "recovered nudge mentions restart and task_id")
+
+    api = FakeApi(["error", "running", "error"])
+    state = await run_watch(api, recovered=True)
+    check(len(api.posts("/messages")) == 1, "recovered errored chat gets one recovery nudge")
+    check(state.status == "error" and "'error'" in state.error, f"gives up if recovered chat errors again: {state.error}")
+
+    api = FakeApi(["stopped"])
+    state = await run_watch(api, recovered=True)
+    check(not api.posts("/messages") and state.status == "error", "recovered stopped chat is never nudged")
 
     api = FakeApi(["awaiting_approval"] * 1000)
     state = await run_watch(api)
@@ -98,11 +111,26 @@ async def main():
     api = FakeApi(["running", "running", "running"])
     at._api = api
     state = new_state()
-    watcher = asyncio.create_task(backend._watch(state, 5))
+    watcher = asyncio.create_task(backend._watch(state))
     await asyncio.sleep(0.1)
     state.status = "done"  # what finish_task does
     await asyncio.wait_for(watcher, 2)
     check(state.status == "done", "the watcher stops once the agent finished")
+
+    print("reconnect")
+    at.TASKS.pop("reconn1", None)
+    at._api = FakeApi(["running"] * 20)
+    await backend.reconnect("reconn1", node_id="n1", project_id="p1")
+    first_state = at.TASKS.get("reconn1")
+    first_watcher = first_state.watcher if first_state else None
+    await backend.reconnect("reconn1", node_id="n1", project_id="p1")
+    check(
+        first_state is not None and first_state.recovered and at.TASKS.get("reconn1") is first_state and first_state.watcher is first_watcher,
+        "reconnect is idempotent and marks recovered",
+    )
+    await backend.cancel("reconn1")
+    await asyncio.sleep(0.05)
+    check(first_state.status == "cancelled", "cancel stops a reconnected task")
 
     print("finish_task")
     try:

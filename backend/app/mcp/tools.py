@@ -1422,7 +1422,12 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str = "") -> 
     task_id). The assets you pass become the task node's output -- one asset per
     distinct result; several means the person chooses between them. With
     asset_ids=[] it reports that you could not complete the task: put the reason
-    in `message`. Call it exactly once, as the last thing you do."""
+    in `message`.
+
+    This also works if the task node already failed with an error (e.g. after a
+    server restart or an interrupted turn): call finish_task with the original
+    task_id (or the native.agent_task node's own node_id) and your result
+    asset_ids to clear the error and place the result into the node."""
     return await _post(f"/api/agent-tasks/{task_id}/result", {"asset_ids": asset_ids, "message": message})
 
 

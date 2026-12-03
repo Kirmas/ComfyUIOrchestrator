@@ -17,14 +17,14 @@ How it plugs into the job machinery (worker/tasks.py run_variant_job):
     on; the worker just polls status();
   * `retryable = False`: the worker's automatic retries would start a second
     agent on the same job and spend tokens twice;
-  * `job_timeout_s` is far above the worker's 10 minute network budget; the
-    node's own "time limit" param is what actually bounds a run.
-
-State is in memory (TASKS), like core/native_backend.py's results: a deploy
-mid-task orphans the job (worker/tasks.py recover_orphaned_jobs) but not the
-chat -- the runner is a separate service and the agent keeps working; its
-finish_task call then answers "no running task" and says so. That matches the
-app's existing rule that a restart mid-generation needs a manual re-roll.
+  * `job_timeout_s = None`: no artificial deadline -- the agent works until it
+    finishes, errors, or the person cancels the node/chat;
+  * `recoverable = True`: a deploy/restart of the API process does not stop
+    comfy-agent-runner, so recover_orphaned_jobs() reconnects the watcher for
+    any in-flight task using `Job.external_job_id` (= chat id). If the node
+    already ended in error (e.g. interrupted turn or an earlier restart),
+    `finish_task` also accepts a late delivery by task_id or node_id and
+    replaces the error with the result.
 """
 import asyncio
 import logging
@@ -32,11 +32,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from sqlalchemy import select
+
 from app.core.blender import find_blender_binary
 from app.core.job_backend import AssetInput, AssetRef, CapacityInfo, JobStatus
 from app.core.storage import get_storage
 from app.db.base import async_session_maker
-from app.db.models import Asset, Project
+from app.db.models import Asset, Job, JobStatusEnum, Node, NodeStatus, Project
 from app.mcp.client import get_client, raise_for_api_error
 
 logger = logging.getLogger(__name__)
@@ -64,10 +66,12 @@ class TaskState:
     message: str = ""
     error: str | None = None
     nudges: int = 0
+    recovered: bool = False
     watcher: asyncio.Task | None = None
 
 
 TASKS: dict[str, TaskState] = {}
+_LATE_LOCK = asyncio.Lock()
 
 
 class TaskError(Exception):
@@ -141,7 +145,8 @@ async def _chat_meta(chat_id: str) -> dict | None:
 class AgentTaskBackend:
     agentic = True
     retryable = False
-    job_timeout_s = 6 * 3600
+    recoverable = True
+    job_timeout_s: int | None = None
 
     async def submit(self, execution_config: dict, inputs: dict) -> str:
         ctx = inputs.get("_task") or {}
@@ -151,7 +156,6 @@ class AgentTaskBackend:
         labelled = [(f"Input {name.rsplit('_', 1)[1]}", inputs[name]) for name in INPUT_SLOTS if isinstance(inputs.get(name), AssetInput)]
         provider = (inputs.get("provider") or "claude").strip()
         model = (inputs.get("model") or "").strip() or None
-        timeout_min = min(max(int(inputs.get("timeout_min") or 30), 2), 240)
 
         async with async_session_maker() as db:
             project = await db.get(Project, uuid.UUID(ctx["project_id"]))
@@ -169,9 +173,19 @@ class AgentTaskBackend:
             TASKS.pop(chat_id, None)
             await self._try(_api("DELETE", f"/api/agent-chats/{chat_id}"))
             raise
-        state.watcher = asyncio.create_task(self._watch(state, timeout_min * 60))
+        state.watcher = asyncio.create_task(self._watch(state))
         logger.info("agent task %s started (%s) for node %s", chat_id, provider, state.node_id)
         return chat_id
+
+    async def reconnect(self, job_id: str, *, node_id: str, project_id: str) -> None:
+        """Re-attach to an agent chat that survived an API restart (idempotent)."""
+        if job_id in TASKS:
+            return
+        self._forget_old()
+        state = TaskState(task_id=job_id, node_id=node_id, project_id=project_id, recovered=True)
+        TASKS[job_id] = state
+        state.watcher = asyncio.create_task(self._watch(state))
+        logger.info("agent task %s reconnected after restart for node %s", job_id, node_id)
 
     @staticmethod
     def _forget_old() -> None:
@@ -186,18 +200,13 @@ class AgentTaskBackend:
         except Exception as exc:
             logger.warning("agent task: best-effort call failed: %s", exc)
 
-    async def _watch(self, state: TaskState, timeout_s: float) -> None:
-        deadline = state.started + timeout_s
+    async def _watch(self, state: TaskState) -> None:
         approval_since: float | None = None
         runner_failures = 0
         try:
             while state.status == "running":
                 await asyncio.sleep(POLL_S)
                 if state.status != "running":
-                    return
-                if time.monotonic() > deadline:
-                    await self._try(_api("POST", f"/api/agent-chats/{state.task_id}/stop"))
-                    self._fail(state, f"the agent did not finish within the {timeout_s / 60:g} minute limit")
                     return
                 meta = await _chat_meta(state.task_id)
                 if meta is None:
@@ -217,17 +226,35 @@ class AgentTaskBackend:
                     continue
                 approval_since = None
                 if status in ("idle", "error", "stopped", "interrupted") and state.status == "running":
-                    if status in ("error", "stopped", "interrupted"):
+                    if status in ("stopped", "interrupted"):
                         self._fail(state, f"the agent's chat ended as '{status}' without finishing the task")
                         return
-                    if state.nudges < MAX_NUDGES:
+                    # A chat that ended in 'error' right across a server restart
+                    # likely only failed on a transient MCP connection refusal:
+                    # give it one recovery nudge with the task_id. A normal-run
+                    # CLI error still fails immediately with no nudge.
+                    can_nudge = (status == "idle" or (status == "error" and state.recovered)) and state.nudges < MAX_NUDGES
+                    if can_nudge:
                         state.nudges += 1
-                        await self._try(_api("POST", f"/api/agent-chats/{state.task_id}/messages", {"text": (
-                            f'You stopped without calling finish_task. Call it now: finish_task(task_id="{state.task_id}", '
-                            "asset_ids=[the assets that are your result], message=\"...\") -- or with asset_ids=[] and "
-                            "the reason if you could not do it.")}))
+                        if state.recovered:
+                            nudge = (
+                                f'The orchestrator server restarted while you were working, and this task is back online. '
+                                f'When ready (or if an earlier finish_task failed during the restart), call '
+                                f'finish_task(task_id="{state.task_id}", asset_ids=[the assets that are your result], '
+                                f'message="...") -- or with asset_ids=[] and the reason if you could not do it.'
+                            )
+                        else:
+                            nudge = (
+                                f'You stopped without calling finish_task. Call it now: finish_task(task_id="{state.task_id}", '
+                                'asset_ids=[the assets that are your result], message="...") -- or with asset_ids=[] and '
+                                'the reason if you could not do it.'
+                            )
+                        await self._try(_api("POST", f"/api/agent-chats/{state.task_id}/messages", {"text": nudge}))
                         continue
-                    self._fail(state, "the agent stopped without handing in a result (finish_task was never called)")
+                    if status == "error":
+                        self._fail(state, "the agent's chat ended as 'error' without finishing the task")
+                    else:
+                        self._fail(state, "the agent stopped without handing in a result (finish_task was never called)")
                     return
         except asyncio.CancelledError:
             raise
@@ -262,7 +289,9 @@ class AgentTaskBackend:
         state = TASKS.get(job_id)
         if state is not None and state.status == "running":
             state.status = "cancelled"
-            await self._try(_api("POST", f"/api/agent-chats/{job_id}/stop"))
+            if state.watcher is not None and not state.watcher.done():
+                state.watcher.cancel()
+        await self._try(_api("POST", f"/api/agent-chats/{job_id}/stop"))
 
     async def result(self, job_id: str) -> list[AssetRef]:
         """The agent's chosen assets, copied so the node owns them. The agent's own
@@ -272,18 +301,24 @@ class AgentTaskBackend:
         state = TASKS.get(job_id)
         if state is None or state.status != "done":
             return []
+        refs = await self.collect_assets(job_id, state.asset_ids, state.message)
+        TASKS.pop(job_id, None)
+        return refs
+
+    @staticmethod
+    async def collect_assets(job_id: str, asset_ids: list[str], message: str) -> list[AssetRef]:
         storage = get_storage()
         refs: list[AssetRef] = []
         async with async_session_maker() as db:
             temporary = []
-            for asset_id in state.asset_ids:
+            for asset_id in asset_ids:
                 asset = await db.get(Asset, uuid.UUID(asset_id))
                 if asset is None:
                     continue
                 data = await asyncio.to_thread(storage.get_object, asset.storage_key)
                 meta = {"from_agent_task": job_id}
-                if state.message:
-                    meta["agent_note"] = state.message
+                if message:
+                    meta["agent_note"] = message
                 if (asset.meta or {}).get("filename"):
                     meta["filename"] = asset.meta["filename"]
                 refs.append(AssetRef(data=data, mime_type=asset.mime_type, kind=str(getattr(asset.kind, "value", asset.kind)), meta=meta))
@@ -293,26 +328,140 @@ class AgentTaskBackend:
                 storage.delete_object(asset.storage_key)
                 await db.delete(asset)
             await db.commit()
-        TASKS.pop(job_id, None)
         return refs
 
 
-async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
-    """What the agent's finish_task call does. Raises TaskError for the agent to read."""
-    state = TASKS.get(task_id)
-    if state is None:
-        raise TaskError("no running task with that id -- it may have finished, been cancelled, timed out, or the "
-                        "server restarted", 404)
-    if state.status != "running":
-        raise TaskError(f"this task is already {state.status}", 409)
+async def _validate_assets(asset_ids: list[str]) -> list[str]:
+    deduped = list(dict.fromkeys(asset_ids))
+    if not deduped:
+        return []
     async with async_session_maker() as db:
-        for asset_id in asset_ids:
-            if await db.get(Asset, uuid.UUID(asset_id)) is None:
+        for asset_id in deduped:
+            try:
+                key = uuid.UUID(asset_id)
+            except ValueError as exc:
+                raise TaskError(f"asset {asset_id} is not a valid asset id") from exc
+            if await db.get(Asset, key) is None:
                 raise TaskError(f"asset {asset_id} does not exist -- pass the ids that scene_export returned")
-    state.message = (message or "").strip()
-    if asset_ids:
-        state.asset_ids, state.status = list(dict.fromkeys(asset_ids)), "done"
+    return deduped
+
+
+async def _lookup_task_job(task_id: str) -> tuple[Job, Node] | None:
+    """Resolve a task_id (chat id stored in Job.external_job_id, or a
+    native.agent_task node's own UUID) to its latest (Job, Node) pair."""
+    async with async_session_maker() as db:
+        job = (
+            await db.execute(
+                select(Job)
+                .join(Node, Job.node_id == Node.id)
+                .where(
+                    Job.external_job_id == task_id,
+                    Node.node_type == "native.agent_task",
+                    Node.status != NodeStatus.discarded,
+                )
+                .order_by(Job.created_at.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        if job is not None:
+            node = await db.get(Node, job.node_id)
+            if node is not None:
+                return job, node
+
+        try:
+            node_uuid = uuid.UUID(task_id)
+        except ValueError:
+            return None
+        node = await db.get(Node, node_uuid)
+        if node is None or node.node_type != "native.agent_task" or node.status == NodeStatus.discarded:
+            return None
+        job = (
+            await db.execute(
+                select(Job).where(Job.node_id == node.id).order_by(Job.created_at.desc()).limit(1)
+            )
+        ).scalars().first()
+        if job is None:
+            return None
+        return job, node
+
+
+def _complete_running_state(state: TaskState, deduped: list[str], clean_message: str) -> dict:
+    state.message = clean_message
+    if deduped:
+        state.asset_ids, state.status = deduped, "done"
     else:
         state.status, state.error = "error", state.message or "the agent reported that it could not complete the task"
-    logger.info("agent task %s finished: %s (%d asset(s))", task_id, state.status, len(asset_ids))
-    return {"task_id": task_id, "status": state.status, "accepted_assets": len(state.asset_ids)}
+    logger.info("agent task %s finished: %s (%d asset(s))", state.task_id, state.status, len(deduped))
+    return {"task_id": state.task_id, "status": state.status, "accepted_assets": len(state.asset_ids)}
+
+
+async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
+    """What the agent's finish_task call does. Raises TaskError for the agent to read.
+
+    Works in two situations:
+      1. The task is currently running in memory (normal completion, or resumed
+         after a server restart).
+      2. The task previously ended in error (e.g. server restart, interrupted
+         turn, watcher gave up) and the agent now hands in real result asset_ids
+         (by task_id or by the native.agent_task node's own id): clears the
+         error and materializes the result into the node.
+    """
+    clean_message = (message or "").strip()
+    state = TASKS.get(task_id)
+    if state is not None and state.status == "running":
+        deduped = await _validate_assets(asset_ids)
+        return _complete_running_state(state, deduped, clean_message)
+    if state is not None and state.status in ("done", "cancelled"):
+        raise TaskError(f"this task is already {state.status}", 409)
+    if state is not None and state.status == "error" and not asset_ids:
+        raise TaskError("this task is already error", 409)
+
+    # Late delivery / error-override path (serialized so two rapid calls can't
+    # materialize the same errored job twice).
+    async with _LATE_LOCK:
+        found = await _lookup_task_job(task_id)
+        if found is None:
+            raise TaskError(
+                "no task found with that id -- it may have been deleted, re-run, or never existed", 404
+            )
+        job, node = found
+        resolved_task_id = job.external_job_id or task_id
+
+        # Caller may have passed node_id for a task that IS currently running.
+        live = TASKS.get(resolved_task_id)
+        if live is not None and live.status == "running":
+            deduped = await _validate_assets(asset_ids)
+            return _complete_running_state(live, deduped, clean_message)
+
+        if job.status == JobStatusEnum.done:
+            raise TaskError("this task is already done", 409)
+        if job.status == JobStatusEnum.cancelled:
+            raise TaskError("this task was cancelled", 409)
+
+        deduped = await _validate_assets(asset_ids)
+        if not deduped:
+            raise TaskError(
+                "this task already failed; pass non-empty asset_ids to replace the error with a result", 409
+            )
+
+        from app.worker.tasks import materialize_late_agent_result
+
+        try:
+            await materialize_late_agent_result(str(job.id), resolved_task_id, deduped, clean_message)
+        except LookupError as exc:
+            raise TaskError(str(exc), 404) from exc
+        except RuntimeError as exc:
+            raise TaskError(str(exc), 409) from exc
+
+        TASKS.pop(resolved_task_id, None)
+        logger.info(
+            "agent task %s (node %s) recovered from error with %d asset(s)",
+            resolved_task_id, node.id, len(deduped),
+        )
+        return {
+            "task_id": resolved_task_id,
+            "node_id": str(node.id),
+            "status": "done",
+            "accepted_assets": len(deduped),
+            "recovered_from_error": True,
+        }

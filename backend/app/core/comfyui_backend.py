@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 
 class ComfyUIBackend:
+    recoverable = True
+
     def __init__(
         self, base_url: str, client_id: str | None = None, model_overrides: dict[str, str] | None = None
     ) -> None:
@@ -469,7 +471,7 @@ class ComfyUIBackend:
                     return
 
 
-async def wait_with_timeout(coro, timeout_seconds: int):
+async def wait_with_timeout(coro, timeout_seconds: int | None):
     try:
         return await asyncio.wait_for(coro, timeout=timeout_seconds)
     except asyncio.TimeoutError:

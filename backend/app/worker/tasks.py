@@ -618,7 +618,7 @@ async def _poll_until_terminal(instance, external_job_id: str) -> BackendJobStat
     forever (e.g. the prompt already dropped out of both /history and /queue)
     made this loop run indefinitely instead of ever timing out."""
     status = await instance.status(external_job_id)
-    while status not in (BackendJobStatus.done, BackendJobStatus.error):
+    while status not in (BackendJobStatus.done, BackendJobStatus.error, BackendJobStatus.cancelled):
         await asyncio.sleep(2)
         status = await instance.status(external_job_id)
     return status
@@ -764,14 +764,23 @@ async def _wait_with_stall_detection(instance: ComfyUIBackend, external_job_id: 
 
 
 async def _materialize_job_result(
-    db, job: Job, node: Node, effective, instance, external_job_id: str, project_id: str, seed: int | None = None
+    db,
+    job: Job,
+    node: Node,
+    effective,
+    instance,
+    external_job_id: str,
+    project_id: str,
+    seed: int | None = None,
+    assets: list | None = None,
 ) -> None:
     """Fetches a finished job's output assets and marks it done -- shared by
-    the normal dispatch path (run_variant_job) and orphan recovery
-    (_resume_orphaned_job) once each has confirmed the backend actually
-    finished successfully, so the two can never attach results differently."""
+    the normal dispatch path (run_variant_job), orphan recovery
+    (_resume_orphaned_job), and late agent_task recovery
+    (materialize_late_agent_result) so all three attach results identically."""
     settings = get_settings()
-    assets = await wait_with_timeout(instance.result(external_job_id), settings.job_timeout_seconds)
+    if assets is None:
+        assets = await wait_with_timeout(instance.result(external_job_id), settings.job_timeout_seconds)
     storage = get_storage()
     asset_node = await _get_or_create_output_asset_node(db, node, effective.is_native)
 
@@ -809,6 +818,7 @@ async def _materialize_job_result(
         )
 
     job.status = JobStatusEnum.done
+    job.error = None
     job.progress = 100
     job.finished_at = datetime.now(UTC)
     await db.commit()
@@ -941,7 +951,7 @@ async def run_variant_job(job_id: str, exclude_backend_ids: list[str] | None = N
                 resolved_inputs["_task"] = {"node_id": str(node.id), "project_id": str(project_id), "job_id": job_id}
             external_job_id = await wait_with_timeout(
                 choice.instance.submit(choice.capability.config if choice.capability else {}, resolved_inputs),
-                budget,
+                settings.job_timeout_seconds,
             )
             job.external_job_id = external_job_id
             await db.commit()
@@ -979,6 +989,8 @@ async def run_variant_job(job_id: str, exclude_backend_ids: list[str] | None = N
             else:
                 status = await wait_with_timeout(_poll_until_terminal(choice.instance, external_job_id), budget)
 
+            if status == BackendJobStatus.cancelled:
+                return
             if status == BackendJobStatus.error:
                 detail = await choice.instance.error_detail(external_job_id)
                 raise RuntimeError(detail or "backend reported execution error")
@@ -1220,49 +1232,125 @@ async def _ignore_progress(message: dict) -> None:
     """on_progress for paths that don't mirror progress into the DB."""
 
 
+async def _reconnect_job_backend(db, job: Job, node: Node, effective, project_id: str):
+    """Returns a JobBackend instance capable of resuming an in-flight job after
+    a server restart, or None if this backend has no external state to recover.
+    Any backend declaring `recoverable = True` (ComfyUIBackend, AgentTaskBackend,
+    or future external async backends) is handled uniformly here."""
+    if effective is None or job.external_job_id is None:
+        return None
+    if effective.is_native:
+        if effective.native is None or not getattr(effective.native.backend_cls, "recoverable", False):
+            return None
+        instance = effective.native.backend_cls()
+        reconnect = getattr(instance, "reconnect", None)
+        if reconnect is not None:
+            await reconnect(job.external_job_id, node_id=str(node.id), project_id=project_id)
+        return instance
+    if job.backend_id is None:
+        return None
+    instance = await dispatcher.reconnect_instance(db, str(job.backend_id), effective.node_type_slug)
+    if instance is None or not getattr(instance, "recoverable", False):
+        return None
+    return instance
+
+
+async def materialize_late_agent_result(job_id: str, task_id: str, asset_ids: list[str], message: str) -> None:
+    """Delivers an agent_task result to a job that is no longer being polled by
+    run_variant_job / _resume_orphaned_job (e.g. it previously failed with an
+    error after a restart or interrupted turn). Reuses _materialize_job_result
+    and _finalize_node_if_done so output binding, temporary-export cleanup, WS
+    broadcasts, push, and node_watch all behave identically to a normal run."""
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while job_id in _running_job_tasks and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
+
+    async with async_session_maker() as db:
+        job = await db.get(Job, job_id)
+        if job is None:
+            raise LookupError("job no longer exists")
+        if job.status == JobStatusEnum.done:
+            raise RuntimeError("this task is already done")
+        if job.status == JobStatusEnum.cancelled:
+            raise RuntimeError("this task was cancelled")
+        if job.status == JobStatusEnum.running and job_id in _running_job_tasks:
+            raise RuntimeError("this task is still actively running; retry in a moment")
+        node = await db.get(Node, job.node_id)
+        if node is None or node.status == NodeStatus.discarded:
+            raise LookupError("node no longer exists")
+        track = await db.get(Track, node.track_id)
+        if track is None:
+            raise LookupError("track no longer exists")
+        project_id = str(track.project_id)
+        effective = await resolve_effective_template(db, node)
+        if effective is None or not effective.is_native or effective.native is None:
+            raise LookupError("node is not a native agent task")
+        instance = effective.native.backend_cls()
+        assets = await instance.collect_assets(task_id, asset_ids, message)
+        if not assets:
+            raise RuntimeError("none of the supplied assets could be loaded")
+        await _materialize_job_result(db, job, node, effective, instance, task_id, project_id, assets=assets)
+        await _finalize_node_if_done(db, node.id, project_id)
+
+
 async def _resume_orphaned_job(job_id: str) -> None:
     """Background continuation for an orphaned job recover_orphaned_jobs found
-    still genuinely in flight on its backend (ComfyUI wasn't restarted along
-    with us, so it may well still be working on it) -- polls it to completion
-    via the same generic _poll_until_terminal every dispatch path uses, then
-    finishes it exactly like a normal run. Doesn't resubmit anything; the
-    backend is already working on it, this only reconnects and waits."""
+    still genuinely in flight on its backend (ComfyUI, comfy-agent-runner, etc.)
+    -- waits for completion, then finishes it exactly like a normal run.
+    Doesn't resubmit anything; only reconnects and waits."""
     async with async_session_maker() as db:
         job = await db.get(Job, job_id)
         if job is None or job.status != JobStatusEnum.running:
             return
         node = await db.get(Node, job.node_id)
-        track = await db.get(Track, node.track_id)
+        track = await db.get(Track, node.track_id) if node else None
+        if node is None or track is None:
+            return
         project_id = str(track.project_id)
         effective = await resolve_effective_template(db, node)
-        if effective is None or job.backend_id is None or job.external_job_id is None:
-            await _fail_orphaned_job(db, job, project_id, "orphaned by server restart")
-            await _finalize_node_if_done(db, node.id, project_id)
-            return
-
-        instance = await dispatcher.reconnect_instance(db, str(job.backend_id), effective.node_type_slug)
-        if instance is None:
+        instance = await _reconnect_job_backend(db, job, node, effective, project_id)
+        if effective is None or instance is None or job.external_job_id is None:
             await _fail_orphaned_job(db, job, project_id, "backend no longer available after restart")
             await _finalize_node_if_done(db, node.id, project_id)
             return
 
         settings = get_settings()
-        try:
+        budget = getattr(instance, "job_timeout_s", settings.job_timeout_seconds)
+
+        async def _wait_and_finish() -> None:
             # Same watchdog as the normal dispatch path -- a 3D generation can
-            # run for close to an hour, far past job_timeout_seconds.
+            # run for close to an hour, and an agent task has no time limit.
             if isinstance(instance, ComfyUIBackend):
                 status = await _wait_with_stall_detection(instance, job.external_job_id, _ignore_progress)
             else:
-                status = await wait_with_timeout(
-                    _poll_until_terminal(instance, job.external_job_id), settings.job_timeout_seconds
-                )
+                status = await wait_with_timeout(_poll_until_terminal(instance, job.external_job_id), budget)
+            if status == BackendJobStatus.cancelled:
+                return
             if status == BackendJobStatus.error:
                 detail = await instance.error_detail(job.external_job_id)
                 raise RuntimeError(detail or "backend reported execution error")
             await _materialize_job_result(db, job, node, effective, instance, job.external_job_id, project_id)
+
+        try:
+            exec_task = asyncio.create_task(_wait_and_finish())
+            _running_job_tasks[job_id] = exec_task
+            await exec_task
+        except asyncio.CancelledError:
+            async with async_session_maker() as check_db:
+                fresh_job = await check_db.get(Job, job_id)
+            if fresh_job is not None and fresh_job.status == JobStatusEnum.cancelled:
+                logger.info("resumed job %s cancelled mid-execution", job_id)
+                return
+            raise
         except Exception as exc:
             logger.exception("resumed orphaned job %s failed", job_id)
+            await db.rollback()
+            job = await db.get(Job, job_id)
+            if job is None:
+                return
             await _fail_orphaned_job(db, job, project_id, str(exc))
+        finally:
+            _running_job_tasks.pop(job_id, None)
 
         await _finalize_node_if_done(db, node.id, project_id)
 
@@ -1270,21 +1358,14 @@ async def _resume_orphaned_job(job_id: str) -> None:
 async def recover_orphaned_jobs() -> None:
     """The in-process job queue (app/core/queue.py) starts every boot with zero
     tasks -- a job left mid-flight by a previous process (crash, dev --reload,
-    or a deploy restart) has nothing left to resume it, and used to always be
-    marked errored even though the real backend (ComfyUI, an API provider --
-    a separate process we didn't just restart) might still be working on it,
-    or have already finished while we were down.
+    or a deploy restart) has nothing left to resume it.
 
-    Called once at startup, before job_queue.start() (queuing a follow-up here
-    is still safe -- InProcessQueue.enqueue just puts onto an asyncio.Queue,
-    which buffers fine before any worker is consuming it yet). A job only
-    gets reconnected if it actually reached a real backend (backend_id +
-    external_job_id both set) -- native execution has no external state to
-    survive a restart at all, and a job that hadn't gotten that far yet
-    (pending, or waiting_for_backend/running before submit() completed) has
-    nothing out there to check either. Those still fall back to the old
-    "orphaned by server restart" error, same as before this function learned
-    to actually reconnect."""
+    Called once at startup, before job_queue.start() and before HTTP/MCP begins
+    serving. Any running job with an `external_job_id` whose backend declares
+    `recoverable = True` (ComfyUIBackend, AgentTaskBackend, etc. -- separate
+    processes that survive an API restart) is reconnected here. Non-recoverable
+    backends (synchronous ApiBackend/NativeBackend) and jobs that had not yet
+    reached submit() fall back to "orphaned by server restart"."""
     async with async_session_maker() as db:
         result = await db.execute(
             select(Job).where(Job.status.in_((JobStatusEnum.pending, JobStatusEnum.running, JobStatusEnum.waiting_for_backend)))
@@ -1304,7 +1385,6 @@ async def recover_orphaned_jobs() -> None:
 
             recoverable = (
                 job.status == JobStatusEnum.running
-                and job.backend_id is not None
                 and job.external_job_id is not None
                 and node is not None
                 and project_id is not None
@@ -1318,11 +1398,7 @@ async def recover_orphaned_jobs() -> None:
 
             try:
                 effective = await resolve_effective_template(db, node)
-                instance = (
-                    await dispatcher.reconnect_instance(db, str(job.backend_id), effective.node_type_slug)
-                    if effective is not None
-                    else None
-                )
+                instance = await _reconnect_job_backend(db, job, node, effective, project_id)
                 if effective is None or instance is None:
                     await _fail_orphaned_job(db, job, project_id, "orphaned by server restart")
                     await _finalize_node_if_done(db, node.id, project_id)

@@ -321,10 +321,9 @@ NATIVE_NODE_TYPES["agent_task"] = NativeNodeType(
             *[{"name": name, "type": "file", "label": f"Input {i}", "required": False} for i, name in enumerate(INPUT_SLOTS, 1)],
             {"name": "provider", "type": "enum", "label": "Agent", "options": ["claude", "codex", "agy"], "default": "claude"},
             {"name": "model", "type": "text", "label": "Model (empty = the agent's own default)", "optional": True, "multiline": False},
-            {"name": "timeout_min", "type": "int", "label": "Time limit (minutes)", "default": 30, "min": 2, "max": 240},
         ]
     },
-    defaults={"provider": "claude", "timeout_min": 30},
+    defaults={"provider": "claude"},
     backend_cls=AgentTaskBackend,
     prompt_instruction=(
         "`instruction` is a complete brief for a capable agent that works UNATTENDED and cannot ask questions: say what "

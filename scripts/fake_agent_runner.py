@@ -9,11 +9,13 @@ the real MCP protocol against the orchestrator, exactly as a project-chat agent
 would (view_asset, scene_*, finish_task), so the tool wiring is exercised too.
 
 What it does is chosen by a marker in the task's instruction text:
-    [ok]      scale the mesh, export it, finish_task with the export   (default)
-    [input]   finish_task with the INPUT asset itself (must never be deleted)
-    [fail]    finish_task with no assets and a reason
-    [silent]  do nothing (the turn simply ends)
-    [slow]    keep "working" for two minutes (for testing cancel)
+    [ok]           scale the mesh, export it, finish_task with the export   (default)
+    [input]        finish_task with the INPUT asset itself (must never be deleted)
+    [fail]         finish_task with no assets and a reason
+    [silent]       do nothing (the turn simply ends)
+    [slow]         keep "working" for two minutes (for testing cancel)
+    [restart]      sleep 6s (so the test can restart the API mid-task), then finish_task with the input mesh
+    [restart_idle] end turn immediately without finish_task; on a recovery nudge, call finish_task with the input mesh
 GET /_log returns everything it has seen.
 """
 import asyncio
@@ -41,7 +43,7 @@ def text_of(result) -> str:
 async def play_agent(chat_id: str, prompt: str) -> None:
     chat = CHATS[chat_id]
     try:
-        scenario = next((m for m in ("[input]", "[fail]", "[silent]", "[slow]") if m in prompt), "[ok]")
+        scenario = next((m for m in ("[restart_idle]", "[restart]", "[input]", "[fail]", "[silent]", "[slow]") if m in prompt), "[ok]")
         chat["scenario"] = scenario
         if scenario == "[silent]":
             return
@@ -50,10 +52,24 @@ async def play_agent(chat_id: str, prompt: str) -> None:
             return
         ids = re.findall(r"asset_id=([0-9a-f-]{36})\s+\((\w+),", prompt)
         task_id = re.search(r'finish_task\(task_id="([^"]+)"', prompt).group(1)
+        mesh = next(a for a, kind in ids if kind == "mesh")
+        chat["mesh_id"] = mesh
+        chat["task_id"] = task_id
+        if scenario == "[restart_idle]":
+            # Simulate an agent that finished/stopped while the server was down
+            # and waits for the recovery nudge to submit its result.
+            return
+        if scenario == "[restart]":
+            await asyncio.sleep(6)
+            async with streamablehttp_client(f"{API_URL}/mcp/", headers={"Authorization": f"Bearer {TOKEN}"}) as (r, w, _):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    done = await s.call_tool("finish_task", {"task_id": task_id, "asset_ids": [mesh], "message": "finished after API restart"})
+                    chat["finish_reply"] = text_of(done)
+            return
         async with streamablehttp_client(f"{API_URL}/mcp/", headers={"Authorization": f"Bearer {TOKEN}"}) as (r, w, _):
             async with ClientSession(r, w) as s:
                 await s.initialize()
-                mesh = next(a for a, kind in ids if kind == "mesh")
                 for asset_id, kind in ids:
                     if kind in ("image", "mask"):
                         seen = await s.call_tool("view_asset", {"asset_id": asset_id})
@@ -94,11 +110,26 @@ async def post_message(request):
     text = (await request.json()).get("text", "")
     chat["messages"].append(text)
     chat["status"] = "running"
-    chat["task"] = asyncio.create_task(play_agent(chat["id"], text)) if len(chat["messages"]) == 1 else asyncio.create_task(_turn_ends(chat))
+    chat["task"] = asyncio.create_task(play_agent(chat["id"], text)) if len(chat["messages"]) == 1 else asyncio.create_task(_turn_ends(chat, text))
     return JSONResponse({"id": chat["id"], "status": "running"}, status_code=202)
 
 
-async def _turn_ends(chat):  # a nudge: the agent stays silent again
+async def _turn_ends(chat, text: str):
+    if chat.get("scenario") == "[restart_idle]" and "restarted" in text and chat.get("mesh_id"):
+        try:
+            async with streamablehttp_client(f"{API_URL}/mcp/", headers={"Authorization": f"Bearer {TOKEN}"}) as (r, w, _):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    done = await s.call_tool(
+                        "finish_task",
+                        {"task_id": chat["task_id"], "asset_ids": [chat["mesh_id"]], "message": "submitted after restart nudge"},
+                    )
+                    chat["finish_reply"] = text_of(done)
+        except Exception as exc:
+            chat["agent_error"] = repr(exc)
+        finally:
+            chat["status"] = "idle"
+        return
     await asyncio.sleep(0.2)
     chat["status"] = "idle"
 
