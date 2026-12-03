@@ -1511,6 +1511,11 @@ export function Grid({ projectId }: { projectId: string }) {
         >
           {t("grid.assetOnlyView")}
         </button>
+        {dashboardId && (
+          <button type="button" onClick={() => window.location.assign(dashboardsApi.downloadUrl(dashboardId))}>
+            {t("grid.saveContainer")}
+          </button>
+        )}
       </div>
       {/* Only shown once you're actually inside something. Sibling of the
           scaled wrapper for the same containing-block reason as .zoom-indicator.

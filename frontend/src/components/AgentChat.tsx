@@ -495,6 +495,62 @@ function onNodeLinkClick(ev: React.MouseEvent) {
   openPlace(a.dataset.place as PlaceKind, a.dataset.id);
 }
 
+async function copyChatText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // The app can be served over plain HTTP on the LAN.
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.readOnly = true;
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.append(field);
+    const focused = document.activeElement;
+    try {
+      field.select();
+      if (!document.execCommand("copy")) throw new Error("Clipboard copy failed");
+    } finally {
+      field.remove();
+      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+    }
+  }
+}
+
+function ChatMarkdown({ text, isNodeId }: { text: string; isNodeId: (id: string) => PlaceKind | null }) {
+  const t = useT();
+  const copyLabel = t("common.copy");
+  return (
+    <div
+      dangerouslySetInnerHTML={{ __html: renderMarkdown(text, {
+        nodeLinks: true,
+        linkNodeIds: (line) => linkNodeIds(line, isNodeId),
+        copyCodeLabel: copyLabel,
+      }) }}
+      onClick={async (event) => {
+        const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button.agent-code-copy");
+        const code = button?.parentElement?.querySelector("pre > code");
+        if (!button || !code) {
+          onNodeLinkClick(event);
+          return;
+        }
+        if (button.dataset.copying) return;
+        button.dataset.copying = "true";
+        try {
+          await copyChatText(code.textContent ?? "");
+          button.textContent = t("agent.copied");
+        } catch {
+          button.textContent = t("agent.copyCodeFailed");
+        }
+        window.setTimeout(() => {
+          button.textContent = copyLabel;
+          delete button.dataset.copying;
+        }, 2000);
+      }}
+    />
+  );
+}
+
 function untilText(t: ReturnType<typeof useT>, epochSeconds: number): string {
   const minutes = Math.max(0, Math.round((epochSeconds * 1000 - Date.now()) / 60000));
   if (minutes < 60) return t("agent.limits.inMin", { m: minutes });
@@ -1024,18 +1080,11 @@ function ChatMedia({
 
   const copyLink = async (item: ChatMediaItem) => {
     try {
-      await navigator.clipboard.writeText(item.url);
+      await copyChatText(item.url);
       setCopiedId(item.id);
       setTimeout(() => setCopiedId((c) => (c === item.id ? null : c)), 2000);
     } catch {
-      const ta = document.createElement("textarea");
-      ta.value = item.url;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      setCopiedId(item.id);
-      setTimeout(() => setCopiedId((c) => (c === item.id ? null : c)), 2000);
+      window.alert(t("logs.copyFailed"));
     }
   };
 
@@ -1713,7 +1762,7 @@ export function ChatView({
                   {linkNodeIds(e.text, isNodeId) !== e.text ? (
                     // Service messages ("[orchestrator] Node ... finished") carry
                     // a node:<id> link; renderMarkdown escapes before it formats.
-                    <div onClick={onNodeLinkClick} dangerouslySetInnerHTML={{ __html: renderMarkdown(linkNodeIds(e.text, isNodeId), { nodeLinks: true }) }} />
+                    <ChatMarkdown text={e.text} isNodeId={isNodeId} />
                   ) : (
                     e.text
                   )}
@@ -1744,11 +1793,7 @@ export function ChatView({
             case "text":
               return (
                 <div key={e.seq} className="agent-msg agent-msg-assistant">
-                  <div
-                    // renderMarkdown escapes before it formats (see markdown.ts).
-                    dangerouslySetInnerHTML={{ __html: renderMarkdown(linkNodeIds(e.text, isNodeId), { nodeLinks: true }) }}
-                    onClick={onNodeLinkClick}
-                  />
+                  <ChatMarkdown text={e.text} isNodeId={isNodeId} />
                   <div className="agent-msg-actions">
                     <button
                       type="button"

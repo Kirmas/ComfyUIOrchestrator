@@ -3696,6 +3696,22 @@ th, td {
   font-size: 11px;
 }
 
+.agent-code-block {
+  position: relative;
+}
+
+.agent-code-block pre {
+  padding-top: 38px;
+}
+
+.agent-code-copy {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  min-height: 28px;
+  font-size: 11px;
+}
+
 /* --- Night mode (NightPanel.tsx) -------------------------------------- */
 
 .agent-msg-report {

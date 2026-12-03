@@ -19,18 +19,27 @@ pointer is a non-tree edge, which is exactly why deleting one is always safe.
 """
 
 import random
+import shutil
 import uuid
+from collections import deque
+from pathlib import PurePosixPath
+from tempfile import TemporaryFile
+from urllib.parse import quote
+from zipfile import ZipFile
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from app.db.base import get_db
 from app.core.asset_types import SUBGRAPH_NODE_TYPE, resolve_asset_node
 from app.core.subgraph_copy import copy_dashboard_contents
-from app.core.storage import build_asset_url
+from app.core.storage import build_asset_url, get_storage
 from app.core.track_order import ordered_tracks
-from app.api.routes.assets import to_asset_read
+from app.api.routes.assets import asset_download_name, clean_name, to_asset_read
 from app.db.models import Asset, Dashboard, Node, NodeKind, NodeStatus, Track
 from app.schemas.schemas import (
     DashboardCreate,
@@ -334,6 +343,115 @@ async def get_dashboard(dashboard_id: uuid.UUID, db: AsyncSession = Depends(get_
     if dashboard is None:
         raise HTTPException(404, "Dashboard not found")
     return await _read(db, dashboard, await _live_node_count(db, dashboard.id), len(await _pointers_to(db, dashboard.id)))
+
+
+def _unique_zip_name(label: str | None, used: set[str], *, folder: bool = False) -> str:
+    name = clean_name(label) or ""
+    name = "".join("_" if char in ':*?"<>|' else char for char in name).rstrip(". ")
+    name = name or ("container" if folder else "asset")
+    path = PurePosixPath(name)
+    stem, suffix = (name, "") if folder else (path.stem, path.suffix)
+    candidate = name
+    index = 2
+    while candidate.casefold() in used:
+        candidate = f"{stem} ({index}){suffix}"
+        index += 1
+    used.add(candidate.casefold())
+    return candidate
+
+
+async def _collect_export_entries(db: AsyncSession, root: Dashboard) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    names_by_folder: dict[str, set[str]] = {"": set()}
+    pending = deque([(root.id, "")])
+    visited: set[uuid.UUID] = set()
+    while pending:
+        dashboard_id, parent = pending.popleft()
+        if dashboard_id in visited:
+            continue
+        visited.add(dashboard_id)
+        dashboard = await db.get(Dashboard, dashboard_id)
+        if dashboard is None or dashboard.project_id != root.project_id:
+            continue
+        if dashboard.result_asset_id is not None:
+            asset = await db.get(Asset, dashboard.result_asset_id)
+            if asset is not None:
+                name = _unique_zip_name(asset_download_name(asset, dashboard.name), names_by_folder[parent])
+                entries.append((asset.storage_key, f"{parent}{name}"))
+            continue
+        if not dashboard.asset_only_view:
+            continue
+
+        folder = parent
+        if dashboard.id != root.id:
+            name = _unique_zip_name(dashboard.name, names_by_folder[parent], folder=True)
+            folder = f"{parent}{name}/"
+            names_by_folder[folder] = set()
+        used = names_by_folder[folder]
+
+        nodes = await db.scalars(
+            select(Node)
+            .join(Track, Track.id == Node.track_id)
+            .where(Track.dashboard_id == dashboard.id, Node.kind == NodeKind.asset, Node.status != NodeStatus.discarded)
+            .order_by(Track.id, Node.step_index, Node.id)
+        )
+        seen_assets: set[uuid.UUID] = set()
+        for node in nodes:
+            if node.node_type == SUBGRAPH_NODE_TYPE:
+                if node.subgraph_dashboard_id is not None:
+                    pending.append((node.subgraph_dashboard_id, folder))
+                continue
+            backend = resolve_asset_node(node)
+            if backend is not None:
+                for asset in await backend.outputs(db, node):
+                    if asset.id in seen_assets:
+                        continue
+                    seen_assets.add(asset.id)
+                    name = _unique_zip_name(asset_download_name(asset), used)
+                    entries.append((asset.storage_key, f"{folder}{name}"))
+    return entries
+
+
+def _write_dashboard_zip(output, entries: list[tuple[str, str]]) -> int:
+    storage = get_storage()
+    with ZipFile(output, "w") as archive:
+        for key, name in entries:
+            with storage.path_of(key).open("rb") as source, archive.open(name, "w", force_zip64=True) as target:
+                source.seek(storage.payload_offset(key))
+                shutil.copyfileobj(source, target)
+    size = output.tell()
+    output.seek(0)
+    return size
+
+
+@router.get("/dashboards/{dashboard_id}/download")
+async def download_dashboard(dashboard_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if dashboard is None:
+        raise HTTPException(404, "Dashboard not found")
+    entries = await _collect_export_entries(db, dashboard)
+    if not entries:
+        return Response(status_code=204)
+
+    filename = f"{clean_name(dashboard.name) or 'container'}.zip"
+    output = TemporaryFile()
+    try:
+        size = await run_in_threadpool(_write_dashboard_zip, output, entries)
+    except FileNotFoundError as exc:
+        output.close()
+        raise HTTPException(404, "Asset file missing") from exc
+    except BaseException:
+        output.close()
+        raise
+    return StreamingResponse(
+        iter(lambda: output.read(256 * 1024), b""),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
+            "Content-Length": str(size),
+        },
+        background=BackgroundTask(output.close),
+    )
 
 
 @router.patch("/dashboards/{dashboard_id}", response_model=DashboardRead)

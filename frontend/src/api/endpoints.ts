@@ -185,6 +185,7 @@ export const dashboardsApi = {
     api.post<Dashboard>(`/api/dashboards/${dashboardId}/copy`, { node_id: nodeId, name }),
   rename: (id: string, name: string) => api.patch<Dashboard>(`/api/dashboards/${id}`, { name }),
   setAssetOnlyView: (id: string, value: boolean) => api.patch<Dashboard>(`/api/dashboards/${id}`, { asset_only_view: value }),
+  downloadUrl: (id: string) => `${getApiBaseUrl()}/api/dashboards/${id}/download?token=${encodeURIComponent(getApiToken())}`,
   setResult: (id: string, assetId: string | null) =>
     api.post<Dashboard>(`/api/dashboards/${id}/result`, { asset_id: assetId }),
   transferOwnership: (id: string, nodeId: string) =>

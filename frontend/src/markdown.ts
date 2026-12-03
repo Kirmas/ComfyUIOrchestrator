@@ -54,6 +54,8 @@ export interface MarkdownOptions {
    * to that cell / grid / project (data-place + data-id; the page does the navigating -- AgentChat.tsx). Off by
    * default: elsewhere they are resolved through `refs`. */
   nodeLinks?: boolean;
+  linkNodeIds?: (text: string) => string;
+  copyCodeLabel?: string;
 }
 
 /** GitHub's heading slug, so anchors written for a repo keep working here:
@@ -155,7 +157,7 @@ function inline(text: string, opts: MarkdownOptions): string {
   const held: string[] = [];
   const hold = (html: string) => `\u0000${held.push(html) - 1}\u0000`;
 
-  const out = text
+  const out = (opts.linkNodeIds?.(text) ?? text)
     .replace(/`([^`]+)`/g, (_m, code: string) => hold(HEX_COLOR.test(code.trim()) ? colorChip(code.trim()) : `<code>${code}</code>`))
     // Bare too, but only the unambiguous six-digit form: "#123" is as likely
     // an issue number as a colour.
@@ -283,7 +285,10 @@ function renderLines(lines: string[], opts: MarkdownOptions, counter: RenderCoun
       closeList();
       const code: string[] = [];
       while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
-      out.push(`<pre${at}><code>${code.join("\n")}</code></pre>`);
+      const block = `<pre${at}><code>${code.join("\n")}</code></pre>`;
+      out.push(opts.copyCodeLabel
+        ? `<div class="agent-code-block"><button type="button" class="agent-code-copy">${escapeHtml(opts.copyCodeLabel)}</button>${block}</div>`
+        : block);
       continue;
     }
 

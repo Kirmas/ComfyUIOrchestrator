@@ -9,7 +9,8 @@ User=orchestrator
 Group=orchestrator
 WorkingDirectory=/opt/comfy-orchestrator/backend
 EnvironmentFile=/opt/comfy-orchestrator/backend/.env
-ExecStart=/opt/comfy-orchestrator/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+# Open chat event streams can otherwise hold up a restart until clients disconnect.
+ExecStart=/opt/comfy-orchestrator/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=5
 
