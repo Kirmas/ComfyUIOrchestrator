@@ -295,6 +295,33 @@ class RunnerQuotaAutoResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(chat.id, runner._quota_timers)
         self.assertFalse(chat.meta["auto_resume_on_reset"])
 
+    async def test_node_task_revision_waits_with_existing_chat(self):
+        chat = self._make_chat(reset_at=runner.now() - 1)
+        original = f'Original task\nfinish_task(task_id="{chat.id}", asset_ids=[...])'
+        await chat.emit({"type": "user", "text": original})
+        req = MagicMock()
+        req.path_params = {"chat_id": chat.id}
+
+        async def send(text):
+            req.json = AsyncMock(return_value={"text": text, "task_update": True})
+            return json.loads((await runner.post_message(req)).body)
+
+        with patch.object(runner, "start_turn", new_callable=AsyncMock) as start:
+            self.assertFalse((await send(original))["task_updated"])
+            self.assertTrue((await send(original + "\nFirst revision"))["task_updated"])
+            latest = original + "\nLatest revision"
+            self.assertTrue((await send(latest))["task_updated"])
+            self.assertFalse((await send(latest))["task_updated"])
+            start.assert_not_awaited()
+            self.assertEqual(len(chat.meta["queue"]), 1)
+            runner.arm_quota_resume(chat)
+            await asyncio.wait_for(runner._quota_timers[chat.id], timeout=3)
+            start.assert_awaited_once()
+            target, prompt, *_ = start.await_args.args
+            self.assertIs(target, chat)
+            self.assertIn(latest, prompt)
+            self.assertNotIn("First revision", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

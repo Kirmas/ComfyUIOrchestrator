@@ -676,6 +676,9 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
     your turn (or do other work) and wait for that message. Without chat_id
     nothing wakes you and you would have to poll.
 
+    An agent-task node reuses its existing chat. A repeated call with the
+    same task follows its result without sending the task again.
+
     backend "comfy" is the local GPU (free), "api" is a paid provider. In
     session_mode "auto" (unattended/overnight) a paid run is refused outright
     and the cell is flagged for review instead, so nothing bills while nobody
@@ -704,16 +707,25 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
             "reason": "paid backend refused in session_mode=auto; cell flagged for manual review",
         }
 
-    await _patch(
-        f"/api/nodes/{node_id}",
-        {"requested_variants": variants, "use_api": use_api, "backend_mode": "auto"},
-    )
-    await _post(f"/api/nodes/{node_id}/generate")
-    out = {"blocked": False, "node_id": node_id, "status": "queued", "requested_variants": variants}
     if chat_id:
         _check_chat_id(chat_id)
-        node_watch.watch([node_id], chat_id)
-        out["subscribed"] = "You will be messaged in this chat when it finishes. Do not poll."
+    if node.get("node_type") != "native.agent_task":
+        await _patch(
+            f"/api/nodes/{node_id}",
+            {"requested_variants": variants, "use_api": use_api, "backend_mode": "auto"},
+        )
+    run = await _post(f"/api/nodes/{node_id}/generate")
+    out = {"blocked": False, "node_id": node_id, "status": run["status"],
+           "requested_variants": run["requested_variants"]}
+    if run.get("reused_agent_task"):
+        out.update(reused_agent_task=True, agent_chat_id=run["agent_chat_id"],
+                   agent_chat_status=run["agent_chat_status"], task_updated=run["task_updated"])
+    if run["status"] in _TERMINAL:
+        return out
+    if chat_id:
+        if chat_id != out.get("agent_chat_id"):
+            node_watch.watch([node_id], chat_id)
+            out["subscribed"] = "You will be messaged in this chat when it finishes. Do not poll."
     else:
         out["hint"] = "No chat_id given: nobody will wake you when this finishes. Pass chat_id, or notify_when_done."
     return out
@@ -787,8 +799,8 @@ async def rerun_node(node_id: str) -> dict:
     """Re-roll a failed or orphaned node: discards the old attempt and its
     outputs, then queues a fresh one with the same inputs and params.
 
-    A server restart mid-generation leaves jobs that can only be recovered this
-    way -- there is no durable queue behind them.
+    Agent tasks can survive a server restart in their existing chat. If that
+    chat is active or scheduled to resume after a quota reset, wait for it.
     """
     return await _post(f"/api/nodes/{node_id}/reroll")
 

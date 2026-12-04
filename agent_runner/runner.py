@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
 import json
 import os
@@ -470,6 +471,7 @@ def public_meta(chat: Chat) -> dict:
     m["context_tokens"] = ctx
     m["context_window"] = provider.get_context_window(chat)
     m["auto_resume_on_reset"] = bool(chat.meta.get("auto_resume_on_reset"))
+    m["supports_task_updates"] = True
     m["quota_reset_at"] = chat.meta.get("quota_reset_at") if chat.meta.get("status") == "error" else None
     m["deletes_at"] = done_chat_deadline(chat)
     return m
@@ -1016,14 +1018,8 @@ def arm_quota_resume(chat: Chat) -> None:
     expected_at = float(raw_at)
     delay = max(1.0, expected_at - now())
 
-    async def _worker():
-        try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError:
-            return
-        finally:
-            if _quota_timers.get(chat.id) is asyncio.current_task():
-                _quota_timers.pop(chat.id, None)
+    async def _resume():
+        await asyncio.sleep(delay)
         target = chats.get(chat.id)
         if not target or not target.meta.get("auto_resume_on_reset"):
             return
@@ -1033,13 +1029,15 @@ def arm_quota_resume(chat: Chat) -> None:
             return
         while (t := getattr(target, "task", None)) and not t.done():
             try:
-                await t
-            except BaseException:
+                await asyncio.shield(t)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+            except Exception:
                 pass
-        if target.meta.get("status") != "error" or not target.meta.get("auto_resume_on_reset"):
+        if (target.meta.get("status") != "error" or not target.meta.get("auto_resume_on_reset")
+                or target.meta.get("quota_reset_at") != expected_at):
             return
-        target.meta.pop("quota_reset_at", None)
-        target.save_meta()
         await target.emit({"type": "quota_resume", "auto_resume": True, "resume_at": None})
         queued = target.meta.pop("queue", None) or []
         if queued:
@@ -1054,6 +1052,15 @@ def arm_quota_resume(chat: Chat) -> None:
             names = []
             saved = []
         await start_turn(target, prompt_text, names, saved, origin="system")
+
+    async def _worker():
+        try:
+            await _resume()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if _quota_timers.get(chat.id) is asyncio.current_task():
+                _quota_timers.pop(chat.id, None)
 
     _quota_timers[chat.id] = asyncio.create_task(_worker())
 
@@ -1706,6 +1713,19 @@ async def post_message(request: Request):
         return JSONResponse({"detail": "This kind of chat doesn't take files"}, status_code=400)
     if not text and not images and not files:
         return JSONResponse({"detail": "Empty message"}, status_code=400)
+    task_update = bool(body.get("task_update"))
+    if task_update:
+        previous = chat.meta.get("task_prompt_digest")
+        if previous is None:
+            original = next((e.get("text", "") for e in chat.events_after(0)
+                             if e.get("type") == "user"), "")
+            if f'finish_task(task_id="{chat.id}"' not in original:
+                return JSONResponse({"detail": "Chat has no original node task"}, status_code=409)
+            previous = hashlib.sha256(original.encode()).hexdigest()
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if digest == previous:
+            return JSONResponse({**public_meta(chat), "task_updated": False})
+        text = "The node's task was updated. Continue in this chat using these latest instructions. Reuse work that still applies.\n\n" + text
     if chat.meta.get("status") == "queued":
         return JSONResponse({"detail": "This bug report hasn't been worked on yet; wait for its turn"}, status_code=409)
     busy = chat.meta.get("status") in BUSY
@@ -1730,20 +1750,33 @@ async def post_message(request: Request):
         return JSONResponse(public_meta(new_chat), status_code=201)
     names = save_attachments(chat, images)
     saved = save_files(chat, files)
-    if busy and text and not names and not saved and chat.meta.get("status") == "running" and chat.proc is not None:
+    if not task_update and busy and text and not names and not saved and chat.meta.get("status") == "running" and chat.proc is not None:
         # Plain text can reach the agent between its tool calls; pictures and
         # files can't (the CLIs take them only at the start of a turn).
         if await provider_of(chat).inject(chat, chat.proc, text):
             await chat.emit({"type": "user", "text": text, "injected": True})
             return JSONResponse(public_meta(chat), status_code=202)
-    if busy:
+    quota_paused = chat.meta.get("status") == "error" and chat.meta.get("quota_reset_at") is not None
+    if task_update:
+        chat.meta["task_prompt_digest"] = digest
+        chat.meta["queue"] = [q for q in chat.meta.get("queue", []) if not q.get("task_update")]
+    if busy or (task_update and quota_paused):
         chat.meta.setdefault("queue", []).append(
-            {"id": uuid.uuid4().hex[:8], "text": text, "images": names, "files": saved, "ts": now()})
+            {"id": uuid.uuid4().hex[:8], "text": text, "images": names, "files": saved, "ts": now(),
+             **({"task_update": True} if task_update else {})})
         chat.save_meta()
         await chat.emit({"type": "queue", "count": len(chat.meta["queue"])})
-        return JSONResponse(public_meta(chat), status_code=202)
+        return JSONResponse({**public_meta(chat), "task_updated": True} if task_update else public_meta(chat), status_code=202)
+    if quota_paused:
+        queued = chat.meta.get("queue", [])
+        updates = [q["text"] for q in queued if q.get("task_update")]
+        if updates:
+            chat.meta["queue"] = [q for q in queued if not q.get("task_update")]
+            chat.save_meta()
+            await chat.emit({"type": "queue", "count": len(chat.meta["queue"])})
+            text = "\n\n".join([text, *updates])
     await start_turn(chat, text, names, saved)
-    return JSONResponse(public_meta(chat), status_code=202)
+    return JSONResponse({**public_meta(chat), "task_updated": True} if task_update else public_meta(chat), status_code=202)
 
 
 # --- Working-copy lease (see edit_lock.py) ---------------------------------
@@ -1889,6 +1922,11 @@ async def stop(request: Request):
     if not chat:
         return JSONResponse({"detail": "Chat not found"}, status_code=404)
     cancel_quota_resume(chat.id)
+    if chat.meta.get("status") == "error" and chat.meta.get("quota_reset_at") is not None:
+        chat.meta.pop("quota_reset_at")
+        await chat.set_status("stopped", notify=False)
+        await chat.emit({"type": "quota_resume",
+                         "auto_resume": bool(chat.meta.get("auto_resume_on_reset")), "resume_at": None})
     await stop_chat(chat)
     return JSONResponse(public_meta(chat))
 

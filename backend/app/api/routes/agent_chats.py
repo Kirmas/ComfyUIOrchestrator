@@ -126,6 +126,7 @@ class AgentMessage(BaseModel):
     text: str = ""
     images: list[AgentImage] = []
     files: list[AgentFile] = []
+    task_update: bool = False
 
 
 def _runner() -> httpx.AsyncClient:

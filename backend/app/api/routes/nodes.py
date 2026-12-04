@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.agent_task import TaskError, existing_agent_task, revise_agent_task
 from app.core.asset_types import (
     ASSET_NODE_TYPES,
     RefAssetNode,
@@ -25,15 +26,17 @@ from app.mcp.client import AGENT_ACTOR_HEADER
 from app.api.routes.assets import to_asset_read, upload_name
 from app.db.base import get_db
 from app.db.models import Asset, AssetKind, Dashboard, Job, JobStatusEnum, Node, NodeKind, NodeStatus, Project, Track
-from app.schemas.schemas import AssetRead, JobRead, NodeCreate, NodeDuplicate, NodeMove, NodeRead, NodeUpdate, PickCandidate
+from app.schemas.schemas import AssetRead, JobRead, NodeCreate, NodeDuplicate, NodeGenerateRead, NodeMove, NodeRead, NodeUpdate, PickCandidate
 from app.worker.tasks import (
     _asset_at_cell_index,
     _locate_output_row,
+    _resume_orphaned_job,
     _splice_after_would_split_a_span,
     cancel_job,
     enqueue_node_job,
     has_room_for_output,
     own_output_nodes,
+    resolve_node_inputs,
 )
 
 router = APIRouter(prefix="/api/nodes", tags=["nodes"])
@@ -1158,9 +1161,9 @@ async def expand_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     return asset
 
 
-@router.post("/{node_id}/generate", response_model=NodeRead)
+@router.post("/{node_id}/generate", response_model=NodeGenerateRead)
 async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
-    node = await db.get(Node, node_id)
+    node = await db.get(Node, node_id, with_for_update=True)
     if not node:
         raise HTTPException(404, "Node not found")
     if node.kind != NodeKind.workflow:
@@ -1168,6 +1171,41 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     if (node.node_type or "").startswith("native.tripo_"):
         raise HTTPException(409, "Run the Studio workflow with a confirmed estimate or chat approval")
     await _reject_if_locked(db, node)
+    existing = await _find_existing_agent_task(db, node)
+    if existing is not None:
+        job, chat_status = existing
+        task_updated = False
+        if job is not None and job.external_job_id and job.status in (
+            JobStatusEnum.running, JobStatusEnum.error, JobStatusEnum.done,
+        ):
+            effective = await resolve_effective_template(db, node)
+            track = await db.get(Track, node.track_id)
+            project = await db.get(Project, track.project_id)
+            inputs = await resolve_node_inputs(db, node, effective.param_schema, effective.defaults, by_reference=True)
+            try:
+                task_updated = await revise_agent_task(job.external_job_id, project.name, inputs)
+            except TaskError as exc:
+                raise HTTPException(exc.status, str(exc)) from exc
+        # Older watchers could mark a quota-paused task as failed. Reattach
+        # the same persisted job so it can finish through the normal path.
+        if job is not None and job.status in (JobStatusEnum.error, JobStatusEnum.done) and (
+            task_updated or (job.status == JobStatusEnum.error and chat_status != "failed")
+        ):
+            job_id = str(job.id)
+            job.status = JobStatusEnum.running
+            job.error = None
+            job.finished_at = None
+            node.status = NodeStatus.running
+            node.error = None
+            await db.commit()
+            await job_queue.enqueue(_resume_orphaned_job, job_id)
+            await db.refresh(node)
+        return NodeGenerateRead.model_validate(node).model_copy(update={
+            "reused_agent_task": True,
+            "agent_chat_id": job.external_job_id if job else None,
+            "agent_chat_status": chat_status,
+            "task_updated": task_updated,
+        })
     if node.status in (NodeStatus.queued, NodeStatus.running):
         raise HTTPException(409, "Node is already generating")
 
@@ -1187,11 +1225,18 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
             "split another node's own row-span apart. Move things around manually first.",
         )
 
-    await job_queue.enqueue(enqueue_node_job, str(node.id))
     node.status = NodeStatus.queued
     await db.commit()
+    await job_queue.enqueue(enqueue_node_job, str(node.id))
     await db.refresh(node)
     return node
+
+
+async def _find_existing_agent_task(db: AsyncSession, node: Node) -> tuple[Job | None, str] | None:
+    try:
+        return await existing_agent_task(db, node)
+    except TaskError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 @router.post("/{node_id}/cancel", response_model=NodeRead)
@@ -1245,7 +1290,7 @@ async def reroll_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     """Re-roll: none of the N variants were good -> the old step is marked
     discarded (kept for history) and a new step with the same inputs is created
     and immediately queued for a fresh generation."""
-    old = await db.get(Node, node_id)
+    old = await db.get(Node, node_id, with_for_update=True)
     if not old:
         raise HTTPException(404, "Node not found")
     if old.kind != NodeKind.workflow:
@@ -1253,6 +1298,11 @@ async def reroll_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     if (old.node_type or "").startswith("native.tripo_"):
         raise HTTPException(409, "Use the Studio workflow Generate button for a fresh result")
     await _reject_if_locked(db, old)
+    existing = await _find_existing_agent_task(db, old)
+    if existing is not None and existing[1] not in ("done", "failed"):
+        job, _ = existing
+        chat = f" {job.external_job_id}" if job and job.external_job_id else ""
+        raise HTTPException(409, f"Agent task{chat} is still in progress. Use Generate to keep following the existing task.")
 
     # Discard every output the old node ever produced too (own_output_nodes,
     # not just whatever's positionally at its old cell -- see

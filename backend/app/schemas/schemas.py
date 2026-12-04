@@ -484,6 +484,13 @@ class NodeRead(ORMModel):
     created_at: datetime
 
 
+class NodeGenerateRead(NodeRead):
+    reused_agent_task: bool = False
+    agent_chat_id: str | None = None
+    agent_chat_status: str | None = None
+    task_updated: bool = False
+
+
 # ---------- Asset ----------
 class AssetRead(ORMModel):
     id: uuid.UUID

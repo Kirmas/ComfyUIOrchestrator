@@ -33,6 +33,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.blender import find_blender_binary
 from app.core.job_backend import AssetInput, AssetRef, CapacityInfo, JobStatus
@@ -134,12 +135,72 @@ def build_prompt(task_id: str, project_name: str, instruction: str, inputs: list
     return "\n".join(lines)
 
 
+def build_task_prompt(chat_id: str, project_name: str, inputs: dict) -> str:
+    instruction = (inputs.get("instruction") or "").strip()
+    if not instruction:
+        raise TaskError("Write what the agent should do in the instruction field.")
+    labelled = [(f"Input {i}", inputs[name]) for i, name in enumerate(INPUT_SLOTS, 1)
+                if isinstance(inputs.get(name), AssetInput)]
+    return build_prompt(chat_id, project_name, instruction, labelled)
+
+
+async def revise_agent_task(chat_id: str, project_name: str, inputs: dict) -> bool:
+    meta = await _chat_meta(chat_id)
+    if not meta or not meta.get("supports_task_updates"):
+        return False
+    result = await _api("POST", f"/api/agent-chats/{chat_id}/messages", {
+        "text": build_task_prompt(chat_id, project_name, inputs), "task_update": True,
+    })
+    return bool(result and result.get("task_updated"))
+
+
 async def _chat_meta(chat_id: str) -> dict | None:
     try:
-        return await _api("GET", f"/api/agent-chats/{chat_id}")
+        async with get_client() as client:
+            response = await client.get(f"/api/agent-chats/{chat_id}")
+            if response.status_code == 404:
+                return {}
+            raise_for_api_error(response)
+            return response.json()
     except Exception as exc:  # the runner being briefly unreachable is not the end of a task
         logger.warning("agent task %s: cannot read chat: %s", chat_id, exc)
         return None
+
+
+def _waiting_for_quota(meta: dict) -> bool:
+    return meta.get("status") == "error" and meta.get("quota_reset_at") is not None
+
+
+async def existing_agent_task(db: AsyncSession, node: Node) -> tuple[Job | None, str] | None:
+    if node.node_type != "native.agent_task":
+        return
+
+    # Check the persisted chat even when an earlier watcher marked the node
+    # failed. Starting again would delete that job and its link to the chat.
+    job = await db.scalar(
+        select(Job).where(Job.node_id == node.id).order_by(Job.created_at.desc()).limit(1)
+    )
+    if node.status in (NodeStatus.queued, NodeStatus.running):
+        if job is None or job.status not in (JobStatusEnum.pending, JobStatusEnum.waiting_for_backend, JobStatusEnum.running):
+            return None, node.status.value
+    if job is None or not job.external_job_id:
+        if node.status in (NodeStatus.queued, NodeStatus.running):
+            return None, node.status.value
+        return
+    chat_id = job.external_job_id
+    meta = await _chat_meta(chat_id)
+    if meta is None:
+        raise TaskError(f"Cannot verify the status of agent chat {chat_id}. Try again when the runner is reachable.", 503)
+    if _waiting_for_quota(meta):
+        return job, "auto_resume_pending" if meta.get("auto_resume_on_reset") else "waiting_for_quota"
+    if meta.get("status") in ("running", "awaiting_approval"):
+        return job, meta["status"]
+    if meta and job.status == JobStatusEnum.done:
+        return job, "done"
+    if node.status in (NodeStatus.queued, NodeStatus.running):
+        return job, node.status.value
+    if job.status == JobStatusEnum.error and meta.get("status") in ("error", "idle", "interrupted"):
+        return job, "failed"
 
 
 class AgentTaskBackend:
@@ -150,10 +211,8 @@ class AgentTaskBackend:
 
     async def submit(self, execution_config: dict, inputs: dict) -> str:
         ctx = inputs.get("_task") or {}
-        instruction = (inputs.get("instruction") or "").strip()
-        if not instruction:
+        if not (inputs.get("instruction") or "").strip():
             raise ValueError("write what the agent should do in the instruction field")
-        labelled = [(f"Input {name.rsplit('_', 1)[1]}", inputs[name]) for name in INPUT_SLOTS if isinstance(inputs.get(name), AssetInput)]
         provider = (inputs.get("provider") or "claude").strip()
         model = (inputs.get("model") or "").strip() or None
 
@@ -168,7 +227,7 @@ class AgentTaskBackend:
         self._forget_old()
         TASKS[chat_id] = state
         try:
-            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": build_prompt(chat_id, project_name, instruction, labelled)})
+            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": build_task_prompt(chat_id, project_name, inputs)})
         except BaseException:  # incl. a cancel arriving mid-submit: don't leave an orphan chat behind
             TASKS.pop(chat_id, None)
             await self._try(_api("DELETE", f"/api/agent-chats/{chat_id}"))
@@ -179,7 +238,7 @@ class AgentTaskBackend:
 
     async def reconnect(self, job_id: str, *, node_id: str, project_id: str) -> None:
         """Re-attach to an agent chat that survived an API restart (idempotent)."""
-        if job_id in TASKS:
+        if job_id in TASKS and TASKS[job_id].status != "error":
             return
         self._forget_old()
         state = TaskState(task_id=job_id, node_id=node_id, project_id=project_id, recovered=True)
@@ -216,6 +275,11 @@ class AgentTaskBackend:
                         return
                     continue
                 runner_failures = 0
+                if not meta:
+                    self._fail(state, "the agent chat was deleted")
+                    return
+                if _waiting_for_quota(meta):
+                    continue
                 status = meta.get("status")
                 if status == "awaiting_approval":
                     approval_since = approval_since or time.monotonic()
@@ -410,6 +474,7 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
     state = TASKS.get(task_id)
     if state is not None and state.status == "running":
         deduped = await _validate_assets(asset_ids)
+        await _check_pending_update(task_id)
         return _complete_running_state(state, deduped, clean_message)
     if state is not None and state.status in ("done", "cancelled"):
         raise TaskError(f"this task is already {state.status}", 409)
@@ -431,6 +496,7 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
         live = TASKS.get(resolved_task_id)
         if live is not None and live.status == "running":
             deduped = await _validate_assets(asset_ids)
+            await _check_pending_update(resolved_task_id)
             return _complete_running_state(live, deduped, clean_message)
 
         if job.status == JobStatusEnum.done:
@@ -443,6 +509,7 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
             raise TaskError(
                 "this task already failed; pass non-empty asset_ids to replace the error with a result", 409
             )
+        await _check_pending_update(resolved_task_id)
 
         from app.worker.tasks import materialize_late_agent_result
 
@@ -465,3 +532,9 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
             "accepted_assets": len(deduped),
             "recovered_from_error": True,
         }
+
+
+async def _check_pending_update(chat_id: str) -> None:
+    meta = await _chat_meta(chat_id)
+    if meta and any(item.get("task_update") for item in meta.get("queue") or []):
+        raise TaskError("The node has revised instructions queued in this chat. End this turn so they can be delivered, then finish the updated task.", 409)
