@@ -1326,6 +1326,7 @@ export function ChatView({
   const [uploadFraction, setUploadFraction] = useState<number | null>(null);
   const [readingFiles, setReadingFiles] = useState(0);
   const [sending, setSending] = useState(false);
+  const [compactMenuOpen, setCompactMenuOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
   const eligibleProviders = useMemo(
     () => (providers ?? []).filter((p) => p.available && (chat.kind !== "project" || p.supports_project)),
@@ -1338,6 +1339,29 @@ export function ChatView({
   const boxRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const compactMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setCompactMenuOpen(false);
+  }, [chat.id]);
+
+  useEffect(() => {
+    if (!compactMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (compactMenuRef.current && !compactMenuRef.current.contains(e.target as Node)) {
+        setCompactMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCompactMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [compactMenuOpen]);
 
   const isFrozen = !!chat.handed_off_to;
 
@@ -2407,44 +2431,68 @@ export function ChatView({
           rows={3}
         />
         <div className="agent-input-actions">
-          <div className="agent-compact-row">
-            {chat.supports_compact && (
-              <button
-                type="button"
-                className={cx("agent-compact-btn", compactPct >= 80 && "hot")}
-                style={compactStyle}
-                title={t("agent.compactHint", {
-                  used: formatTokens(contextTokens),
-                  total: formatTokens(contextWindow),
-                  pct: `${compactPct}%`,
-                })}
-                onClick={compact}
-                disabled={running || sending || isFrozen}
-              >
-                <span className="agent-compact-label">{t("agent.compact")}</span>
-                <span className="agent-compact-pct">{compactPct}%</span>
-              </button>
-            )}
+          <div className="agent-compact-wrap" ref={compactMenuRef}>
             <button
               type="button"
-              className="agent-compact-btn"
-              title={t("agent.trimHint")}
-              onClick={trim}
-              disabled={running || sending || isFrozen}
+              className={cx("agent-compact-btn", "agent-compact-toggle", chat.supports_compact && compactPct >= 80 && "hot", compactMenuOpen && "open")}
+              style={chat.supports_compact ? compactStyle : undefined}
+              title={t("agent.moreActions")}
+              aria-label={t("agent.moreActions")}
+              aria-expanded={compactMenuOpen}
+              onClick={() => setCompactMenuOpen((v) => !v)}
+              disabled={isFrozen}
             >
-              <span className="agent-compact-label">🗜 {t("agent.trim")}</span>
+              {chat.supports_compact && <span className="agent-compact-pct">{compactPct}%</span>}
+              <span>⋯</span>
             </button>
-            {eligibleProviders.length > 0 && (
+            <div className={cx("agent-compact-row", compactMenuOpen && "open")}>
+              {chat.supports_compact && (
+                <button
+                  type="button"
+                  className={cx("agent-compact-btn", compactPct >= 80 && "hot")}
+                  style={compactStyle}
+                  title={t("agent.compactHint", {
+                    used: formatTokens(contextTokens),
+                    total: formatTokens(contextWindow),
+                    pct: `${compactPct}%`,
+                  })}
+                  onClick={() => {
+                    setCompactMenuOpen(false);
+                    compact();
+                  }}
+                  disabled={running || sending || isFrozen}
+                >
+                  <span className="agent-compact-label">{t("agent.compact")}</span>
+                  <span className="agent-compact-pct">{compactPct}%</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="agent-compact-btn"
-                title={t("agent.transferHint")}
-                onClick={openTransfer}
-                disabled={sending || isFrozen}
+                title={t("agent.trimHint")}
+                onClick={() => {
+                  setCompactMenuOpen(false);
+                  trim();
+                }}
+                disabled={running || sending || isFrozen}
               >
-                <span className="agent-compact-label">↪ {t("agent.transfer")}</span>
+                <span className="agent-compact-label">🗜 {t("agent.trim")}</span>
               </button>
-            )}
+              {eligibleProviders.length > 0 && (
+                <button
+                  type="button"
+                  className="agent-compact-btn"
+                  title={t("agent.transferHint")}
+                  onClick={() => {
+                    setCompactMenuOpen(false);
+                    openTransfer();
+                  }}
+                  disabled={sending || isFrozen}
+                >
+                  <span className="agent-compact-label">↪ {t("agent.transfer")}</span>
+                </button>
+              )}
+            </div>
           </div>
           {running && (
             <button className="agent-stop" onClick={() => agentChatsApi.stop(chat.id).then(onChanged)}>

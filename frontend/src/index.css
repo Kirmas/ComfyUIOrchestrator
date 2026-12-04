@@ -3235,10 +3235,12 @@ th, td {
   border-top: 1px solid var(--border);
   background: var(--panel);
   align-items: flex-end;
+  container-type: inline-size;
 }
 
 .agent-input textarea {
   flex: 1;
+  min-width: 0;
   resize: vertical;
   font-size: 13px;
 }
@@ -3255,6 +3257,10 @@ th, td {
   justify-content: center;
 }
 
+.agent-compact-btn.agent-compact-toggle {
+  display: none;
+}
+
 .agent-compact-row {
   display: flex;
   gap: 6px;
@@ -3263,6 +3269,44 @@ th, td {
 .agent-compact-row .agent-compact-btn {
   flex: 1 1 0;
   min-width: 0;
+}
+
+@container (max-width: 620px) {
+  .agent-compact-wrap {
+    position: relative;
+  }
+
+  .agent-compact-btn.agent-compact-toggle {
+    display: inline-flex;
+  }
+
+  .agent-compact-toggle.open {
+    border-color: var(--accent);
+  }
+
+  .agent-compact-row {
+    display: none;
+  }
+
+  .agent-compact-row.open {
+    display: flex;
+    flex-direction: column;
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    z-index: 30;
+    min-width: 170px;
+    padding: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  }
+
+  .agent-compact-row.open .agent-compact-btn {
+    flex: 0 0 auto;
+    justify-content: flex-start;
+  }
 }
 
 .agent-compact-btn {

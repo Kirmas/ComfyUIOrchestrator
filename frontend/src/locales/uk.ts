@@ -279,6 +279,7 @@ export const uk: Record<TKey, string> = {
   "agent.transferredBanner": "Цей чат передано в {target}",
   "agent.compact": "Стиснути",
   "agent.compactHint": "Контекст: {used} / {total} ({pct}). Натисніть, щоб стиснути розмову",
+  "agent.moreActions": "Дії з чатом",
   "agent.confirmCompact": "Виконати стиснення контексту розмови?",
   "agent.attach": "Прикріпити картинки (або вставте / перетягніть скрін сюди)",
   "agent.runner.restart": "Перезапустити runner агентів",

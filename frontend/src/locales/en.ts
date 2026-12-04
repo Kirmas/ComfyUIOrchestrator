@@ -282,6 +282,7 @@ export const en = {
   "agent.transferredBanner": "This chat was transferred to {target}",
   "agent.compact": "Compact",
   "agent.compactHint": "Context: {used} / {total} ({pct}). Click to compact conversation",
+  "agent.moreActions": "Chat actions",
   "agent.confirmCompact": "Compact conversation context?",
   "agent.attach": "Attach pictures (or paste / drop a screenshot here)",
   "agent.runner.restart": "Restart the agent runner",
