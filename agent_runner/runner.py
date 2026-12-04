@@ -61,6 +61,7 @@ from pathlib import Path
 
 import cli_updates
 import edit_lock
+import local_attachments
 import night as night_ops
 import quota_resume
 import soft_compact
@@ -341,6 +342,10 @@ class Chat:
 
     async def emit(self, event: dict) -> None:
         et = event.get("type")
+        if et == "text" and event.get("origin") != "system":
+            self.turn_state["last_assistant_text"] = event.get("text", "")
+        elif et == "tool_use":
+            self.turn_state.pop("last_assistant_text", None)
         if et == "error" and event.get("text"):
             self.turn_state["last_error_text"] = event["text"]
         elif et in ("text", "tool_use", "image", "media") and event.get("origin") != "system":
@@ -961,8 +966,35 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     else:
         chat.meta.pop("quota_empty_resumes", None)
         chat.meta.pop("quota_reset_at", None)
+        if chat.meta["kind"] == "dev" and chat.turn_origin == "person":
+            await attach_local_deliverables(chat)
         await chat.set_status("idle")
         await drain_queue(chat)
+
+
+async def attach_local_deliverables(chat: Chat) -> None:
+    text = chat.turn_state.get("last_assistant_text", "")
+    api_url, token = chat.meta.get("api_url"), chat.meta.get("api_token")
+    if not text or not api_url or not token:
+        return
+    paths = dict.fromkeys(local_attachments.linked_files(text))
+    attempts = 0
+    for path in paths:
+        try:
+            if not local_attachments.allowed_file(path, DEV_REPO):
+                continue
+            data = await asyncio.to_thread(local_attachments.read_deliverable, path)
+            if not 0 < len(data) <= local_attachments.MAX_BYTES:
+                continue
+            attempts += 1
+            event = await asyncio.to_thread(local_attachments.upload_file, api_url, token, path, data)
+        except (OSError, ValueError, KeyError, TypeError):
+            # A missing deliverable or unavailable API must not fail the turn.
+            pass
+        else:
+            await chat.emit(event)
+        if attempts >= local_attachments.MAX_ATTACHMENTS:
+            break
 
 
 def cancel_quota_resume(chat_id: str) -> None:

@@ -390,6 +390,16 @@ API token). Locally generated files can first be uploaded to the existing
 `/api/assets/upload` multipart route and then published by their asset id.
 Project chats use MCP and do not need shell/filesystem permission expansion.
 
+After a successful interactive Dev turn, the runner also looks for absolute
+local Markdown file links in the last assistant response and adds media cards
+to the same chat. It accepts supported document, image and archive formats
+under the Dev checkout, `/tmp`, or explicit directories in
+`RUNNER_ATTACHMENT_ROOTS` (colon-separated). Unreal `.memreport` files under
+`~/media` in `Saved/Profiling/MemReports` are also recognized. Files must be
+owned by the runner user, with no hidden path components or symlinks.
+Up to five files of at most 20 MiB each are uploaded per reply. Markdown
+code examples and source references with line numbers are skipped.
+
 Codex project chats additionally allow the built-in `image_gen` tool for
 requested image generation/editing (`features.image_generation=true`). This
 does not enable apps/plugins or change the read-only sandbox and fixed
