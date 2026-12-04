@@ -1080,6 +1080,69 @@ interface ChatMediaItem {
   assetId?: string;
 }
 
+const TEXT_PREVIEW_LIMIT = 256 * 1024;
+
+function ChatTextPreview({ url }: { url: string }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<{ text: string; truncated: boolean } | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!open || preview) return;
+    const controller = new AbortController();
+    setFailed(false);
+    async function load() {
+      try {
+        const response = await fetch(url, {
+          headers: { Range: `bytes=0-${TEXT_PREVIEW_LIMIT}` },
+          signal: controller.signal,
+        });
+        const length = response.headers.get("Content-Length");
+        if (!response.ok || length === null || Number(length) > TEXT_PREVIEW_LIMIT + 1) {
+          await response.body?.cancel();
+          throw new Error("File preview unavailable");
+        }
+        const bytes = await response.arrayBuffer();
+        if (!controller.signal.aborted) {
+          const decoder = new TextDecoder();
+          const truncated = bytes.byteLength > TEXT_PREVIEW_LIMIT;
+          setPreview({
+            text: decoder.decode(bytes.slice(0, TEXT_PREVIEW_LIMIT), { stream: truncated }),
+            truncated,
+          });
+        }
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [open, preview, url]);
+
+  return (
+    <div className="agent-text-preview">
+      <button type="button" className="agent-media-action" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        {t(open ? "agent.hideFilePreview" : "agent.previewFile")}
+      </button>
+      {open && (
+        failed ? <div role="status">{t("agent.filePreviewError")}</div>
+          : preview ? (
+            <>
+              <pre tabIndex={0}>{preview.text}</pre>
+              {preview.truncated && <small>{t("agent.filePreviewTruncated")}</small>}
+            </>
+          ) : <div role="status">{t("agent.filePreviewLoading")}</div>
+      )}
+    </div>
+  );
+}
+
+function isTextPreviewType(mimeType: string) {
+  const type = mimeType.split(";", 1)[0];
+  return type.startsWith("text/") || type === "application/json" || type.endsWith("+json");
+}
+
 function ChatMedia({
   items,
   large = false,
@@ -1120,6 +1183,7 @@ function ChatMedia({
             ) : item.mimeType.startsWith("model/") && item.assetId ? (
               <MeshAssetPreview assetId={item.assetId} />
             ) : null}
+            {isTextPreviewType(item.mimeType) && <ChatTextPreview key={item.url} url={item.url} />}
             <div className="agent-media-actions">
               {item.downloadUrl && (
                 <a className="agent-media-download" href={item.downloadUrl} download={item.name || true}>
