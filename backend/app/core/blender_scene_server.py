@@ -45,6 +45,15 @@ AUX = "orch_aux"
 
 if MODE == "fresh":
     bpy.ops.wm.read_factory_settings(use_empty=True)
+
+# Factory startup clears enabled add-ons, so register GroomLab in each scene process.
+system_repo = next((repo for repo in bpy.context.preferences.extensions.repos if repo.module == "system"), None)
+if system_repo and os.path.isfile(os.path.join(system_repo.directory, "groomlab", "blender_manifest.toml")):
+    try:
+        bpy.ops.preferences.addon_enable(module="bl_ext.system.groomlab")
+    except RuntimeError as exc:
+        print(f"GroomLab could not be enabled: {exc}", file=sys.stderr)
+
 # Blender keeps the previous save as scene.blend1 -- for the checkpoint that silently doubled the
 # scene's size on disk (a 444 MB file became 890 MB). The checkpoint is overwritten on purpose.
 bpy.context.preferences.filepaths.save_version = 0

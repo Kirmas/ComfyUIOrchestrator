@@ -126,6 +126,11 @@ Predefined names:
   groom_check(names=None)         HAIR for Unreal: pre-export check of the Curves objects (attributes,
                                   guides, 1-point curves ...) -> [{object, ok, info, issues}]
   groom_export(path, scale=None)  Unreal Groom .abc via the Groom Exporter add-on (= scene_export format="groom")
+Hair authoring: when GroomLab is installed in Blender's System extensions,
+it is enabled at scene startup, including when a checkpoint is reopened.
+In scene_run use `from bl_ext.system.groomlab import groom` and
+`groom.create_groom(bpy.context, scalp, preset="hair_basics", guide_count=60, guides="flat")`
+to create a groom on a scalp mesh. Import existing Alembic hair via import_file(path).
 Posing (rigs):
   pose_report(focus=None, frame=None)  the pose in words and cm (= scene_pose tool)
   hands()                         bone names that look like hands
