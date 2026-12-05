@@ -1259,14 +1259,21 @@ export type ChatDockExtras = {
   onRemoveSceneView: () => void;
   onSent: () => void;
   onPick: () => void;
+  onPickOtherProject: () => void;
 };
 
-/** "- grid node_id=… (dashboard_id=…): label" lines for attached cells. */
 function describeRefs(refs: AgentNodeRef[]): string {
   if (!refs.length) return "";
-  const lines = refs.map(
-    (r) => `- grid node_id=${r.nodeId}${r.dashboardId ? ` (dashboard_id=${r.dashboardId})` : ""}: ${r.label} (row:column)`,
-  );
+  const lines = refs.map((r) => {
+    const ids = [
+      `project_id=${r.sourceProjectId ?? r.projectId}`,
+      `node_id=${r.nodeId}`,
+    ];
+    ids.push(r.dashboardId ? `dashboard_id=${r.dashboardId}` : "main grid");
+    if (r.subgraphDashboardId) ids.push(`subgraph_dashboard_id=${r.subgraphDashboardId}`);
+    const role = r.sourceProjectId ? "Source example from another project" : "Current project cell";
+    return `- ${role} (${ids.join(", ")}): ${r.label}`;
+  });
   return `Attached grid cells:\n${lines.join("\n")}`;
 }
 
@@ -2311,7 +2318,7 @@ export function ChatView({
             <span key={r.nodeId} className="agent-dock-ref">
               {r.previewUrl ? <img src={r.previewUrl} alt="" /> : <span>🔗</span>}
               <span className="agent-dock-ref-label">{r.label}</span>
-              <button title={t("agent.removeImage")} onClick={() => dock.onRemoveRef(r.nodeId)}>
+              <button title={t("agent.removeImage")} disabled={sending} onClick={() => dock.onRemoveRef(r.nodeId)}>
                 ×
               </button>
             </span>
@@ -2403,6 +2410,17 @@ export function ChatView({
         {dock && (
           <button className="agent-attach" title={t("agentDock.pickTitle")} disabled={isFrozen || sending} onClick={dock.onPick}>
             🎯
+          </button>
+        )}
+        {dock && (
+          <button
+            className="agent-attach"
+            title={t("agentDock.otherProject")}
+            aria-label={t("agentDock.otherProject")}
+            disabled={isFrozen || sending}
+            onClick={dock.onPickOtherProject}
+          >
+            ↗
           </button>
         )}
         <textarea

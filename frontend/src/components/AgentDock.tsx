@@ -6,6 +6,7 @@ import { useProjectStore } from "../state/projectStore";
 import type { AgentChat as Chat, AgentProviderInfo } from "../types";
 import { cx } from "../utils";
 import { ChatView, createAgentChat, rememberAgentChat, statusLabel } from "./AgentChat";
+import { AgentReferencePicker } from "./AgentReferencePicker";
 import { AgentProviderIcon } from "./AgentProviderIcon";
 
 const POLL_MS = 5000;
@@ -35,6 +36,7 @@ export function AgentDock({
   const t = useT();
   const { open, picking, refs: allRefs, sceneView, setSceneView, setOpen, setPicking, removeRef, clearRefs } = useAgentDock();
   const refs = allRefs.filter((r) => r.projectId === projectId);
+  const [referencePickerChat, setReferencePickerChat] = useState<string | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
   const [providers, setProviders] = useState<AgentProviderInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(() => localStorage.getItem(dockChatKey(projectId)));
@@ -148,6 +150,9 @@ export function AgentDock({
       </div>
       {chat ? (
         <div className="agent-dock-chat">
+          {referencePickerChat === chat.id && (
+            <AgentReferencePicker projectId={projectId} onClose={() => setReferencePickerChat(null)} />
+          )}
           <ChatView
             key={chat.id}
             chat={chat}
@@ -163,7 +168,8 @@ export function AgentDock({
             dock={{
               origin,
               refs,
-              onRemoveRef: removeRef,
+              onRemoveRef: (nodeId) => removeRef(projectId, nodeId),
+              onPickOtherProject: () => setReferencePickerChat(chat.id),
               sceneView,
               onRemoveSceneView: () => setSceneView(null),
               onSent: () => {

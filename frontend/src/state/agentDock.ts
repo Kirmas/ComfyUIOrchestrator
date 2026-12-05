@@ -9,6 +9,9 @@ import { useProjectStore } from "./projectStore";
  * along as an image so it can see the picture without a tool call. */
 export type AgentNodeRef = {
   projectId: string;
+  /** The source project, when different from the project owning the draft. */
+  sourceProjectId?: string;
+  subgraphDashboardId?: string | null;
   nodeId: string;
   dashboardId: string | null;
   label: string;
@@ -48,7 +51,7 @@ type AgentDockState = {
   setOpen: (open: boolean) => void;
   setPicking: (picking: boolean) => void;
   addRef: (ref: AgentNodeRef) => void;
-  removeRef: (nodeId: string) => void;
+  removeRef: (projectId: string, nodeId: string) => void;
   /** Only this project's: the others wait for their own dock. */
   clearRefs: (projectId: string) => void;
 };
@@ -77,11 +80,12 @@ export const useAgentDock = create<AgentDockState>((set) => ({
   // Attaching always ends a pick and brings the sheet back with the chip in it.
   addRef: (ref) =>
     set((s) => ({
-      refs: s.refs.some((r) => r.nodeId === ref.nodeId) ? s.refs : [...s.refs, ref],
+      refs: s.refs.some((r) => r.projectId === ref.projectId && r.nodeId === ref.nodeId) ? s.refs : [...s.refs, ref],
       open: true,
       picking: false,
     })),
-  removeRef: (nodeId) => set((s) => ({ refs: s.refs.filter((r) => r.nodeId !== nodeId) })),
+  removeRef: (projectId, nodeId) =>
+    set((s) => ({ refs: s.refs.filter((r) => r.projectId !== projectId || r.nodeId !== nodeId) })),
   clearRefs: (projectId) => set((s) => ({ refs: s.refs.filter((r) => r.projectId !== projectId) })),
 }));
 
@@ -96,13 +100,23 @@ export async function attachNodeToAgent(node: NodeItem, typeLabel: string): Prom
   const { projectId, tracks, dashboardId } = useProjectStore.getState();
   if (!projectId) return;
   const row = tracks.find((tr) => tr.id === node.track_id)?.row_index;
+  await addAgentNodeRef(node, {
+    projectId,
+    dashboardId,
+    label: `${typeLabel} · ${row === undefined ? "?" : row + 1}:${node.step_index + 1}`,
+  });
+}
+
+export async function addAgentNodeRef(
+  node: NodeItem,
+  ref: Omit<AgentNodeRef, "nodeId" | "subgraphDashboardId" | "previewUrl">,
+): Promise<void> {
   const face = node.kind === "asset" ? await assetFace(node).catch(() => null) : null;
   const src = face?.kind === "image" ? (face.fit_url ?? face.url) : null;
   useAgentDock.getState().addRef({
-    projectId,
+    ...ref,
     nodeId: node.id,
-    dashboardId,
-    label: `${typeLabel} · ${row === undefined ? "?" : row + 1}:${node.step_index + 1}`,
+    subgraphDashboardId: node.subgraph_dashboard_id,
     previewUrl: src ? resolveAssetUrl(src) : null,
   });
 }

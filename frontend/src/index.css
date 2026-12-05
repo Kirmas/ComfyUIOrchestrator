@@ -4896,3 +4896,47 @@ button.scene-danger { color: var(--danger); border-color: var(--danger); }
 }
 .workflow-type-picker button:is(:hover, :focus-visible) { background: #43536c; }
 .tripo-mark { width: 1.15em; height: 1.15em; object-fit: contain; vertical-align: -0.2em; margin-right: 0.35em; }
+
+.agent-reference-picker {
+  width: min(32rem, calc(100% - 2rem));
+  max-height: 80dvh;
+  padding: 0;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.agent-reference-picker::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.agent-reference-picker header,
+.agent-reference-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-reference-picker header,
+.agent-reference-list {
+  padding: 12px;
+}
+
+.agent-reference-list {
+  display: grid;
+  gap: 8px;
+  max-height: 65dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.agent-reference-row > :first-child {
+  min-width: 0;
+}
+
+.agent-reference-list button {
+  min-height: 36px;
+  white-space: normal;
+}
