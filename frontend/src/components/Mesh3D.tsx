@@ -58,7 +58,8 @@ export function useModelViewerReady(): boolean {
   useEffect(() => {
     let cancelled = false;
     import("@google/model-viewer")
-      .then(() => {
+      .then(({ ModelViewerElement }) => {
+        ModelViewerElement.meshoptDecoderLocation = `${import.meta.env.BASE_URL}meshopt.js`;
         if (!cancelled) setReady(true);
       })
       .catch(() => undefined);
