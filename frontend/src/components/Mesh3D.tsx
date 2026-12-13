@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ElementType, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import type { LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
+import type { BufferAttribute, LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
 import { MeshUvLayout } from "./MeshUvLayout";
 import { assetsApi } from "../api/endpoints";
 import { assetDownloadUrl, resolveAssetUrl } from "../api/client";
@@ -94,8 +94,9 @@ function stillKey(asset: Asset, front: number[] | null): string {
   // `v=` of its view URL (an Alembic groom's also on how many strands are drawn).
   const converted = asset.mesh_format && asset.mesh_format !== "glb";
   const version = /[?&]v=(\d+)/.exec(asset.view_url ?? "")?.[1] ?? "0";
+  // #sw1 invalidates GLB stills cached before fixSkinWeights fixed quantized uint8 skin weights.
   const base = !converted
-    ? asset.id
+    ? `${asset.id}#sw1`
     : asset.mesh_format === "abc"
       ? `${asset.id}#abc-h${HAIR_DEFAULT_PCT}-v${version}`
       : `${asset.id}#y-up3-v${version}`;
@@ -209,6 +210,7 @@ export function MeshThumb({
         // frames pass first.
         const model = threeSceneOf(viewer);
         if (model) {
+          fixSkinWeights(model);
           applyHairRange(model, HAIR_DEFAULT_PCT); // all the strands sent would paint a solid silhouette
           viewer.jumpCameraToGoal();
         }
@@ -333,6 +335,68 @@ function threeSceneOf(viewer: ModelViewerElement): Object3D | null {
   const key = Object.getOwnPropertySymbols(viewer).find((s) => s.description === "scene");
   const scene = key ? (viewer as unknown as Record<symbol, { model?: Object3D } | undefined>)[key] : undefined;
   return scene?.model ?? null;
+}
+
+type SkinWeightAttr = {
+  itemSize: number;
+  count: number;
+  array: ArrayLike<number>;
+  isInterleavedBufferAttribute?: boolean;
+  getX(i: number): number;
+  getY(i: number): number;
+  getZ(i: number): number;
+  getW(i: number): number;
+  clone(): SkinWeightAttr;
+  constructor: new (array: Float32Array, itemSize: number, normalized: boolean) => unknown;
+};
+
+/** Re-normalizes quantized integer skin weights (e.g. glTF UNSIGNED_BYTE
+ * WEIGHTS_0) into a Float32 BufferAttribute. Three.js GLTFLoader normalizes
+ * into the original Uint8Array, leaving vertices with sum 254/255 or 256/255,
+ * which tears vertices vertically when the mesh is far from the origin. */
+function fixSkinWeights(model: Object3D): boolean {
+  let changed = false;
+  model.traverse((node) => {
+    if (!(node as { isSkinnedMesh?: boolean }).isSkinnedMesh) return;
+    const geometry = (node as Mesh).geometry;
+    const attr = geometry?.attributes?.skinWeight as unknown as SkinWeightAttr | undefined;
+    if (!attr || attr.itemSize !== 4 || attr.array instanceof Float32Array) return;
+
+    const out = new Float32Array(attr.count * 4);
+    for (let i = 0; i < attr.count; i++) {
+      const x = attr.getX(i);
+      const y = attr.getY(i);
+      const z = attr.getZ(i);
+      const w = attr.getW(i);
+      const sum = Math.abs(x) + Math.abs(y) + Math.abs(z) + Math.abs(w);
+      const base = i * 4;
+      if (sum > 0) {
+        out[base] = x / sum;
+        out[base + 1] = y / sum;
+        out[base + 2] = z / sum;
+        out[base + 3] = w / sum;
+      } else {
+        out[base] = 1;
+      }
+    }
+
+    const posAttr = geometry.attributes.position as unknown as SkinWeightAttr | undefined;
+    const AttrCtor =
+      posAttr && !posAttr.isInterleavedBufferAttribute && posAttr.array instanceof Float32Array
+        ? posAttr.constructor
+        : !attr.isInterleavedBufferAttribute
+          ? attr.constructor
+          : attr.clone().constructor;
+    geometry.setAttribute("skinWeight", new AttrCtor(out, 4, false) as unknown as BufferAttribute);
+    changed = true;
+  });
+  return changed;
+}
+
+/** Upgrades integer skinWeight attributes on a loaded <model-viewer> scene. */
+export function fixViewerSkinWeights(viewer: ModelViewerElement): boolean {
+  const model = threeSceneOf(viewer);
+  return model ? fixSkinWeights(model) : false;
 }
 
 /** Puts each mesh's authored material back, or swaps in the normal material,
@@ -620,7 +684,10 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer) return;
-    const onLoad = () => setLoaded(true);
+    const onLoad = () => {
+      if (fixViewerSkinWeights(viewer)) viewer.jumpCameraToGoal();
+      setLoaded(true);
+    };
     viewer.addEventListener("load", onLoad);
     return () => viewer.removeEventListener("load", onLoad);
   }, [ready]);
@@ -830,15 +897,23 @@ export function MeshCompareModal({ left, right, onClose }: { left: Asset; right:
       b.cameraOrbit = orbitOf(a);
       b.cameraTarget = targetOf(a);
     };
+    const onLoadA = () => {
+      if (fixViewerSkinWeights(a)) a.jumpCameraToGoal();
+      alignToLeft();
+    };
+    const onLoadB = () => {
+      if (fixViewerSkinWeights(b)) b.jumpCameraToGoal();
+      alignToLeft();
+    };
     a.addEventListener("camera-change", onLeft);
     b.addEventListener("camera-change", onRight);
-    a.addEventListener("load", alignToLeft);
-    b.addEventListener("load", alignToLeft);
+    a.addEventListener("load", onLoadA);
+    b.addEventListener("load", onLoadB);
     return () => {
       a.removeEventListener("camera-change", onLeft);
       b.removeEventListener("camera-change", onRight);
-      a.removeEventListener("load", alignToLeft);
-      b.removeEventListener("load", alignToLeft);
+      a.removeEventListener("load", onLoadA);
+      b.removeEventListener("load", onLoadB);
     };
   }, [ready]);
 
