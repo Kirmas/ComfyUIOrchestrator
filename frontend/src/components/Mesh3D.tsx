@@ -94,9 +94,9 @@ function stillKey(asset: Asset, front: number[] | null): string {
   // `v=` of its view URL (an Alembic groom's also on how many strands are drawn).
   const converted = asset.mesh_format && asset.mesh_format !== "glb";
   const version = /[?&]v=(\d+)/.exec(asset.view_url ?? "")?.[1] ?? "0";
-  // #sw1 invalidates GLB stills cached before fixSkinWeights fixed quantized uint8 skin weights.
+  // #sw2 invalidates GLB stills cached before fixSkinWeights + broken eye-shell hiding.
   const base = !converted
-    ? `${asset.id}#sw1`
+    ? `${asset.id}#sw2`
     : asset.mesh_format === "abc"
       ? `${asset.id}#abc-h${HAIR_DEFAULT_PCT}-v${version}`
       : `${asset.id}#y-up3-v${version}`;
@@ -210,7 +210,7 @@ export function MeshThumb({
         // frames pass first.
         const model = threeSceneOf(viewer);
         if (model) {
-          fixSkinWeights(model);
+          fixLoadedModel(model);
           applyHairRange(model, HAIR_DEFAULT_PCT); // all the strands sent would paint a solid silhouette
           viewer.jumpCameraToGoal();
         }
@@ -393,10 +393,52 @@ function fixSkinWeights(model: Object3D): boolean {
   return changed;
 }
 
-/** Upgrades integer skinWeight attributes on a loaded <model-viewer> scene. */
-export function fixViewerSkinWeights(viewer: ModelViewerElement): boolean {
+/** Detects failed translucent Modulate/blend exports (e.g. Unreal MetaHuman's
+ * MI_Face_EyeShell): KHR_materials_unlit + alphaMode BLEND, yet 100% opaque
+ * pure black with no textures or vertex colors. Real opaque black materials
+ * (PBR or unlit) and semi-transparent/textured/vertex-colored ones are spared. */
+function isBrokenBlackUnlitBlend(mat: Material | undefined, mesh: Mesh): boolean {
+  if (!mat) return false;
+  const m = mat as Material & {
+    isMeshBasicMaterial?: boolean;
+    map?: unknown;
+    alphaMap?: unknown;
+    envMap?: unknown;
+    color?: { r: number; g: number; b: number };
+  };
+  if (m.isMeshBasicMaterial !== true) return false;
+  if (m.transparent !== true) return false;
+  if (m.opacity < 1) return false;
+  if (m.map || m.alphaMap || m.envMap || m.vertexColors || mesh.geometry?.attributes?.color) return false;
+  return Boolean(m.color && m.color.r === 0 && m.color.g === 0 && m.color.b === 0);
+}
+
+/** Hides meshes whose materials are all failed opaque-black BLEND+unlit overlays. */
+function hideBrokenUnlitOverlays(model: Object3D): boolean {
+  let changed = false;
+  model.traverse((node) => {
+    const mesh = node as Mesh;
+    if (!mesh.isMesh || !mesh.visible) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    if (mats.length > 0 && mats.every((m) => isBrokenBlackUnlitBlend(m, mesh))) {
+      mesh.visible = false;
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+/** Applies runtime viewer workarounds for loaded glTF models. */
+function fixLoadedModel(model: Object3D): boolean {
+  const fixedWeights = fixSkinWeights(model);
+  const hidOverlays = hideBrokenUnlitOverlays(model);
+  return fixedWeights || hidOverlays;
+}
+
+/** Upgrades integer skinWeight attributes and hides broken unlit overlays on a loaded <model-viewer> scene. */
+export function fixViewerModel(viewer: ModelViewerElement): boolean {
   const model = threeSceneOf(viewer);
-  return model ? fixSkinWeights(model) : false;
+  return model ? fixLoadedModel(model) : false;
 }
 
 /** Puts each mesh's authored material back, or swaps in the normal material,
@@ -685,7 +727,7 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
     const viewer = viewerRef.current;
     if (!viewer) return;
     const onLoad = () => {
-      if (fixViewerSkinWeights(viewer)) viewer.jumpCameraToGoal();
+      if (fixViewerModel(viewer)) viewer.jumpCameraToGoal();
       setLoaded(true);
     };
     viewer.addEventListener("load", onLoad);
@@ -898,11 +940,11 @@ export function MeshCompareModal({ left, right, onClose }: { left: Asset; right:
       b.cameraTarget = targetOf(a);
     };
     const onLoadA = () => {
-      if (fixViewerSkinWeights(a)) a.jumpCameraToGoal();
+      if (fixViewerModel(a)) a.jumpCameraToGoal();
       alignToLeft();
     };
     const onLoadB = () => {
-      if (fixViewerSkinWeights(b)) b.jumpCameraToGoal();
+      if (fixViewerModel(b)) b.jumpCameraToGoal();
       alignToLeft();
     };
     a.addEventListener("camera-change", onLeft);
