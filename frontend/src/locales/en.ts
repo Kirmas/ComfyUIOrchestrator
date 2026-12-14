@@ -791,6 +791,8 @@ export const en = {
   "mesh.bones": "Bones",
   "mesh.hair": "Hair {pct}% · {n} strands",
   "mesh.hairHint": "How many hair strands are drawn (evenly spread over the head)",
+  "mesh.hairGroups": "Groups",
+  "mesh.hairGroupsHint": "Color each hair group separately (off = real hair color)",
   "mesh.abcFrame": "Alembic: frame {frame} of {frames}, static",
   "mesh.loading": "Loading 3D model…",
   "mesh.compareHint": "Drag the divider. Orbit and zoom are shared.",

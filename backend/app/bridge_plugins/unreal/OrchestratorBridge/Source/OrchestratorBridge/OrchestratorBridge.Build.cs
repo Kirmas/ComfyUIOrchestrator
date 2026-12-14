@@ -29,6 +29,7 @@ public class OrchestratorBridge : ModuleRules
 			"Json",
 			"Settings",
 			"GLTFExporter",
+			"HairStrandsCore",
 		});
 	}
 }

@@ -20,13 +20,14 @@ preferences). Server-side counterpart: backend/app/api/routes/bridge.py.
 bl_info = {
     "name": "ComfyUI Orchestrator Bridge",
     "author": "ComfyUI Orchestrator",
-    "version": (1, 1, 2),
+    "version": (1, 3, 1),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > Orchestrator; Image Editor > Image menu",
     "description": "Send assets between ComfyUI Orchestrator and Blender",
     "category": "Import-Export",
 }
 
+import importlib
 import json
 import os
 import platform
@@ -40,7 +41,7 @@ import urllib.request
 import uuid
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
 
 from .wsclient import WSClient, WSClosed
 
@@ -49,7 +50,7 @@ try:  # the zip from the orchestrator carries a copy of its blender_addons/groom
 except ImportError:
     groom_precheck = None
 
-VERSION = "1.1.2"
+VERSION = "1.3.1"
 PROP = "orch_asset_id"
 
 
@@ -61,13 +62,20 @@ class _State:
         self.ws = None
         self.status = "disconnected"
         self.main = queue.Queue()  # callables to run on Blender's main thread
-        self.targets = []  # [{"id","name","graphs":[{"id","name"}]}]
+        self.targets = []  # [{"id","name","graphs":[{"id","name","parent_id","depth","path","has_children"}]}]
         self.last = ""
         self.server = ""
         self.token = ""  # this device's key (never the site's API token)
         self.key_file = ""
         self.key_expires = ""
         self.pair_code = ""
+        self.state_file = ""
+        self.sel_project = ""
+        self.sel_graph = "MAIN"
+        self.sel_place = True
+        self.graphs_by_project = {}
+        self.expanded = {"MAIN"}
+        self._syncing = False
 
 
 S = _State()
@@ -168,6 +176,61 @@ def _save_key(key, expires_at):
     S.token, S.key_expires = key, expires_at
 
 
+def _state_path():
+    if not S.state_file:
+        base = os.path.dirname(S.key_file) if S.key_file else bpy.utils.user_resource("CONFIG", path="orchestrator_bridge")
+        if base:
+            S.state_file = os.path.join(base, "state.json")
+    return S.state_file
+
+
+def _load_selection():
+    path = _state_path()
+    if not path or not S.server:
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    entry = data.get(_server_id())
+    if not isinstance(entry, dict):
+        return
+    S.sel_project = entry.get("project") or ""
+    S.sel_graph = entry.get("graph") or "MAIN"
+    if isinstance(entry.get("place"), bool):
+        S.sel_place = entry["place"]
+    gbp = entry.get("graphs_by_project")
+    S.graphs_by_project = dict(gbp) if isinstance(gbp, dict) else {}
+
+
+def _save_selection():
+    path = _state_path()
+    if not path or not S.server:
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data[_server_id()] = {
+        "project": S.sel_project,
+        "graph": S.sel_graph,
+        "place": S.sel_place,
+        "graphs_by_project": S.graphs_by_project,
+    }
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 # ------------------------------------------------------------ connection ----
 def _ws_url():
     base = S.server.rstrip("/")
@@ -266,10 +329,12 @@ def connect():
     p = _prefs()
     S.server = p.server_url.strip()
     S.key_file = os.path.join(bpy.utils.user_resource("CONFIG", path="orchestrator_bridge"), "devices.json")
+    S.state_file = os.path.join(bpy.utils.user_resource("CONFIG", path="orchestrator_bridge"), "state.json")
     if not S.server:
         _set_status("set the server URL in the add-on preferences")
         return
     _load_key()
+    _load_selection()
     S.stop = threading.Event()
     S.thread = threading.Thread(target=_loop, args=(p.client_name.strip() or platform.node(), S.stop), daemon=True)
     S.thread.start()
@@ -350,6 +415,13 @@ def _run_importer(fmt, kind, path):
         bpy.ops.import_scene.fbx(filepath=path)
     elif fmt == "abc":
         bpy.ops.wm.alembic_import(filepath=path)
+    elif fmt == "groom":
+        gl_groom = _groomlab_module()
+        if gl_groom is None:
+            raise RuntimeError("Enable the GroomLab add-on in Blender to import .groom files")
+        names = gl_groom.groom_file_names(path)
+        for i in range(len(names)):
+            gl_groom.load_groom(bpy.context, path, scalp=None, index=i)
     elif fmt == "obj":
         bpy.ops.wm.obj_import(filepath=path)
     elif fmt == "stl":
@@ -368,12 +440,13 @@ def _run_importer(fmt, kind, path):
 # centimetres), but Blender's Alembic importer assumes Y-up -- imported naively it lies on its
 # side, mirrored and 100x too big. Same fix as the orchestrator's viewer
 # (core/blender_abc_to_glb.py, _UE_GROOM_TO_BLENDER): imported (bx, by, bz) -> (bx, -bz, -by).
-GROOM_EXPORTER_SIGNATURE = b"Groom Exporter"
+UE_GROOM_SIGNATURES = (b"Groom Exporter", b"groom_version_major", b"Orchestrator UE Groom")
 
 
 def _is_ue_groom(path):
     with open(path, "rb") as f:
-        return GROOM_EXPORTER_SIGNATURE in f.read()
+        data = f.read()
+    return any(sig in data for sig in UE_GROOM_SIGNATURES)
 
 
 def _ue_groom_back_to_blender(objs):
@@ -401,8 +474,22 @@ def _import(msg, tmp):
         anchor = old_roots[0].matrix_world.translation.copy() if old_roots else bpy.context.scene.cursor.location.copy()
         if bpy.context.object is not None and bpy.context.object.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
+        gl_groom = _groomlab_module() if old else None
+        if gl_groom is not None:
+            for o in old:
+                gl = getattr(o, "groomlab", None)
+                if gl is not None and getattr(gl, "role", "NONE") == "SCALP":
+                    try:
+                        gl_groom.close(o)
+                    except Exception:  # noqa: BLE001
+                        pass
         for o in old:
             bpy.data.objects.remove(o, do_unlink=True)
+        if gl_groom is not None:
+            try:
+                gl_groom.forget_cache()
+            except Exception:  # noqa: BLE001
+                pass
 
         before = set(bpy.data.objects)
         with bpy.context.temp_override(**_view3d_override()):
@@ -428,6 +515,170 @@ def _import(msg, tmp):
 
 
 # --------------------------------------------------------------- export ----
+def _graph_key(g):
+    return g["id"] or "MAIN"
+
+
+def _project_graphs(project_id):
+    proj = next((t for t in S.targets if t["id"] == project_id), None)
+    if proj and proj.get("graphs"):
+        return proj["graphs"]
+    return [{"id": None, "name": "Main", "parent_id": None, "depth": 0, "path": "Main", "has_children": False}]
+
+
+def _expand_ancestors(graphs, target_gid):
+    S.expanded.add("MAIN")
+    by_id = {_graph_key(g): g for g in graphs}
+    cur = by_id.get(target_gid)
+    seen = set()
+    while cur is not None:
+        key = _graph_key(cur)
+        if key in seen:
+            break
+        seen.add(key)
+        pid = cur.get("parent_id") or ("MAIN" if cur.get("depth", 0) > 0 else None)
+        if not pid:
+            break
+        S.expanded.add(pid)
+        cur = by_id.get(pid)
+
+
+def _rebuild_graph_list(wm):
+    if wm is None:
+        return
+    was_syncing = S._syncing
+    S._syncing = True
+    try:
+        graphs = _project_graphs(getattr(wm, "orch_project", ""))
+        if not S.expanded:
+            S.expanded.add("MAIN")
+        flt = (getattr(wm, "orch_graph_filter", "") or "").strip().lower()
+        wm.orch_graph_items.clear()
+        if flt:
+            rows = [
+                g for g in graphs
+                if flt in (g.get("name") or "").lower() or flt in (g.get("path") or "").lower()
+            ]
+            for g in rows:
+                item = wm.orch_graph_items.add()
+                item.graph_id = _graph_key(g)
+                item.name = g.get("name") or "Main"
+                item.path = g.get("path") or item.name
+                item.depth = 0
+                item.has_children = False
+                item.expanded = False
+        else:
+            visible_keys = set()
+            for g in graphs:
+                key = _graph_key(g)
+                depth = int(g.get("depth", 0))
+                if depth <= 0:
+                    visible = True
+                else:
+                    parent_key = g.get("parent_id") or "MAIN"
+                    visible = parent_key in visible_keys and parent_key in S.expanded
+                if not visible:
+                    continue
+                visible_keys.add(key)
+                item = wm.orch_graph_items.add()
+                item.graph_id = key
+                item.name = g.get("name") or "Main"
+                item.path = g.get("path") or item.name
+                item.depth = depth
+                item.has_children = bool(g.get("has_children"))
+                item.expanded = key in S.expanded
+        cur_gid = getattr(wm, "orch_graph", "MAIN")
+        match = next((i for i, it in enumerate(wm.orch_graph_items) if it.graph_id == cur_gid), 0)
+        wm.orch_graph_index = match
+    finally:
+        S._syncing = was_syncing
+
+
+def _apply_saved_target(wm):
+    if wm is None:
+        return
+    was_syncing = S._syncing
+    S._syncing = True
+    try:
+        wm.orch_place = S.sel_place
+        if S.targets:
+            proj_ids = [t["id"] for t in S.targets]
+            target_pid = S.sel_project if S.sel_project in proj_ids else proj_ids[0]
+            wm.orch_project = target_pid
+            S.sel_project = target_pid
+        else:
+            target_pid = getattr(wm, "orch_project", "")
+        graphs = _project_graphs(target_pid)
+        graph_keys = [_graph_key(g) for g in graphs]
+        want_gid = S.graphs_by_project.get(target_pid) or S.sel_graph or "MAIN"
+        target_gid = want_gid if want_gid in graph_keys else "MAIN"
+        _expand_ancestors(graphs, target_gid)
+        wm.orch_graph = target_gid
+        S.sel_graph = target_gid
+    finally:
+        S._syncing = was_syncing
+    _rebuild_graph_list(wm)
+
+
+def _on_project_update(wm, _ctx):
+    if S._syncing:
+        return
+    pid = wm.orch_project
+    if not pid:
+        return
+    was_syncing = S._syncing
+    S._syncing = True
+    try:
+        S.sel_project = pid
+        graphs = _project_graphs(pid)
+        graph_keys = [_graph_key(g) for g in graphs]
+        want_gid = S.graphs_by_project.get(pid, "MAIN")
+        target_gid = want_gid if want_gid in graph_keys else "MAIN"
+        _expand_ancestors(graphs, target_gid)
+        wm.orch_graph = target_gid
+        S.sel_graph = target_gid
+    finally:
+        S._syncing = was_syncing
+    _rebuild_graph_list(wm)
+    _save_selection()
+
+
+def _on_graph_update(wm, _ctx):
+    if S._syncing:
+        return
+    pid = getattr(wm, "orch_project", "")
+    gid = getattr(wm, "orch_graph", "MAIN")
+    S.sel_graph = gid
+    if pid:
+        S.graphs_by_project[pid] = gid
+    _expand_ancestors(_project_graphs(pid), gid)
+    _rebuild_graph_list(wm)
+    _save_selection()
+
+
+def _on_graph_index_update(wm, _ctx):
+    if S._syncing:
+        return
+    idx = wm.orch_graph_index
+    if 0 <= idx < len(wm.orch_graph_items):
+        gid = wm.orch_graph_items[idx].graph_id
+        if getattr(wm, "orch_graph", "MAIN") != gid:
+            wm.orch_graph = gid
+
+
+def _on_place_update(wm, _ctx):
+    if S._syncing:
+        return
+    S.sel_place = bool(wm.orch_place)
+    _save_selection()
+
+
+def _on_filter_update(wm, _ctx):
+    if S._syncing:
+        return
+    _rebuild_graph_list(wm)
+
+
 def refresh_targets(quiet=False):
     if not S.server:
         return
@@ -442,6 +693,7 @@ def refresh_targets(quiet=False):
 
         def apply():
             S.targets = targets
+            _apply_saved_target(getattr(bpy.context, "window_manager", None))
             _redraw()
         S.main.put(apply)
     threading.Thread(target=work, daemon=True).start()
@@ -457,9 +709,8 @@ def _project_items(_self, _ctx):
 
 
 def _graph_items(self, _ctx):
-    proj = next((t for t in S.targets if t["id"] == self.orch_project), None)
-    graphs = proj["graphs"] if proj else [{"id": None, "name": "Main"}]
-    items = [(g["id"] or "MAIN", g["name"], "") for g in graphs]
+    graphs = _project_graphs(getattr(self, "orch_project", ""))
+    items = [(_graph_key(g), g.get("path") or g.get("name") or "Main", "") for g in graphs]
     _ENUM_CACHE["g"] = items
     return items
 
@@ -888,6 +1139,45 @@ def _include_rigs(ctx, objs):
     return rigs, undo
 
 
+def _groomlab_module():
+    """Return GroomLab's `groom` module if the extension is installed/enabled, else None."""
+    for addon in getattr(bpy.context.preferences, "addons", ()):
+        mod = addon.module
+        if mod == "groomlab" or mod.endswith(".groomlab"):
+            try:
+                return importlib.import_module(mod + ".groom")
+            except ImportError:
+                return None
+    return None
+
+
+def _is_groomlab_curves(obj):
+    gl = getattr(obj, "groomlab", None)
+    return gl is not None and getattr(gl, "role", "NONE") in ("GUIDES", "HAIR")
+
+
+def _groomlab_scalp_objs(objs, active=None):
+    """Deduplicated GroomLab scalp objects for any selected GUIDES/HAIR objects (never plain SCALP)."""
+    scalps = []
+    for o in objs:
+        if not _is_groomlab_curves(o):
+            continue
+        scalp = o.groomlab.scalp
+        if scalp is not None and scalp not in scalps:
+            scalps.append(scalp)
+    if active is not None and _is_groomlab_curves(active):
+        ascalp = active.groomlab.scalp
+        if ascalp in scalps:
+            scalps.remove(ascalp)
+            scalps.insert(0, ascalp)
+    return scalps
+
+
+def _groomlab_scalps(objs, active=None):
+    scalps = _groomlab_scalp_objs(objs, active)
+    return (_groomlab_module(), scalps) if scalps else (None, [])
+
+
 def _groom_exporter_ready():
     """Is the Groom Exporter add-on (groom.buttonexport) installed and enabled here?"""
     try:
@@ -1006,6 +1296,25 @@ def _export_groom(ctx, hair, path):
     return shown
 
 
+def _target_objects(ctx):
+    objs = list(ctx.selected_objects or [])
+    if objs:
+        return objs
+    active = getattr(ctx, "active_object", None)
+    return [active] if active is not None and _is_groomlab_curves(active) else []
+
+
+def _send_label(ctx):
+    objs = _target_objects(ctx)
+    if not objs:
+        return "Send to Orchestrator"
+    if _groomlab_scalp_objs(objs, getattr(ctx, "active_object", None)):
+        return "Send Groom (.groom)"
+    if any(o.type == "CURVES" for o in objs):
+        return "Send Groom (.abc)"
+    return "Send Mesh (.glb)"
+
+
 class ORCH_OT_send_selected(bpy.types.Operator):
     bl_idname = "orchestrator.send_selected"
     bl_label = "Send to Orchestrator"
@@ -1013,7 +1322,7 @@ class ORCH_OT_send_selected(bpy.types.Operator):
 
     @classmethod
     def poll(cls, ctx):
-        return bool(ctx.selected_objects)
+        return bool(_target_objects(ctx))
 
     def execute(self, ctx):
         wm = ctx.window_manager
@@ -1021,7 +1330,7 @@ class ORCH_OT_send_selected(bpy.types.Operator):
             return {"CANCELLED"}
         if ctx.object is not None and ctx.object.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-        objs = ctx.selected_objects
+        objs = _target_objects(ctx)
         key = tuple(sorted(o.name for o in objs))
         if key == _last_send["key"] and time.monotonic() - _last_send["done"] < _SEND_DEBOUNCE_S:
             return {"CANCELLED"}  # the click that queued up while the previous send was baking
@@ -1032,9 +1341,16 @@ class ORCH_OT_send_selected(bpy.types.Operator):
         # so a selection with hair goes as Alembic: an Unreal Groom through the Groom Exporter
         # add-on when it is installed here (so the asset can go on to Unreal as it is), else
         # Blender's plain Alembic (shown fine in the orchestrator, but no groom for Unreal).
+        gl_groom, gl_scalps = _groomlab_scalps(objs, ctx.active_object)
         hair = [o for o in objs if o.type == "CURVES"]
         groom = bool(hair) and _groom_exporter_ready()
-        ext, mime = ("abc", "model/alembic") if hair else ("glb", "model/gltf-binary")
+        if gl_scalps:
+            ext, mime = "groom", "application/x-groomlab"
+            groom = False
+        elif hair:
+            ext, mime = "abc", "model/alembic"
+        else:
+            ext, mime = "glb", "model/gltf-binary"
         path = os.path.join(tmpdir, f"{safe}.{ext}")
         # use_active_scene: the exporter's default is EVERY scene in the .blend, so a file with several
         # scenes sent the whole project's meshes (97 MB for one dagger) along with the selection.
@@ -1043,7 +1359,38 @@ class ORCH_OT_send_selected(bpy.types.Operator):
         # bake in a session is slower still (Cycles compiles its kernels). Without this the window
         # looks frozen and a second click fires a second, independent send.
         ctx.window.cursor_set("WAIT")
-        if groom:
+        if gl_scalps:
+            if gl_groom is None:
+                ctx.window.cursor_set("DEFAULT")
+                self.report({"ERROR"}, "GroomLab add-on is not enabled")
+                return {"CANCELLED"}
+            try:
+                for i, scalp in enumerate(gl_scalps):
+                    gl_groom.save_groom(scalp, path, up_axis="Y", merge=i > 0)
+            except Exception as exc:  # noqa: BLE001
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                self.report({"ERROR"}, f"GroomLab save failed, nothing sent:\n{exc}")
+                return {"CANCELLED"}
+            finally:
+                ctx.window.cursor_set("DEFAULT")
+            maps_tmp = os.path.join(tmpdir, "groomlab")
+            if os.path.isdir(maps_tmp) and any(True for _r, _d, fs in os.walk(maps_tmp) if fs):
+                self.report({"WARNING"}, "External painted texture maps aren't bundled inside .groom "
+                                         "(vertex/guide maps are included)")
+            owned = set()
+            for scalp in gl_scalps:
+                owned.add(scalp)
+                sgl = scalp.groomlab
+                for sub in (sgl.hair, sgl.guides):
+                    if sub is not None:
+                        owned.add(sub)
+                for extra in getattr(sgl, "extra_scalps", ()):
+                    if getattr(extra, "object", None) is not None:
+                        owned.add(extra.object)
+            others = [o.name for o in objs if o not in owned]
+            self.report({"INFO"}, "GroomLab groom goes as .groom (editable graph + guides + scalp)" +
+                        (f"; not in it: {', '.join(others)} -- send those separately" if others else ""))
+        elif groom:
             pipeline = _pick_pipeline(hair)
             try:
                 if pipeline:
@@ -1170,6 +1517,64 @@ class ORCH_OT_forget(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ORCH_GraphItem(bpy.types.PropertyGroup):
+    graph_id: StringProperty()
+    name: StringProperty()
+    path: StringProperty()
+    depth: IntProperty()
+    has_children: BoolProperty()
+    expanded: BoolProperty()
+
+
+class ORCH_UL_graphs(bpy.types.UIList):
+    def draw_item(self, context, layout, _data, item, _icon, _active_data, _active_propname, _index):
+        row = layout.row(align=True)
+        filtering = bool((getattr(context.window_manager, "orch_graph_filter", "") or "").strip())
+        if filtering:
+            row.label(text=item.path or item.name, icon="HOME" if item.graph_id == "MAIN" else "NODETREE")
+            return
+        for _ in range(item.depth):
+            row.separator(factor=1.2)
+        if item.has_children:
+            op = row.operator(
+                "orchestrator.toggle_graph_node",
+                text="",
+                icon="DISCLOSURE_TRI_DOWN" if item.expanded else "DISCLOSURE_TRI_RIGHT",
+                emboss=False,
+            )
+            op.graph_id = item.graph_id
+        else:
+            row.label(text="", icon="BLANK1")
+        row.label(text=item.name, icon="HOME" if item.graph_id == "MAIN" else "NODETREE")
+
+
+class ORCH_OT_toggle_graph_node(bpy.types.Operator):
+    bl_idname = "orchestrator.toggle_graph_node"
+    bl_label = "Expand / collapse container"
+    bl_options = {"INTERNAL"}
+
+    graph_id: StringProperty()
+
+    def execute(self, ctx):
+        if self.graph_id in S.expanded:
+            S.expanded.discard(self.graph_id)
+        else:
+            S.expanded.add(self.graph_id)
+        _rebuild_graph_list(ctx.window_manager)
+        _redraw()
+        return {"FINISHED"}
+
+
+class ORCH_OT_clear_graph_filter(bpy.types.Operator):
+    bl_idname = "orchestrator.clear_graph_filter"
+    bl_label = "Clear filter"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, ctx):
+        ctx.window_manager.orch_graph_filter = ""
+        return {"FINISHED"}
+
+
 class ORCH_OT_refresh(bpy.types.Operator):
     bl_idname = "orchestrator.refresh"
     bl_label = "Refresh projects"
@@ -1184,7 +1589,19 @@ def _draw_target(layout, ctx):
     row = layout.row(align=True)
     row.prop(wm, "orch_project", text="")
     row.operator("orchestrator.refresh", text="", icon="FILE_REFRESH")
-    layout.prop(wm, "orch_graph", text="Graph")
+
+    graphs = _project_graphs(getattr(wm, "orch_project", ""))
+    cur_gid = getattr(wm, "orch_graph", "MAIN")
+    cur_g = next((g for g in graphs if _graph_key(g) == cur_gid), None)
+    cur_path = (cur_g.get("path") or cur_g.get("name")) if cur_g else "Main"
+    layout.label(text=f"Target: {cur_path}", icon="NODETREE")
+
+    frow = layout.row(align=True)
+    frow.prop(wm, "orch_graph_filter", text="", icon="VIEWZOOM")
+    if getattr(wm, "orch_graph_filter", ""):
+        frow.operator("orchestrator.clear_graph_filter", text="", icon="X")
+
+    layout.template_list("ORCH_UL_graphs", "", wm, "orch_graph_items", wm, "orch_graph_index", rows=5, maxrows=8)
     layout.prop(wm, "orch_place")
 
 
@@ -1212,7 +1629,7 @@ class ORCH_PT_panel(bpy.types.Panel):
             col.label(text=f"key valid until {S.key_expires[:10]}")
         col.separator()
         _draw_target(col, ctx)
-        col.operator("orchestrator.send_selected", icon="EXPORT")
+        col.operator("orchestrator.send_selected", text=_send_label(ctx), icon="EXPORT")
         if S.last:
             col.separator()
             col.label(text=S.last)
@@ -1288,7 +1705,9 @@ def _autostart():
     if p.auto_connect and p.server_url.strip():
         S.server = p.server_url.strip()
         S.key_file = os.path.join(bpy.utils.user_resource("CONFIG", path="orchestrator_bridge"), "devices.json")
+        S.state_file = os.path.join(bpy.utils.user_resource("CONFIG", path="orchestrator_bridge"), "state.json")
         _load_key()
+        _load_selection()
         if S.token:
             connect()
         else:
@@ -1296,7 +1715,15 @@ def _autostart():
     return None
 
 
-CLASSES = (ORCH_OT_send_selected, ORCH_OT_send_image, ORCH_OT_connect, ORCH_OT_disconnect, ORCH_OT_forget,
+@bpy.app.handlers.persistent
+def _on_load_post(_dummy):
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is not None:
+        _apply_saved_target(wm)
+
+
+CLASSES = (ORCH_GraphItem, ORCH_UL_graphs, ORCH_OT_toggle_graph_node, ORCH_OT_clear_graph_filter,
+           ORCH_OT_send_selected, ORCH_OT_send_image, ORCH_OT_connect, ORCH_OT_disconnect, ORCH_OT_forget,
            ORCH_OT_refresh,
            ORCH_PT_panel, ORCH_PT_image, ORCH_Preferences)
 
@@ -1305,23 +1732,32 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     wm = bpy.types.WindowManager
-    wm.orch_project = EnumProperty(name="Project", items=_project_items)
-    wm.orch_graph = EnumProperty(name="Graph", items=_graph_items)
+    wm.orch_project = EnumProperty(name="Project", items=_project_items, update=_on_project_update)
+    wm.orch_graph = EnumProperty(name="Graph", items=_graph_items, update=_on_graph_update)
+    wm.orch_graph_filter = StringProperty(name="Filter", default="",
+                                          description="Filter containers by name or path",
+                                          update=_on_filter_update)
+    wm.orch_graph_items = CollectionProperty(type=ORCH_GraphItem)
+    wm.orch_graph_index = IntProperty(name="Graph index", default=0, update=_on_graph_index_update)
     wm.orch_place = BoolProperty(name="Also place as a cell", default=True,
-                                 description="Besides the project library, put it on a new row of the graph")
+                                 description="Besides the project library, put it on a new row of the graph",
+                                 update=_on_place_update)
     bpy.types.VIEW3D_MT_object_context_menu.append(_object_menu)
     bpy.types.IMAGE_MT_image.append(_image_menu)
+    bpy.app.handlers.load_post.append(_on_load_post)
     bpy.app.timers.register(_pump, persistent=True)
     bpy.app.timers.register(_autostart, first_interval=1.0)
 
 
 def unregister():
     disconnect()
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
     if bpy.app.timers.is_registered(_pump):
         bpy.app.timers.unregister(_pump)
     bpy.types.VIEW3D_MT_object_context_menu.remove(_object_menu)
     bpy.types.IMAGE_MT_image.remove(_image_menu)
     wm = bpy.types.WindowManager
-    del wm.orch_project, wm.orch_graph, wm.orch_place
+    del wm.orch_project, wm.orch_graph, wm.orch_graph_filter, wm.orch_graph_items, wm.orch_graph_index, wm.orch_place
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

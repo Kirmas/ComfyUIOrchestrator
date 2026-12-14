@@ -55,7 +55,7 @@ _Z_UP_TO_Y_UP = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float32)
 # Blender-imported point of a Groom Exporter file -> the point it was in Blender: the importer
 # mapped the stored (x, -y, z) to (x, -z, -y), so this is (bx, -bz, -by). A reflection (det -1).
 _UE_GROOM_TO_BLENDER = np.array([[1, 0, 0], [0, 0, -1], [0, -1, 0]], dtype=np.float32)
-GROOM_EXPORTER_SIGNATURE = b"Groom Exporter"
+UE_GROOM_SIGNATURES = (b"Groom Exporter", b"groom_version_major", b"Orchestrator UE Groom")
 _TO_VIEW = _Z_UP_TO_Y_UP
 
 
@@ -96,7 +96,97 @@ def _spread_order(roots: np.ndarray) -> np.ndarray:
     return along_curve[np.argsort(reversed_bits, kind="stable")]
 
 
-def _hair_primitive(obj, depsgraph, color) -> tuple[dict, dict] | None:
+def _read_abc_groom_colors(src: str) -> tuple[dict[str, tuple[str, np.ndarray]], list[tuple[str, np.ndarray]]]:
+    """Read `groom_color` / `color` from Alembic ArbGeomParams via PyAlembic when available."""
+    pyabc = Path(__file__).resolve().parents[1] / "blender_addons" / "GroomExporter" / "PyAlembic"
+    if not pyabc.is_dir():
+        return {}, []
+    try:
+        if str(pyabc) not in sys.path:
+            sys.path.insert(0, str(pyabc))
+        import imathnumpy
+        from alembic.Abc import IArchive, IC3fArrayProperty, IStringArrayProperty, IV3fArrayProperty, WrapExistingFlag
+        from alembic.AbcGeom import IC3fGeomParam, ICurves, IV3fGeomParam
+    except Exception:
+        return {}, []
+
+    by_name: dict[str, tuple[str, np.ndarray]] = {}
+    ordered: list[tuple[str, np.ndarray]] = []
+
+    def read_rgb_prop(arb, name: str) -> tuple[str, np.ndarray] | None:
+        hdr = None
+        for i in range(arb.getNumProperties()):
+            h = arb.getPropertyHeader(i)
+            if h.getName() == name:
+                hdr = h
+                break
+        if hdr is None:
+            return None
+        scope = hdr.getMetaData().get("geoScope") or ""
+        arr = None
+        if IV3fGeomParam.matches(hdr):
+            p = IV3fGeomParam(arb, name)
+            arr = p.getValueProperty().getValue()
+            scope = scope or hdr.getMetaData().get("geoScope") or ""
+        elif IC3fGeomParam.matches(hdr):
+            p = IC3fGeomParam(arb, name)
+            arr = p.getValueProperty().getValue()
+        elif IV3fArrayProperty.matches(hdr):
+            arr = IV3fArrayProperty(arb, name).getValue()
+        elif IC3fArrayProperty.matches(hdr):
+            arr = IC3fArrayProperty(arb, name).getValue()
+        if arr is None or len(arr) == 0:
+            return None
+        try:
+            rgb = np.asarray(imathnumpy.arrayToNumpy(arr), dtype=np.float32).reshape(-1, 3).copy()
+        except Exception:
+            rgb = np.array([[float(v.x), float(v.y), float(v.z)] for v in arr], dtype=np.float32)
+        return scope, rgb
+
+    def walk(obj, parent_name: str = "") -> None:
+        if ICurves.matches(obj.getMetaData()):
+            schema = ICurves(obj, WrapExistingFlag.kWrapExisting).getSchema()
+            arb = schema.getArbGeomParams()
+            entry = None
+            if arb is not None and arb.valid():
+                entry = read_rgb_prop(arb, "groom_color") or read_rgb_prop(arb, "color")
+                gname = None
+                for i in range(arb.getNumProperties()):
+                    h = arb.getPropertyHeader(i)
+                    if h.getName() == "groom_group_name" and IStringArrayProperty.matches(h):
+                        vals = IStringArrayProperty(arb, "groom_group_name").getValue()
+                        if len(vals) > 0:
+                            gname = str(vals[0])
+                        break
+            else:
+                gname = None
+            if entry is not None:
+                ordered.append(entry)
+                by_name[obj.getName()] = entry
+                if parent_name and parent_name != "ABC":
+                    by_name.setdefault(parent_name, entry)
+                if gname:
+                    by_name.setdefault(gname, entry)
+        for i in range(obj.getNumChildren()):
+            walk(obj.getChild(i), obj.getName())
+
+    try:
+        ar = IArchive(src)
+        walk(ar.getTop())
+    except Exception:
+        return {}, []
+    return by_name, ordered
+
+
+def _hair_primitive(
+    obj,
+    depsgraph,
+    group_color: list[float],
+    strand_colors: np.ndarray | None = None,
+    point_colors: np.ndarray | None = None,
+    curve_indices: np.ndarray | None = None,
+    prim_name: str | None = None,
+) -> tuple[dict, dict] | None:
     curves = obj.evaluated_get(depsgraph).data
     n_total = len(curves.curves)
     if n_total == 0:
@@ -109,7 +199,11 @@ def _hair_primitive(obj, depsgraph, color) -> tuple[dict, dict] | None:
     data.foreach_get("value", offsets)
     offsets = offsets.astype(np.int64)
     lengths = np.diff(offsets)
-    usable = np.nonzero(lengths >= 2)[0]
+    if curve_indices is not None:
+        ci = np.asarray(curve_indices, dtype=np.int64)
+        usable = ci[lengths[ci] >= 2]
+    else:
+        usable = np.nonzero(lengths >= 2)[0]
     if len(usable) == 0:
         return None
     roots = _world(positions[offsets[usable]], obj)
@@ -125,12 +219,34 @@ def _hair_primitive(obj, depsgraph, color) -> tuple[dict, dict] | None:
     pts = positions[base] + (positions[base + 1] - positions[base]) * frac[..., None]
     world = _world(pts.reshape(-1, 3), obj)
 
+    vert_colors = None
+    if point_colors is not None and len(point_colors) == len(positions):
+        col = point_colors[base] + (point_colors[base + 1] - point_colors[base]) * frac[..., None]
+        vert_colors = np.clip(col.reshape(-1, 3), 0.0, 1.0).astype(np.float32)
+    elif strand_colors is not None and len(strand_colors) == n_total:
+        vert_colors = np.clip(np.repeat(strand_colors[chosen], per, axis=0), 0.0, 1.0).astype(np.float32)
+    elif strand_colors is not None and len(strand_colors) == 1:
+        vert_colors = np.clip(np.tile(strand_colors[0], (kept * per, 1)), 0.0, 1.0).astype(np.float32)
+    if vert_colors is not None and float(vert_colors.max()) <= 1e-7:
+        vert_colors = None
+    has_color = vert_colors is not None
+
     segment = np.arange(per - 1, dtype=np.uint32)
     strand_base = (np.arange(kept, dtype=np.uint32) * per)[:, None]
     indices = np.stack([strand_base + segment, strand_base + segment + 1], axis=2).reshape(-1)
-    extras = {"strands": int(kept), "strand_points": per, "total_strands": int(len(usable))}
-    prim = {"name": obj.name, "mode": 1, "positions": world, "indices": indices, "color": color + [_HAIR_ALPHA], "blend": True, "extras": extras}
-    return prim, {"name": obj.name, "kind": "curves", "strands": int(len(usable)), "sent": int(kept), "vertices": int(len(world))}
+    extras = {
+        "strands": int(kept),
+        "strand_points": per,
+        "total_strands": int(len(usable)),
+        "has_color": has_color,
+        "group_color": [float(c) for c in group_color],
+    }
+    prim_color = [1.0, 1.0, 1.0, _HAIR_ALPHA] if has_color else (list(group_color) + [_HAIR_ALPHA])
+    name = prim_name or obj.name
+    prim = {"name": name, "mode": 1, "positions": world, "indices": indices, "color": prim_color, "blend": True, "extras": extras}
+    if has_color:
+        prim["colors"] = vert_colors
+    return prim, {"name": name, "kind": "curves", "strands": int(len(usable)), "sent": int(kept), "vertices": int(len(world)), "has_color": has_color}
 
 
 def _vertex_normals(points: np.ndarray, tris: np.ndarray) -> np.ndarray:
@@ -180,7 +296,8 @@ def main() -> None:
     rest = sys.argv[sys.argv.index("--") + 1:]
     src, dst, info_path = rest[:3]
     global _TO_VIEW
-    ue_groom = GROOM_EXPORTER_SIGNATURE in Path(src).read_bytes()
+    raw = Path(src).read_bytes()
+    ue_groom = any(sig in raw for sig in UE_GROOM_SIGNATURES)
     if ue_groom:
         _TO_VIEW = _Z_UP_TO_Y_UP @ _UE_GROOM_TO_BLENDER
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -189,13 +306,29 @@ def main() -> None:
     scene.frame_set(scene.frame_start)
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
+    abc_colors_by_name, abc_colors_ordered = _read_abc_groom_colors(src)
     prims, parts = [], []
+    curve_idx = 0
     for obj in bpy.data.objects:
         if obj.type == "CURVES":
-            result = _hair_primitive(obj, depsgraph, _HAIR_COLORS[sum(p["kind"] == "curves" for p in parts) % len(_HAIR_COLORS)])
+            group_color = _HAIR_COLORS[curve_idx % len(_HAIR_COLORS)]
+            entry = abc_colors_by_name.get(obj.name)
+            if entry is None and curve_idx < len(abc_colors_ordered):
+                entry = abc_colors_ordered[curve_idx]
+            strand_colors = point_colors = None
+            if entry is not None:
+                scope, rgb = entry
+                n_pts = len(obj.data.points)
+                n_curves = len(obj.data.curves)
+                if scope == "vtx" or (len(rgb) == n_pts and n_pts != n_curves):
+                    point_colors = rgb
+                elif scope in ("uni", "con") or len(rgb) == n_curves or len(rgb) == 1:
+                    strand_colors = rgb
+            result = _hair_primitive(obj, depsgraph, group_color, strand_colors=strand_colors, point_colors=point_colors)
             if result:
                 prims.append(result[0])
                 parts.append(result[1])
+                curve_idx += 1
         elif obj.type == "MESH":
             p, i = _mesh_primitives(obj, depsgraph)
             prims += p
@@ -220,4 +353,5 @@ def main() -> None:
     Path(info_path).write_text(json.dumps(info))
 
 
-main()
+if __name__ == "__main__":
+    main()

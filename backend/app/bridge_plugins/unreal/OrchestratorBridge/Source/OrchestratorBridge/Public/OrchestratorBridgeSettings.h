@@ -48,4 +48,12 @@ public:
 	/** "Send to Orchestrator" places the asset as a cell on a new row by default. */
 	UPROPERTY(config, EditAnywhere, Category = "Export")
 	bool bPlaceAsCellByDefault = true;
+
+	/** Last selected project id in "Send to Orchestrator" (per user). */
+	UPROPERTY(config)
+	FString LastProjectId;
+
+	/** Last selected graph/container id in "Send to Orchestrator" (empty = Main). */
+	UPROPERTY(config)
+	FString LastGraphId;
 };

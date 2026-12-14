@@ -43,6 +43,7 @@ from PIL import Image, ImageDraw
 from app.config import get_settings
 from app.core.blend_file import BLEND_MIME
 from app.core.blender import find_blender_binary
+from app.core.groom_convert import GROOM_MIME
 from app.core.mesh_simplify import glb_triangle_count
 
 logger = logging.getLogger(__name__)
@@ -53,9 +54,10 @@ _GPU_ERROR = re.compile(r"GPU|Vulkan|OpenGL|EGL|GHOST|no display", re.I)
 _MIME_EXT = {
     "model/gltf-binary": ".glb", "model/stl": ".stl", "model/gltf+json": ".gltf", "image/png": ".png", "image/jpeg": ".jpg",
     "image/webp": ".webp", "model/obj": ".obj", "model/stl": ".stl", "model/fbx": ".fbx", "model/alembic": ".abc",
+    GROOM_MIME: ".groom",
     "application/x-blender": ".blend",
 }
-_IMPORTABLE = {".glb", ".gltf", ".fbx", ".obj", ".stl", ".ply", ".abc"}
+_IMPORTABLE = {".glb", ".gltf", ".fbx", ".obj", ".stl", ".ply", ".abc", ".groom"}
 # Everything the app can show (glb, stl, fbx, abc) plus obj. The upload route decides the
 # stored type from the bytes anyway; these are only the declared types.
 EXPORT_FORMATS = {"blend": BLEND_MIME, "glb": "model/gltf-binary", "fbx": "model/fbx", "obj": "model/obj", "stl": "model/stl", "abc": "model/alembic",

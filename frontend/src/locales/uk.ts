@@ -791,6 +791,8 @@ export const uk: Record<TKey, string> = {
   "mesh.bones": "Кістки",
   "mesh.hair": "Волосся {pct}% · {n} пасм",
   "mesh.hairHint": "Скільки пасм волосся малювати (рівномірно по голові)",
+  "mesh.hairGroups": "Групи",
+  "mesh.hairGroupsHint": "Підсвітити кожну групу волосся окремим кольором (вимкнено = колір волосся)",
   "mesh.abcFrame": "Alembic: кадр {frame} з {frames}, статика",
   "mesh.loading": "Завантаження 3D-моделі…",
   "mesh.compareHint": "Тягніть роздільник. Обертання і зум спільні.",

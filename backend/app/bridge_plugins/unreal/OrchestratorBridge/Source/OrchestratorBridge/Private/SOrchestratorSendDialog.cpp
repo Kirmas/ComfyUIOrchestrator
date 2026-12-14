@@ -12,6 +12,9 @@
 #include "Engine/Texture.h"
 #include "Exporters/Exporter.h"
 #include "Exporters/FbxExportOption.h"
+#include "GroomAsset.h"
+#include "HairAttributes.h"
+#include "HairDescription.h"
 #include "Options/GLTFExportOptions.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/FileManager.h"
@@ -26,13 +29,22 @@
 #include "Serialization/JsonSerializer.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/STextComboBox.h"
+#include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SWindow.h"
 #include "Widgets/Text/STextBlock.h"
+#include "Widgets/Views/STableRow.h"
+#include "Widgets/Views/STreeView.h"
 
 #define LOCTEXT_NAMESPACE "OrchestratorBridge"
+
+static TMap<FString, FString> GSessionGraphByProject;
+static bool GSessionInit = false;
+static bool GSessionPlace = true;
+static bool GSessionSource = true;
 
 void SOrchestratorSendDialog::Open(const TArray<FAssetData>& InAssets, TSharedPtr<FOrchestratorConnection> InConnection)
 {
@@ -50,7 +62,14 @@ void SOrchestratorSendDialog::Construct(const FArguments& InArgs)
 	Assets = InArgs._Assets;
 	Connection = InArgs._Connection;
 	Window = InArgs._Window;
-	bPlace = GetDefault<UOrchestratorBridgeSettings>()->bPlaceAsCellByDefault;
+	if (!GSessionInit)
+	{
+		GSessionInit = true;
+		GSessionPlace = GetDefault<UOrchestratorBridgeSettings>()->bPlaceAsCellByDefault;
+		GSessionSource = true;
+	}
+	bPlace = GSessionPlace;
+	bSourceGeometry = GSessionSource;
 
 	FString Names;
 	for (int32 i = 0; i < Assets.Num() && i < 6; ++i)
@@ -64,7 +83,7 @@ void SOrchestratorSendDialog::Construct(const FArguments& InArgs)
 
 	ChildSlot
 	[
-		SNew(SBox).MinDesiredWidth(420.f).Padding(12.f)
+		SNew(SBox).MinDesiredWidth(460.f).Padding(12.f)
 		[
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
@@ -83,17 +102,41 @@ void SOrchestratorSendDialog::Construct(const FArguments& InArgs)
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 2)
 			[
-				SNew(STextBlock).Text(LOCTEXT("Graph", "Graph"))
+				SNew(STextBlock).Text(LOCTEXT("Graph", "Container / Graph"))
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 			[
-				SAssignNew(GraphCombo, STextComboBox).OptionsSource(&GraphOptions)
+				SAssignNew(FilterBox, SEditableTextBox)
+				.HintText(LOCTEXT("FilterHint", "Filter containers..."))
+				.OnTextChanged(this, &SOrchestratorSendDialog::OnFilterChanged)
 			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(0, 8)
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 2)
+			[
+				SNew(SBorder)
+				.Padding(2.f)
+				[
+					SNew(SBox).MinDesiredHeight(200.f).MaxDesiredHeight(320.f)
+					[
+						SAssignNew(GraphTree, STreeView<TSharedPtr<FGraphNode>>)
+						.TreeItemsSource(&VisibleRoots)
+						.SelectionMode(ESelectionMode::Single)
+						.OnGenerateRow(this, &SOrchestratorSendDialog::OnGenerateGraphRow)
+						.OnGetChildren(this, &SOrchestratorSendDialog::OnGetGraphChildren)
+						.OnSelectionChanged(this, &SOrchestratorSendDialog::OnGraphSelectionChanged)
+					]
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 2, 0, 4)
+			[
+				SNew(STextBlock)
+				.Text_Lambda([this]() { return FText::FromString(TargetPathText()); })
+				.AutoWrapText(true)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 6)
 			[
 				SNew(SCheckBox)
 				.IsChecked_Lambda([this]() { return bPlace ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-				.OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bPlace = S == ECheckBoxState::Checked; })
+				.OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bPlace = S == ECheckBoxState::Checked; GSessionPlace = bPlace; })
 				[
 					SNew(STextBlock).Text(LOCTEXT("Place", "Also place as a cell (new row in the graph)"))
 				]
@@ -102,7 +145,7 @@ void SOrchestratorSendDialog::Construct(const FArguments& InArgs)
 			[
 				SNew(SCheckBox)
 				.IsChecked_Lambda([this]() { return bSourceGeometry ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-				.OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bSourceGeometry = S == ECheckBoxState::Checked; })
+				.OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bSourceGeometry = S == ECheckBoxState::Checked; GSessionSource = bSourceGeometry; })
 				.ToolTipText(LOCTEXT("SourceTip", "Static meshes only. On: the full source geometry (a Nanite mesh can be millions of triangles -- a heavy file). Off: the render mesh (for Nanite, its light fallback). Skeletal meshes and animations always go with their skin."))
 				[
 					SNew(STextBlock).Text(LOCTEXT("Source", "Full source geometry (not the Nanite fallback)"))
@@ -182,6 +225,7 @@ void SOrchestratorSendDialog::LoadTargets()
 			Project.Id = P->GetStringField(TEXT("id"));
 			Project.Name = P->GetStringField(TEXT("name"));
 			const TArray<TSharedPtr<FJsonValue>>* Graphs = nullptr;
+			TMap<FString, TSharedPtr<FGraphNode>> NodesById;
 			if (P->TryGetArrayField(TEXT("graphs"), Graphs))
 			{
 				for (const TSharedPtr<FJsonValue>& G : *Graphs)
@@ -191,11 +235,53 @@ void SOrchestratorSendDialog::LoadTargets()
 					{
 						continue;
 					}
-					FGraph Graph;
-					GO->TryGetStringField(TEXT("id"), Graph.Id);  // null -> stays empty = main
-					Graph.Name = GO->GetStringField(TEXT("name"));
-					Project.Graphs.Add(Graph);
+					TSharedPtr<FGraphNode> Node = MakeShared<FGraphNode>();
+					GO->TryGetStringField(TEXT("id"), Node->Id);  // null -> stays empty = main
+					GO->TryGetStringField(TEXT("parent_id"), Node->ParentId);
+					Node->Name = GO->GetStringField(TEXT("name"));
+					if (!GO->TryGetStringField(TEXT("path"), Node->Path) || Node->Path.IsEmpty())
+					{
+						Node->Path = Node->Name;
+					}
+					double DepthVal = 0.0;
+					if (GO->TryGetNumberField(TEXT("depth"), DepthVal))
+					{
+						Node->Depth = static_cast<int32>(DepthVal);
+					}
+					if (Node->Id.IsEmpty())
+					{
+						Project.Root = Node;
+					}
+					else
+					{
+						NodesById.Add(Node->Id, Node);
+					}
+					Project.AllNodes.Add(Node);
 				}
+			}
+			if (!Project.Root.IsValid())
+			{
+				Project.Root = MakeShared<FGraphNode>();
+				Project.Root->Name = TEXT("Main");
+				Project.Root->Path = TEXT("Main");
+				Project.AllNodes.Insert(Project.Root, 0);
+			}
+			for (const TSharedPtr<FGraphNode>& Node : Project.AllNodes)
+			{
+				if (Node == Project.Root)
+				{
+					continue;
+				}
+				TSharedPtr<FGraphNode> Parent = Project.Root;
+				if (!Node->ParentId.IsEmpty())
+				{
+					if (TSharedPtr<FGraphNode>* Found = NodesById.Find(Node->ParentId))
+					{
+						Parent = *Found;
+					}
+				}
+				Node->Parent = Parent;
+				Parent->Children.Add(Node);
 			}
 			Self->ProjectOptions.Add(MakeShared<FString>(Project.Name));
 			Self->Projects.Add(MoveTemp(Project));
@@ -203,7 +289,17 @@ void SOrchestratorSendDialog::LoadTargets()
 		Self->ProjectCombo->RefreshOptions();
 		if (Self->ProjectOptions.Num() > 0)
 		{
-			Self->ProjectCombo->SetSelectedItem(Self->ProjectOptions[0]);
+			const FString& LastProjectId = GetDefault<UOrchestratorBridgeSettings>()->LastProjectId;
+			int32 PickedIdx = 0;
+			for (int32 i = 0; i < Self->Projects.Num(); ++i)
+			{
+				if (Self->Projects[i].Id == LastProjectId)
+				{
+					PickedIdx = i;
+					break;
+				}
+			}
+			Self->ProjectCombo->SetSelectedItem(Self->ProjectOptions[PickedIdx]);
 			Self->SetStatus(TEXT(""));
 		}
 		else
@@ -214,22 +310,162 @@ void SOrchestratorSendDialog::LoadTargets()
 	Req->ProcessRequest();
 }
 
-void SOrchestratorSendDialog::OnProjectChanged(TSharedPtr<FString> Item, ESelectInfo::Type)
+void SOrchestratorSendDialog::SaveSelection(const FString& ProjectId, const FString& GraphId) const
 {
-	GraphOptions.Reset();
-	const int32 Index = ProjectOptions.IndexOfByKey(Item);
-	if (Projects.IsValidIndex(Index))
+	if (!ProjectId.IsEmpty())
 	{
-		for (const FGraph& G : Projects[Index].Graphs)
+		GSessionGraphByProject.Add(ProjectId, GraphId);
+		UOrchestratorBridgeSettings* Settings = GetMutableDefault<UOrchestratorBridgeSettings>();
+		if (Settings->LastProjectId != ProjectId || Settings->LastGraphId != GraphId)
 		{
-			GraphOptions.Add(MakeShared<FString>(G.Name));
+			Settings->LastProjectId = ProjectId;
+			Settings->LastGraphId = GraphId;
+			Settings->SaveConfig();
 		}
 	}
-	GraphCombo->RefreshOptions();
-	if (GraphOptions.Num() > 0)
+}
+
+FString SOrchestratorSendDialog::TargetPathText() const
+{
+	if (SelectedGraph.IsValid())
 	{
-		GraphCombo->SetSelectedItem(GraphOptions[0]);
+		return TEXT("Target: ") + SelectedGraph->Path;
 	}
+	return TEXT("Target: Main");
+}
+
+void SOrchestratorSendDialog::RebuildVisibleTree(const FString& DesiredGraphId)
+{
+	VisibleRoots.Reset();
+	const int32 Index = ProjectOptions.IndexOfByKey(ProjectCombo->GetSelectedItem());
+	if (!Projects.IsValidIndex(Index))
+	{
+		SelectedGraph.Reset();
+		if (GraphTree.IsValid())
+		{
+			GraphTree->RequestTreeRefresh();
+		}
+		return;
+	}
+
+	const FProject& Project = Projects[Index];
+	const FString Trimmed = FilterText.TrimStartAndEnd();
+	if (!Trimmed.IsEmpty())
+	{
+		for (const TSharedPtr<FGraphNode>& Node : Project.AllNodes)
+		{
+			if (Node->Name.Contains(Trimmed) || Node->Path.Contains(Trimmed))
+			{
+				VisibleRoots.Add(Node);
+			}
+		}
+	}
+	else if (Project.Root.IsValid())
+	{
+		VisibleRoots.Add(Project.Root);
+	}
+
+	TSharedPtr<FGraphNode> Picked = Project.Root;
+	if (!DesiredGraphId.IsEmpty())
+	{
+		for (const TSharedPtr<FGraphNode>& Node : Project.AllNodes)
+		{
+			if (Node->Id == DesiredGraphId)
+			{
+				Picked = Node;
+				break;
+			}
+		}
+	}
+	SelectedGraph = Picked;
+
+	if (GraphTree.IsValid())
+	{
+		bRestoringSelection = true;
+		if (Trimmed.IsEmpty())
+		{
+			if (Project.Root.IsValid())
+			{
+				GraphTree->SetItemExpansion(Project.Root, true);
+			}
+			for (TSharedPtr<FGraphNode> Anc = Picked.IsValid() ? Picked->Parent.Pin() : nullptr; Anc.IsValid(); Anc = Anc->Parent.Pin())
+			{
+				GraphTree->SetItemExpansion(Anc, true);
+			}
+		}
+		GraphTree->RequestTreeRefresh();
+		if (Picked.IsValid() && (Trimmed.IsEmpty() || VisibleRoots.Contains(Picked)))
+		{
+			GraphTree->SetSelection(Picked);
+			GraphTree->RequestScrollIntoView(Picked);
+		}
+		bRestoringSelection = false;
+	}
+}
+
+void SOrchestratorSendDialog::OnProjectChanged(TSharedPtr<FString> Item, ESelectInfo::Type)
+{
+	const int32 Index = ProjectOptions.IndexOfByKey(Item);
+	if (!Projects.IsValidIndex(Index))
+	{
+		ActiveProjectId.Reset();
+		RebuildVisibleTree(FString());
+		return;
+	}
+	ActiveProjectId = Projects[Index].Id;
+	FString DesiredGraphId;
+	if (const FString* SessionGraph = GSessionGraphByProject.Find(ActiveProjectId))
+	{
+		DesiredGraphId = *SessionGraph;
+	}
+	else
+	{
+		const UOrchestratorBridgeSettings* Settings = GetDefault<UOrchestratorBridgeSettings>();
+		if (Settings->LastProjectId == ActiveProjectId)
+		{
+			DesiredGraphId = Settings->LastGraphId;
+		}
+	}
+	RebuildVisibleTree(DesiredGraphId);
+	SaveSelection(ActiveProjectId, SelectedGraph.IsValid() ? SelectedGraph->Id : FString());
+}
+
+void SOrchestratorSendDialog::OnFilterChanged(const FText& NewText)
+{
+	FilterText = NewText.ToString();
+	RebuildVisibleTree(SelectedGraph.IsValid() ? SelectedGraph->Id : FString());
+}
+
+TSharedRef<ITableRow> SOrchestratorSendDialog::OnGenerateGraphRow(TSharedPtr<FGraphNode> Item, const TSharedRef<STableViewBase>& OwnerTable)
+{
+	const bool bFiltering = !FilterText.TrimStartAndEnd().IsEmpty();
+	const FString Label = bFiltering ? Item->Path : Item->Name;
+	return SNew(STableRow<TSharedPtr<FGraphNode>>, OwnerTable)
+	[
+		SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.f, 3.f)
+		[
+			SNew(STextBlock).Text(FText::FromString(Label))
+		]
+	];
+}
+
+void SOrchestratorSendDialog::OnGetGraphChildren(TSharedPtr<FGraphNode> Item, TArray<TSharedPtr<FGraphNode>>& OutChildren)
+{
+	if (FilterText.TrimStartAndEnd().IsEmpty() && Item.IsValid())
+	{
+		OutChildren = Item->Children;
+	}
+}
+
+void SOrchestratorSendDialog::OnGraphSelectionChanged(TSharedPtr<FGraphNode> Item, ESelectInfo::Type)
+{
+	if (bRestoringSelection || !Item.IsValid())
+	{
+		return;
+	}
+	SelectedGraph = Item;
+	SaveSelection(ActiveProjectId, Item->Id);
 }
 
 FReply SOrchestratorSendDialog::OnCancel()
@@ -249,9 +485,11 @@ FReply SOrchestratorSendDialog::OnSend()
 		SetStatus(TEXT("Pick a project"));
 		return FReply::Handled();
 	}
-	const int32 G = GraphOptions.IndexOfByKey(GraphCombo->GetSelectedItem());
 	SendProjectId = Projects[P].Id;
-	SendGraphId = Projects[P].Graphs.IsValidIndex(G) ? Projects[P].Graphs[G].Id : FString();
+	SendGraphId = SelectedGraph.IsValid() ? SelectedGraph->Id : FString();
+	SaveSelection(SendProjectId, SendGraphId);
+	GSessionPlace = bPlace;
+	GSessionSource = bSourceGeometry;
 	NextIndex = 0;
 	Sent = 0;
 	Errors.Reset();
@@ -325,6 +563,380 @@ static bool TryExport(UObject* Object, const FString& Ext, const FString& OutPat
 	return true;
 }
 
+static bool ExtractHairMaterialColors(UMaterialInterface* Mi, FVector3f& OutRootColor, FVector3f& OutTipColor)
+{
+	if (!Mi)
+	{
+		return false;
+	}
+	auto GetVec = [Mi](std::initializer_list<const TCHAR*> Names, FLinearColor& Out) -> bool
+	{
+		for (const TCHAR* Name : Names)
+		{
+			if (Mi->GetVectorParameterValue(FMaterialParameterInfo(FName(Name)), Out))
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	auto GetScalar = [Mi](std::initializer_list<const TCHAR*> Names, float& Out) -> bool
+	{
+		for (const TCHAR* Name : Names)
+		{
+			if (Mi->GetScalarParameterValue(FMaterialParameterInfo(FName(Name)), Out))
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	auto ToVec3 = [](const FLinearColor& C) -> FVector3f
+	{
+		return FVector3f(
+			FMath::Clamp(C.R, 0.0f, 1.0f),
+			FMath::Clamp(C.G, 0.0f, 1.0f),
+			FMath::Clamp(C.B, 0.0f, 1.0f));
+	};
+
+	FLinearColor RootLin, TipLin;
+	if (GetVec({TEXT("RootColor"), TEXT("Root Color")}, RootLin) &&
+		GetVec({TEXT("TipColor"), TEXT("Tip Color")}, TipLin))
+	{
+		OutRootColor = ToVec3(RootLin);
+		OutTipColor = ToVec3(TipLin);
+		return true;
+	}
+
+	float Melanin = 0.0f;
+	if (GetScalar({TEXT("Melanin")}, Melanin))
+	{
+		float Redness = 0.5f;
+		GetScalar({TEXT("Redness")}, Redness);
+		const float Conc = -FMath::Loge(FMath::Max(1.0f - FMath::Clamp(Melanin, 0.0f, 1.0f), 0.0001f));
+		const float Eu = Conc * (1.0f - FMath::Clamp(Redness, 0.0f, 1.0f));
+		const float Pheo = Conc * FMath::Clamp(Redness, 0.0f, 1.0f);
+		FVector3f Col(
+			FMath::Exp(-(Eu * 0.506f + Pheo * 0.343f)),
+			FMath::Exp(-(Eu * 0.841f + Pheo * 0.733f)),
+			FMath::Exp(-(Eu * 1.653f + Pheo * 1.924f)));
+		FLinearColor DyeLin;
+		if (GetVec({TEXT("DyeColor"), TEXT("Dye Color")}, DyeLin))
+		{
+			const FVector3f Dye = ToVec3(DyeLin);
+			float DyeMask = 0.0f;
+			if (GetScalar({TEXT("DyeMask"), TEXT("DyeIntensity"), TEXT("Dye")}, DyeMask))
+			{
+				Col = FMath::Lerp(Col, Dye, FMath::Clamp(DyeMask, 0.0f, 1.0f));
+			}
+			else if (Dye.X < 0.99f || Dye.Y < 0.99f || Dye.Z < 0.99f)
+			{
+				Col = FVector3f(Col.X * Dye.X, Col.Y * Dye.Y, Col.Z * Dye.Z);
+			}
+		}
+		OutRootColor = OutTipColor = Col;
+		return true;
+	}
+
+	FLinearColor Direct;
+	if (GetVec({TEXT("DyeColor"), TEXT("BaseColor"), TEXT("HairColor"), TEXT("RootColor"), TEXT("DiffuseColor"), TEXT("Color"), TEXT("Albedo")}, Direct))
+	{
+		const FVector3f Col = ToVec3(Direct);
+		if (Col.X > 0.005f || Col.Y > 0.005f || Col.Z > 0.005f)
+		{
+			OutRootColor = OutTipColor = Col;
+			return true;
+		}
+	}
+	return false;
+}
+
+template <typename T>
+static void AppendPod(TArray<uint8>& Out, const T& Value)
+{
+	const int32 Offset = Out.AddUninitialized(sizeof(T));
+	FMemory::Memcpy(Out.GetData() + Offset, &Value, sizeof(T));
+}
+
+/** Extracts lossless source hair strands from UGroomAsset into a compact UGRM v1 binary;
+ *  the orchestrator server packs it into a standard Unreal Groom .abc via PyAlembic. */
+static bool ExportGroomBinary(UGroomAsset* GroomAsset, const FString& OutPath, FString& OutError)
+{
+#if !WITH_EDITORONLY_DATA
+	OutError = TEXT("groom source data is unavailable without editor-only data");
+	return false;
+#else
+	if (!GroomAsset)
+	{
+		OutError = TEXT("null groom asset");
+		return false;
+	}
+	const FHairDescription& HairDesc = GroomAsset->GetHairDescription();
+	if (!HairDesc.IsValid() || HairDesc.GetNumStrands() <= 0 || HairDesc.GetNumVertices() <= 0)
+	{
+		OutError = TEXT("groom has no hair description data");
+		return false;
+	}
+
+	const TVertexAttributesConstRef<FVector3f> VertexPositions =
+		HairDesc.VertexAttributes().GetAttributesRef<FVector3f>(HairAttribute::Vertex::Position);
+	const TStrandAttributesConstRef<int32> StrandNumVerts =
+		HairDesc.StrandAttributes().GetAttributesRef<int32>(HairAttribute::Strand::VertexCount);
+	if (!VertexPositions.IsValid() || !StrandNumVerts.IsValid())
+	{
+		OutError = TEXT("groom hair description is missing positions or vertex counts");
+		return false;
+	}
+
+	const TStrandAttributesConstRef<int32> StrandGroupIDs =
+		HairDesc.StrandAttributes().GetAttributesRef<int32>(HairAttribute::Strand::GroupID);
+	const TStrandAttributesConstRef<float> StrandWidths =
+		HairDesc.StrandAttributes().GetAttributesRef<float>(HairAttribute::Strand::Width);
+	const TStrandAttributesConstRef<FVector2f> StrandRootUVs =
+		HairDesc.StrandAttributes().GetAttributesRef<FVector2f>(HairAttribute::Strand::RootUV);
+	const TStrandAttributesConstRef<int32> StrandGuides =
+		HairDesc.StrandAttributes().GetAttributesRef<int32>(HairAttribute::Strand::Guide);
+	const TStrandAttributesConstRef<int32> StrandIDs =
+		HairDesc.StrandAttributes().GetAttributesRef<int32>(HairAttribute::Strand::ID);
+	const TStrandAttributesConstRef<FVector3f> StrandClosestGuidesF =
+		HairDesc.StrandAttributes().GetAttributesRef<FVector3f>(HairAttribute::Strand::ClosestGuides);
+	const TStrandAttributesConstRef<FVector3f> StrandGuideWeights =
+		HairDesc.StrandAttributes().GetAttributesRef<FVector3f>(HairAttribute::Strand::GuideWeights);
+	const TStrandAttributesConstRef<FVector3f> StrandColors =
+		HairDesc.StrandAttributes().GetAttributesRef<FVector3f>(HairAttribute::Strand::Color);
+	const TStrandAttributesConstRef<float> StrandRoughness =
+		HairDesc.StrandAttributes().GetAttributesRef<float>(HairAttribute::Strand::Roughness);
+
+	const TVertexAttributesConstRef<float> VertexWidths =
+		HairDesc.VertexAttributes().GetAttributesRef<float>(HairAttribute::Vertex::Width);
+	const TVertexAttributesConstRef<FVector3f> VertexColors =
+		HairDesc.VertexAttributes().GetAttributesRef<FVector3f>(HairAttribute::Vertex::Color);
+	const TVertexAttributesConstRef<float> VertexRoughness =
+		HairDesc.VertexAttributes().GetAttributesRef<float>(HairAttribute::Vertex::Roughness);
+	const TVertexAttributesConstRef<float> VertexAO =
+		HairDesc.VertexAttributes().GetAttributesRef<float>(HairAttribute::Vertex::AO);
+
+	const bool bHasWidth = VertexWidths.IsValid() || StrandWidths.IsValid();
+	const bool bHasRootUV = StrandRootUVs.IsValid();
+	const bool bHasGuide = StrandGuides.IsValid();
+	const bool bHasStrandID = StrandIDs.IsValid();
+	const bool bHasClosestGuides = StrandClosestGuidesF.IsValid();
+	const bool bHasGuideWeights = StrandGuideWeights.IsValid();
+	bool bHasColor = VertexColors.IsValid() || StrandColors.IsValid();
+	const bool bHasRoughness = VertexRoughness.IsValid() || StrandRoughness.IsValid();
+	const bool bHasAO = VertexAO.IsValid();
+
+	struct FGroupBucket
+	{
+		int32 GroupID = 0;
+		TArray<int32> NumVerts;
+		TArray<FVector3f> Positions;
+		TArray<float> Widths;
+		TArray<FVector2f> RootUVs;
+		TArray<int32> Guides;
+		TArray<int32> StrandIDs;
+		TArray<FIntVector> ClosestGuides;
+		TArray<FVector3f> GuideWeights;
+		TArray<FVector3f> Colors;
+		TArray<float> Roughness;
+		TArray<float> AO;
+	};
+
+	TMap<int32, int32> GroupIndexByID;
+	TArray<FGroupBucket> Buckets;
+
+	const int32 NumStrands = HairDesc.GetNumStrands();
+	const int32 NumTotalVerts = HairDesc.GetNumVertices();
+	int32 VertexOffset = 0;
+	for (int32 s = 0; s < NumStrands; ++s)
+	{
+		const FStrandID SID(s);
+		const int32 Count = StrandNumVerts[SID];
+		if (Count < 0 || VertexOffset + Count > NumTotalVerts)
+		{
+			OutError = TEXT("corrupt hair strand vertex offsets");
+			return false;
+		}
+		if (Count < 2)
+		{
+			VertexOffset += Count;
+			continue;
+		}
+		const int32 GroupID = StrandGroupIDs.IsValid() ? StrandGroupIDs[SID] : 0;
+		int32* BucketIdx = GroupIndexByID.Find(GroupID);
+		if (!BucketIdx)
+		{
+			const int32 NewIdx = Buckets.AddDefaulted();
+			Buckets[NewIdx].GroupID = GroupID;
+			BucketIdx = &GroupIndexByID.Add(GroupID, NewIdx);
+		}
+		FGroupBucket& B = Buckets[*BucketIdx];
+		B.NumVerts.Add(Count);
+		if (bHasRootUV) { B.RootUVs.Add(StrandRootUVs[SID]); }
+		if (bHasGuide) { B.Guides.Add(StrandGuides[SID]); }
+		if (bHasStrandID) { B.StrandIDs.Add(StrandIDs[SID]); }
+		if (bHasClosestGuides)
+		{
+			const FVector3f CG = StrandClosestGuidesF[SID];
+			B.ClosestGuides.Add(FIntVector(FMath::RoundToInt(CG.X), FMath::RoundToInt(CG.Y), FMath::RoundToInt(CG.Z)));
+		}
+		if (bHasGuideWeights) { B.GuideWeights.Add(StrandGuideWeights[SID]); }
+
+		for (int32 v = 0; v < Count; ++v)
+		{
+			const FVertexID VID(VertexOffset + v);
+			B.Positions.Add(VertexPositions[VID]);
+			if (bHasWidth) { B.Widths.Add(VertexWidths.IsValid() ? VertexWidths[VID] : StrandWidths[SID]); }
+			if (bHasColor) { B.Colors.Add(VertexColors.IsValid() ? VertexColors[VID] : StrandColors[SID]); }
+			if (bHasRoughness) { B.Roughness.Add(VertexRoughness.IsValid() ? VertexRoughness[VID] : StrandRoughness[SID]); }
+			if (bHasAO) { B.AO.Add(VertexAO[VID]); }
+		}
+		VertexOffset += Count;
+	}
+
+	if (Buckets.Num() == 0)
+	{
+		OutError = TEXT("groom has no strands with >= 2 vertices");
+		return false;
+	}
+
+	auto ResolveGroupMaterial = [GroomAsset](int32 BucketIdx) -> UMaterialInterface*
+	{
+		const TArray<FHairGroupsMaterial>& Mats = GroomAsset->GetHairGroupsMaterials();
+		const TArray<FHairGroupsRendering>& Rend = GroomAsset->GetHairGroupsRendering();
+		if (Rend.IsValidIndex(BucketIdx))
+		{
+			const FName Slot = Rend[BucketIdx].MaterialSlotName;
+			for (const FHairGroupsMaterial& GM : Mats)
+			{
+				if (GM.SlotName == Slot && GM.Material)
+				{
+					return GM.Material.Get();
+				}
+			}
+		}
+		if (Mats.IsValidIndex(BucketIdx) && Mats[BucketIdx].Material)
+		{
+			return Mats[BucketIdx].Material.Get();
+		}
+		return (Mats.Num() > 0 && Mats[0].Material) ? Mats[0].Material.Get() : nullptr;
+	};
+
+	if (!bHasColor)
+	{
+		TArray<TPair<FVector3f, FVector3f>> BucketColors;
+		BucketColors.Reserve(Buckets.Num());
+		bool bAnyMatColor = false;
+		for (int32 i = 0; i < Buckets.Num(); ++i)
+		{
+			FVector3f RootCol(0.45f, 0.35f, 0.25f);
+			FVector3f TipCol = RootCol;
+			if (ExtractHairMaterialColors(ResolveGroupMaterial(i), RootCol, TipCol))
+			{
+				bAnyMatColor = true;
+			}
+			BucketColors.Add({RootCol, TipCol});
+		}
+		if (bAnyMatColor)
+		{
+			bHasColor = true;
+			for (int32 i = 0; i < Buckets.Num(); ++i)
+			{
+				FGroupBucket& B = Buckets[i];
+				const FVector3f RootCol = BucketColors[i].Key;
+				const FVector3f TipCol = BucketColors[i].Value;
+				B.Colors.Reserve(B.Positions.Num());
+				for (const int32 Count : B.NumVerts)
+				{
+					for (int32 v = 0; v < Count; ++v)
+					{
+						const float T = Count > 1 ? static_cast<float>(v) / static_cast<float>(Count - 1) : 0.0f;
+						B.Colors.Add(FMath::Lerp(RootCol, TipCol, T));
+					}
+				}
+			}
+		}
+	}
+
+	const TArray<FHairGroupInfoWithVisibility>& GroupsInfo = GroomAsset->GetHairGroupsInfo();
+	auto ResolveGroupName = [&GroupsInfo, GroomAsset](int32 GroupID, int32 FallbackIdx) -> FString
+	{
+		for (const FHairGroupInfoWithVisibility& Info : GroupsInfo)
+		{
+			if (Info.GroupID == GroupID && !Info.GroupName.IsNone())
+			{
+				return Info.GroupName.ToString();
+			}
+		}
+		if (GroupsInfo.IsValidIndex(FallbackIdx) && !GroupsInfo[FallbackIdx].GroupName.IsNone())
+		{
+			return GroupsInfo[FallbackIdx].GroupName.ToString();
+		}
+		return FString::Printf(TEXT("%s_%d"), *GroomAsset->GetName(), GroupID);
+	};
+
+	uint32 Flags = 0;
+	if (bHasWidth) { Flags |= 1u << 0; }
+	if (bHasRootUV) { Flags |= 1u << 1; }
+	if (bHasGuide) { Flags |= 1u << 2; }
+	if (bHasStrandID) { Flags |= 1u << 3; }
+	if (bHasClosestGuides) { Flags |= 1u << 4; }
+	if (bHasGuideWeights) { Flags |= 1u << 5; }
+	if (bHasColor) { Flags |= 1u << 6; }
+	if (bHasRoughness) { Flags |= 1u << 7; }
+	if (bHasAO) { Flags |= 1u << 8; }
+
+	TArray<uint8> Binary;
+	Binary.Reserve(1024 * 64);
+	Binary.Append(reinterpret_cast<const uint8*>("UGRM"), 4);
+	AppendPod<uint32>(Binary, 1u);
+	AppendPod<uint32>(Binary, static_cast<uint32>(Buckets.Num()));
+
+	for (int32 i = 0; i < Buckets.Num(); ++i)
+	{
+		const FGroupBucket& B = Buckets[i];
+		const FString Name = ResolveGroupName(B.GroupID, i);
+		FTCHARToUTF8 NameUtf8(*Name);
+		const uint32 NameLen = static_cast<uint32>(NameUtf8.Length());
+		AppendPod<uint32>(Binary, NameLen);
+		if (NameLen > 0)
+		{
+			Binary.Append(reinterpret_cast<const uint8*>(NameUtf8.Get()), NameLen);
+		}
+		AppendPod<int32>(Binary, B.GroupID);
+		AppendPod<uint32>(Binary, static_cast<uint32>(B.NumVerts.Num()));
+		AppendPod<uint32>(Binary, static_cast<uint32>(B.Positions.Num()));
+		AppendPod<uint32>(Binary, Flags);
+
+		auto AppendArray = [&Binary](const auto& Arr)
+		{
+			if (Arr.Num() > 0)
+			{
+				Binary.Append(reinterpret_cast<const uint8*>(Arr.GetData()), Arr.Num() * sizeof(Arr[0]));
+			}
+		};
+		AppendArray(B.NumVerts);
+		AppendArray(B.Positions);
+		if (bHasWidth) { AppendArray(B.Widths); }
+		if (bHasRootUV) { AppendArray(B.RootUVs); }
+		if (bHasGuide) { AppendArray(B.Guides); }
+		if (bHasStrandID) { AppendArray(B.StrandIDs); }
+		if (bHasClosestGuides) { AppendArray(B.ClosestGuides); }
+		if (bHasGuideWeights) { AppendArray(B.GuideWeights); }
+		if (bHasColor) { AppendArray(B.Colors); }
+		if (bHasRoughness) { AppendArray(B.Roughness); }
+		if (bHasAO) { AppendArray(B.AO); }
+	}
+
+	if (!FFileHelper::SaveArrayToFile(Binary, *OutPath))
+	{
+		OutError = TEXT("couldn't write temporary groom file");
+		return false;
+	}
+	return true;
+#endif
+}
+
 bool SOrchestratorSendDialog::ExportOne(UObject* Object, FString& OutPath, FString& OutMime, FString& OutError) const
 {
 	// Meshes: GLB first -- the orchestrator shows it natively and the glTF exporter carries baked
@@ -338,6 +950,19 @@ bool SOrchestratorSendDialog::ExportOne(UObject* Object, FString& OutPath, FStri
 	{
 		Formats.Add({TEXT("fbx"), TEXT("model/fbx")});
 	}
+	else if (UGroomAsset* Groom = Cast<UGroomAsset>(Object))
+	{
+		const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Orchestrator") / TEXT("Outgoing"));
+		IFileManager::Get().MakeDirectory(*Dir, true);
+		OutPath = Dir / (OrchestratorUtils::SafeName(Object->GetName(), TEXT("Groom")) + TEXT(".uegroom"));
+		if (ExportGroomBinary(Groom, OutPath, OutError))
+		{
+			OutMime = TEXT("application/x-ue-groom");
+			return true;
+		}
+		OutError = Object->GetName() + TEXT(": ") + OutError;
+		return false;
+	}
 	else if (Object->IsA<UStaticMesh>() || Object->IsA<USkeletalMesh>())
 	{
 		Formats.Add({TEXT("glb"), TEXT("model/gltf-binary")});
@@ -345,7 +970,7 @@ bool SOrchestratorSendDialog::ExportOne(UObject* Object, FString& OutPath, FStri
 	}
 	else
 	{
-		OutError = FString::Printf(TEXT("%s: a %s can't be sent (meshes, animations and textures can)"),
+		OutError = FString::Printf(TEXT("%s: a %s can't be sent (meshes, grooms, animations and textures can)"),
 			*Object->GetName(), *Object->GetClass()->GetName());
 		return false;
 	}
@@ -384,6 +1009,13 @@ static TArray<UMaterialInterface*> MeshMaterials(UObject* Object)
 		for (const FSkeletalMaterial& M : SK->GetMaterials())
 		{
 			Mats.Add(M.MaterialInterface);
+		}
+	}
+	else if (const UGroomAsset* Groom = Cast<UGroomAsset>(Object))
+	{
+		for (const FHairGroupsMaterial& M : Groom->GetHairGroupsMaterials())
+		{
+			Mats.Add(M.Material.Get());
 		}
 	}
 	return Mats;
@@ -548,6 +1180,17 @@ static FString DescribeMaterials(UObject* Object)
 				Out += FString::Printf(TEXT("  vec %s = (%.3f, %.3f, %.3f, %.3f)\n"), *Info.Name.ToString(), C.R, C.G, C.B, C.A);
 			}
 		}
+		Infos.Reset();
+		Ids.Reset();
+		Mi->GetAllScalarParameterInfo(Infos, Ids);
+		for (const FMaterialParameterInfo& Info : Infos)
+		{
+			float S = 0.0f;
+			if (Mi->GetScalarParameterValue(Info, S))
+			{
+				Out += FString::Printf(TEXT("  sca %s = %.4f\n"), *Info.Name.ToString(), S);
+			}
+		}
 	}
 	return Out.Left(20000);
 }
@@ -590,6 +1233,10 @@ void SOrchestratorSendDialog::SendNext()
 	Fields.Add(TEXT("dashboard_id"), SendGraphId);
 	Fields.Add(TEXT("place"), bPlace ? TEXT("true") : TEXT("false"));
 	Fields.Add(TEXT("source_path"), Data.GetObjectPathString());
+	if (Mime == TEXT("application/x-ue-groom"))
+	{
+		Fields.Add(TEXT("groom"), TEXT("true"));
+	}
 	const FString Diag = DescribeMaterials(Object);
 	if (!Diag.IsEmpty())
 	{

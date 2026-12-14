@@ -101,7 +101,7 @@ function stillKey(asset: Asset, front: number[] | null): string {
   // #sw3 invalidates GLB stills cached before CPU morph detaching / phone fix.
   const base = !converted
     ? `${asset.id}#sw3`
-    : asset.mesh_format === "abc"
+    : asset.mesh_format === "abc" || asset.mesh_format === "groom"
       ? `${asset.id}#abc-h${HAIR_DEFAULT_PCT}-v${version}`
       : `${asset.id}#y-up3-v${version}`;
   // A person-chosen front is part of the picture, so it is part of the key.
@@ -510,6 +510,33 @@ function applyHairRange(model: Object3D, pct: number) {
   });
 }
 
+function applyHairColorMode(model: Object3D, showGroups: boolean) {
+  const defaultColor: [number, number, number] = [0.85, 0.68, 0.48];
+  model.traverse((obj) => {
+    const ud = (obj.userData ?? {}) as { strands?: number; has_color?: boolean; group_color?: number[] };
+    if (!ud.strands || !Array.isArray(ud.group_color) || ud.group_color.length < 3) return;
+    const mat = (obj as {
+      material?: {
+        vertexColors?: boolean;
+        color?: { setRGB(r: number, g: number, b: number): void };
+        needsUpdate?: boolean;
+      };
+    }).material;
+    if (!mat?.color) return;
+    if (showGroups) {
+      mat.vertexColors = false;
+      mat.color.setRGB(ud.group_color[0], ud.group_color[1], ud.group_color[2]);
+    } else if (ud.has_color) {
+      mat.vertexColors = true;
+      mat.color.setRGB(1, 1, 1);
+    } else {
+      mat.vertexColors = false;
+      mat.color.setRGB(defaultColor[0], defaultColor[1], defaultColor[2]);
+    }
+    mat.needsUpdate = true;
+  });
+}
+
 /** three.js's loader strips spaces/dots from node names; the names from the file
  * are cleaned the same way to find their nodes. */
 const threeName = (n: string) => n.replace(/\s/g, "_").replace(/[[\].:/]/g, "");
@@ -545,13 +572,22 @@ function useMeshAnimation(
   const [inPlace, setInPlace] = useState(false);
   const [part, setPart] = useState<string>("all");
   const [hairPct, setHairPct] = useState(HAIR_DEFAULT_PCT);
+  const [hairGroups, setHairGroups] = useState(false);
   const [paused, setPaused] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   // What the server found in the file: FBX/Alembic from their conversion (clips,
   // bones, meshes; grooms, frames), a GLB straight off its own JSON (clips, bones,
   // meshes -- glb_stats.view_info). STL has nothing to report.
-  const wantsInfo = asset.mesh_format === "fbx" || asset.mesh_format === "abc" || asset.mesh_format === "glb";
+  const wantsInfo =
+    asset.mesh_format === "fbx" ||
+    asset.mesh_format === "abc" ||
+    asset.mesh_format === "groom" ||
+    asset.mesh_format === "glb";
+
+  useEffect(() => {
+    setHairGroups(false);
+  }, [asset.id]);
 
   useEffect(() => {
     if (!wantsInfo) return;
@@ -609,7 +645,7 @@ function useMeshAnimation(
   };
 
   return {
-    info, part, setPart, hairPct, setHairPct, clips, clip, setClip: setClipName, inPlace, setInPlace, src, paused, time, duration, toggle, seek,
+    info, part, setPart, hairPct, setHairPct, hairGroups, setHairGroups, clips, clip, setClip: setClipName, inPlace, setInPlace, src, paused, time, duration, toggle, seek,
     hasClips: clips.length > 0,
   };
 }
@@ -649,20 +685,33 @@ function MeshAnimationBar({ anim }: { anim: ReturnType<typeof useMeshAnimation> 
         </span>
       )}
       {hairTotal > 0 && (
-        <label className="mesh-tool mesh-hair" title={t("mesh.hairHint")}>
-          <span className="mesh-hair-text">
-            {t("mesh.hair", { pct: anim.hairPct, n: Math.min(hairSent, Math.round((hairTotal * anim.hairPct) / 100)).toLocaleString() })}
-          </span>
-          <input
-            type="range"
-            className="mesh-anim-slider"
-            min={1}
-            max={hairMaxPct}
-            step={1}
-            value={Math.min(anim.hairPct, hairMaxPct)}
-            onChange={(e) => anim.setHairPct(Number(e.target.value))}
-          />
-        </label>
+        <>
+          <label className="mesh-tool mesh-hair" title={t("mesh.hairHint")}>
+            <span className="mesh-hair-text">
+              {t("mesh.hair", { pct: anim.hairPct, n: Math.min(hairSent, Math.round((hairTotal * anim.hairPct) / 100)).toLocaleString() })}
+            </span>
+            <input
+              type="range"
+              className="mesh-anim-slider"
+              min={1}
+              max={hairMaxPct}
+              step={1}
+              value={Math.min(anim.hairPct, hairMaxPct)}
+              onChange={(e) => anim.setHairPct(Number(e.target.value))}
+            />
+          </label>
+          {(grooms.length > 1 || grooms.some((p) => p.has_color)) && (
+            <button
+              type="button"
+              className={cx("mesh-tool", anim.hairGroups && "active")}
+              aria-pressed={anim.hairGroups}
+              title={t("mesh.hairGroupsHint")}
+              onClick={() => anim.setHairGroups((v) => !v)}
+            >
+              {t("mesh.hairGroups")}
+            </button>
+          )}
+        </>
       )}
       {info.has_mesh === false && (info.bones ?? 0) > 0 && <span className="mesh-viewer-stats">{t("mesh.skeletonOnly")}</span>}
       {anim.hasClips && (
@@ -835,6 +884,14 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
     applyHairRange(model, anim.hairPct);
     viewer.jumpCameraToGoal();
   }, [loaded, anim.hairPct, anim.info, anim.part]);
+
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    const model = viewer ? threeSceneOf(viewer) : null;
+    if (!loaded || !viewer || !model || !anim.info?.parts?.some((p) => p.kind === "curves")) return;
+    applyHairColorMode(model, anim.hairGroups);
+    viewer.jumpCameraToGoal();
+  }, [loaded, anim.hairGroups, anim.info, anim.part]);
 
   // Which of the file's meshes is shown.
   useEffect(() => {

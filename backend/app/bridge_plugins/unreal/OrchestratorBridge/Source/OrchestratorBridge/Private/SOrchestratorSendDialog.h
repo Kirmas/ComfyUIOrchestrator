@@ -5,14 +5,18 @@
 #include "Widgets/SCompoundWidget.h"
 
 class FOrchestratorConnection;
+class ITableRow;
+class SEditableTextBox;
+class STableViewBase;
 class STextComboBox;
 class SWindow;
+template <typename ItemType>
+class STreeView;
 
 /**
- * "Send to Orchestrator": pick a project and one of its graphs, choose whether
- * to also place the asset as a cell (a new row at the bottom of that graph),
- * and send. Meshes/animations go as FBX, textures as PNG; each lands in the
- * project's library (server: POST /api/bridge/device/upload).
+ * "Send to Orchestrator": pick a project and one of its graphs (hierarchical tree
+ * with filter and persisted last selection), choose whether to also place the asset
+ * as a cell (a new row at the bottom of that graph), and send.
  */
 class SOrchestratorSendDialog : public SCompoundWidget
 {
@@ -28,20 +32,35 @@ public:
 	static void Open(const TArray<FAssetData>& Assets, TSharedPtr<FOrchestratorConnection> Connection);
 
 private:
-	struct FGraph
+	struct FGraphNode
 	{
-		FString Id;  // empty = the project's main grid
+		FString Id;        // empty = Main
+		FString ParentId;  // empty = Main (or direct child of Main when Depth == 1)
 		FString Name;
+		FString Path;
+		int32 Depth = 0;
+		TArray<TSharedPtr<FGraphNode>> Children;
+		TWeakPtr<FGraphNode> Parent;
 	};
 	struct FProject
 	{
 		FString Id;
 		FString Name;
-		TArray<FGraph> Graphs;
+		TArray<TSharedPtr<FGraphNode>> AllNodes;
+		TSharedPtr<FGraphNode> Root;
 	};
 
 	void LoadTargets();
 	void OnProjectChanged(TSharedPtr<FString> Item, ESelectInfo::Type);
+	void OnFilterChanged(const FText& NewText);
+	void RebuildVisibleTree(const FString& DesiredGraphId);
+	void SaveSelection(const FString& ProjectId, const FString& GraphId) const;
+	FString TargetPathText() const;
+
+	TSharedRef<ITableRow> OnGenerateGraphRow(TSharedPtr<FGraphNode> Item, const TSharedRef<STableViewBase>& OwnerTable);
+	void OnGetGraphChildren(TSharedPtr<FGraphNode> Item, TArray<TSharedPtr<FGraphNode>>& OutChildren);
+	void OnGraphSelectionChanged(TSharedPtr<FGraphNode> Item, ESelectInfo::Type SelectInfo);
+
 	FReply OnSend();
 	FReply OnCancel();
 	void SendNext();
@@ -54,9 +73,16 @@ private:
 
 	TArray<FProject> Projects;
 	TArray<TSharedPtr<FString>> ProjectOptions;
-	TArray<TSharedPtr<FString>> GraphOptions;
 	TSharedPtr<STextComboBox> ProjectCombo;
-	TSharedPtr<STextComboBox> GraphCombo;
+	TSharedPtr<SEditableTextBox> FilterBox;
+	TSharedPtr<STreeView<TSharedPtr<FGraphNode>>> GraphTree;
+
+	TArray<TSharedPtr<FGraphNode>> VisibleRoots;
+	TSharedPtr<FGraphNode> SelectedGraph;
+	FString ActiveProjectId;
+	FString FilterText;
+	bool bRestoringSelection = false;
+
 	bool bPlace = true;
 	bool bSourceGeometry = true;
 	bool bBusy = false;

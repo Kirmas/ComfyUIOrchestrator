@@ -41,6 +41,11 @@ def write_glb(primitives: list[dict]) -> bytes:
             accessors.append({"bufferView": add(np.ascontiguousarray(prim["normals"], dtype="<f4").tobytes(), 34962),
                               "componentType": 5126, "count": len(pos), "type": "VEC3"})
             attributes["NORMAL"] = len(accessors) - 1
+        if prim.get("colors") is not None:
+            col = np.ascontiguousarray(prim["colors"], dtype="<f4").reshape(-1, 3)
+            accessors.append({"bufferView": add(col.tobytes(), 34962),
+                              "componentType": 5126, "count": len(col), "type": "VEC3"})
+            attributes["COLOR_0"] = len(accessors) - 1
         entry: dict = {"attributes": attributes, "mode": prim["mode"]}
         if prim.get("indices") is not None:
             idx = np.ascontiguousarray(prim["indices"], dtype="<u4").reshape(-1)

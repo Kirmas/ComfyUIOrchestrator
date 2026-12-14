@@ -18,14 +18,21 @@ from app.config import get_settings
 from app.core import glb_stats
 from app.core.abc_convert import ABC_MIME, abc_to_glb
 from app.core.fbx_convert import FBX_MIME, fbx_to_glb
+from app.core.groom_convert import GROOM_MIME, groom_to_glb, groom_to_ue_abc
 from app.core.stl_convert import STL_MIME, stl_to_glb
 
 # mime -> the short format name shown on a card. Anything not listed is "glb".
-MESH_FORMAT_BY_MIME = {"model/gltf-binary": "glb", STL_MIME: "stl", FBX_MIME: "fbx", ABC_MIME: "abc"}
+MESH_FORMAT_BY_MIME = {
+    "model/gltf-binary": "glb",
+    STL_MIME: "stl",
+    FBX_MIME: "fbx",
+    ABC_MIME: "abc",
+    GROOM_MIME: "groom",
+}
 
 # Formats a background Blender converts (slow, one at a time): they also leave an
 # info file next to the GLB, and are built ahead of time by warm().
-_BLENDER_CONVERTERS = {FBX_MIME: fbx_to_glb, ABC_MIME: abc_to_glb}
+_BLENDER_CONVERTERS = {FBX_MIME: fbx_to_glb, ABC_MIME: abc_to_glb, GROOM_MIME: groom_to_glb}
 
 
 def converts_via_blender(mime: str) -> bool:
@@ -48,7 +55,7 @@ async def projection_mesh_bytes(asset) -> bytes:
 # `?v=` of the view URL (core/storage.build_view_url). The URL has to change because
 # the file is served `immutable` -- a browser never asks again, so a better GLB under
 # the same URL is never seen (the colourless Alembic grooms, 2026-11-22).
-VIEW_VERSION = 6
+VIEW_VERSION = 9
 
 _locks: dict[str, asyncio.Lock] = {}
 
@@ -98,6 +105,20 @@ async def mesh_view_path(key: str, read_original: Callable[[], bytes], mime: str
         if not path.is_file():
             await asyncio.to_thread(lambda: _convert(key, read_original(), mime, in_place))
         _locks.pop(key, None)
+    return path
+
+
+async def groom_ue_abc_path(key: str, read_original: Callable[[], bytes]) -> Path:
+    """Cached Unreal Groom `.abc` conversion of a GroomLab `.groom` asset."""
+    path = _cache_path(key, ".ue.abc")
+    if path.is_file():
+        return path
+    lock = _locks.setdefault(f"{key}#ue-abc", asyncio.Lock())
+    async with lock:
+        if not path.is_file():
+            abc_bytes = await asyncio.to_thread(lambda: groom_to_ue_abc(read_original()))
+            _write(path, abc_bytes)
+        _locks.pop(f"{key}#ue-abc", None)
     return path
 
 

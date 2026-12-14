@@ -20,7 +20,7 @@
 #include "WebSocketsModule.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
-static const TCHAR* BridgeVersion = TEXT("1.0.0");
+static const TCHAR* BridgeVersion = TEXT("1.4.1");
 
 FOrchestratorConnection::~FOrchestratorConnection()
 {

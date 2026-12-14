@@ -97,6 +97,10 @@ def import_file(path):
     elif ext == ".abc":
         # A cache: meshes (with a sequence-cache modifier), hair/fur as CURVES objects.
         bpy.ops.wm.alembic_import(filepath=path, as_background_job=False, set_frame_range=True)
+    elif ext == ".groom":
+        from bl_ext.system.groomlab import groom as _gl_groom
+        for _i in range(len(_gl_groom.groom_file_names(path))):
+            _gl_groom.load_groom(bpy.context, path, scalp=None, index=_i)
     else:
         raise ValueError(f"don't know how to import {ext!r}")
     return [o.name for o in bpy.context.scene.objects if o.name not in before]

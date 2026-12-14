@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 7,
-	"VersionName": "1.2.4",
+	"Version": 10,
+	"VersionName": "1.4.1",
 	"FriendlyName": "ComfyUI Orchestrator Bridge",
 	"Description": "Send assets between ComfyUI Orchestrator and the Unreal Editor (two-way).",
 	"Category": "Editor",
@@ -20,6 +20,10 @@
 	"Plugins": [
 		{
 			"Name": "GLTFExporter",
+			"Enabled": true
+		},
+		{
+			"Name": "HairStrands",
 			"Enabled": true
 		}
 	]

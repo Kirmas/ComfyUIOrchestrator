@@ -31,12 +31,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes.assets import get_asset_file, resolve_download_name, to_asset_read, upload_name
 from app.api.routes.boards import create_library_asset
+from app.core import asset_response
+from app.core.abc_convert import ABC_MIME
 from app.core.auth import _extract_token
 from app.core.bridge import APPS, DEVICE_KEY_LIFETIME, BridgeError, PairingError, hash_key, hub, new_device_key, pairing
 from app.core.glb_dedup import deduplicate_glb_vertices
 from app.core.glb_patch import add_material_textures
 from app.core.grid_scope import scope_start_kind
+from app.core.groom_convert import GROOM_MIME
+from app.core.mesh_view import groom_ue_abc_path
 from app.core.storage import get_storage
+from app.core.ue_groom_abc import is_ue_groom_binary, ue_groom_to_abc
 from app.db.base import async_session_maker, get_db
 from app.core.upload_type import resolve_upload
 from app.db.models import Asset, BridgeDevice, Dashboard, Node, NodeKind, NodeStatus, Project, Track
@@ -201,11 +206,24 @@ async def device_me(device: BridgeDevice = Depends(_device)):
 
 
 @router.get("/device/assets/{asset_id}/file")
-async def device_asset_file(asset_id: uuid.UUID, request: Request, device: BridgeDevice = Depends(_device),
-                            db: AsyncSession = Depends(get_db)):
+async def device_asset_file(asset_id: uuid.UUID, request: Request, format: str | None = None,
+                            device: BridgeDevice = Depends(_device), db: AsyncSession = Depends(get_db)):
     """Only what was sent to this device -- a device key is not a key to the library."""
     if str(asset_id) not in hub.offered.get(str(device.id), set()):
         raise HTTPException(403, "this asset was not sent to this device")
+    if format == "abc":
+        asset = await db.get(Asset, asset_id)
+        if asset is None:
+            raise HTTPException(404, "Asset not found")
+        if asset.mime_type == GROOM_MIME:
+            storage = get_storage()
+            try:
+                abc_path = await groom_ue_abc_path(asset.storage_key, lambda: storage.get_object(asset.storage_key))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return asset_response.stream_payload(
+                request, abc_path, 0, ABC_MIME, asset_response.payload_etag(asset.storage_key + "#ue-abc")
+            )
     return await get_asset_file(request, asset_id, db)
 
 
@@ -245,15 +263,30 @@ async def send_to_app(payload: BridgeSend, db: AsyncSession = Depends(get_db)):
     project = await _asset_project(db, asset)
     filename = await resolve_download_name(db, asset)
     stem, _, ext = filename.rpartition(".")
+    fmt = ext.lower() if stem else ""
+    kind = getattr(asset.kind, "value", asset.kind)
+    mime_type = asset.mime_type
+    size = max(0, path.stat().st_size - storage.payload_offset(asset.storage_key))
+    url = f"/api/bridge/device/assets/{asset.id}/file"
+    if client.app == "unreal" and asset.mime_type == GROOM_MIME:
+        try:
+            abc_path = await groom_ue_abc_path(asset.storage_key, lambda: storage.get_object(asset.storage_key))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        filename = f"{stem or filename}.abc"
+        fmt = "abc"
+        mime_type = ABC_MIME
+        size = abc_path.stat().st_size
+        url = f"{url}?format=abc"
     item = {
         "id": str(asset.id),
         "name": stem or filename,
         "filename": filename,
-        "format": ext.lower() if stem else "",
-        "kind": getattr(asset.kind, "value", asset.kind),
-        "mime_type": asset.mime_type,
-        "size": max(0, path.stat().st_size - storage.payload_offset(asset.storage_key)),
-        "url": f"/api/bridge/device/assets/{asset.id}/file",
+        "format": fmt,
+        "kind": kind,
+        "mime_type": mime_type,
+        "size": size,
+        "url": url,
         "project_id": str(project.id) if project else None,
         "project_name": project.name if project else None,
     }
@@ -266,19 +299,84 @@ async def send_to_app(payload: BridgeSend, db: AsyncSession = Depends(get_db)):
 
 @router.get("/device/targets")
 async def list_targets(_: BridgeDevice = Depends(_device), db: AsyncSession = Depends(get_db)):
-    """Every project with its graphs: the main grid (id null) first, then the
-    sub-dashboards. An unnamed sub-dashboard is shown by a short id -- there is
-    nothing better to call it (a pointer cell has no name of its own)."""
+    """Every project with its graphs as a pre-order DFS tree: the main grid (id null,
+    depth 0) first, followed by sub-dashboards ordered under their owning parent scope."""
     projects = (await db.execute(select(Project).order_by(Project.name))).scalars().all()
     dashboards = (await db.execute(select(Dashboard))).scalars().all()
+    owner_rows = (
+        await db.execute(
+            select(Dashboard.id, Track.dashboard_id)
+            .join(Node, Dashboard.owner_node_id == Node.id)
+            .join(Track, Node.track_id == Track.id)
+        )
+    ).all()
+    parent_by_dash: dict[uuid.UUID, uuid.UUID | None] = {dash_id: parent_id for dash_id, parent_id in owner_rows}
+
     by_project: dict[uuid.UUID, list[Dashboard]] = {}
     for d in dashboards:
         by_project.setdefault(d.project_id, []).append(d)
+
     out = []
     for p in projects:
-        subs = sorted(by_project.get(p.id, []), key=lambda d: ((d.name or "").strip() == "", (d.name or "").lower()))
-        graphs = [{"id": None, "name": "Main"}]
-        graphs += [{"id": str(d.id), "name": (d.name or "").strip() or f"Sub-dashboard {str(d.id)[:8]}"} for d in subs]
+        ds = by_project.get(p.id, [])
+        valid_ids = {d.id for d in ds}
+        children_by_parent: dict[uuid.UUID | None, list[Dashboard]] = {}
+        for d in ds:
+            pid = parent_by_dash.get(d.id)
+            if pid not in valid_ids or pid == d.id:
+                pid = None
+            children_by_parent.setdefault(pid, []).append(d)
+        for sibs in children_by_parent.values():
+            sibs.sort(key=lambda d: ((d.name or "").strip() == "", (d.name or "").lower(), str(d.id)))
+
+        graphs = [
+            {
+                "id": None,
+                "name": "Main",
+                "parent_id": None,
+                "depth": 0,
+                "path": "Main",
+                "has_children": bool(children_by_parent.get(None)),
+            }
+        ]
+        visited: set[uuid.UUID] = set()
+
+        def walk(parent_id: uuid.UUID | None, depth: int, parent_path: str) -> None:
+            for d in children_by_parent.get(parent_id, []):
+                if d.id in visited:
+                    continue
+                visited.add(d.id)
+                label = (d.name or "").strip() or f"Sub-dashboard {str(d.id)[:8]}"
+                path = label if depth == 1 else f"{parent_path} / {label}"
+                kids = [c for c in children_by_parent.get(d.id, []) if c.id not in visited]
+                graphs.append(
+                    {
+                        "id": str(d.id),
+                        "name": label,
+                        "parent_id": str(parent_id) if parent_id is not None else None,
+                        "depth": depth,
+                        "path": path,
+                        "has_children": bool(kids),
+                    }
+                )
+                walk(d.id, depth + 1, path)
+
+        walk(None, 1, "Main")
+        for d in sorted(ds, key=lambda x: ((x.name or "").strip() == "", (x.name or "").lower(), str(x.id))):
+            if d.id not in visited:
+                visited.add(d.id)
+                label = (d.name or "").strip() or f"Sub-dashboard {str(d.id)[:8]}"
+                graphs.append(
+                    {
+                        "id": str(d.id),
+                        "name": label,
+                        "parent_id": None,
+                        "depth": 1,
+                        "path": label,
+                        "has_children": False,
+                    }
+                )
+
         out.append({"id": str(p.id), "name": p.name, "graphs": graphs})
     return out
 
@@ -339,6 +437,17 @@ async def upload_from_app(
     if groom:
         meta["groom"] = True  # an Unreal Groom .abc (Groom Exporter add-on), not just a hair cache
     data = await file.read()
+    filename = file.filename
+    content_type = file.content_type
+    if is_ue_groom_binary(data):
+        try:
+            data = await asyncio.to_thread(ue_groom_to_abc, data)
+        except ValueError as exc:
+            raise HTTPException(422, f"Could not convert Unreal groom to Alembic: {exc}") from exc
+        stem = upload_name(filename) or "groom"
+        filename = f"{stem}.abc"
+        content_type = ABC_MIME
+        meta["groom"] = True
     if material_fixups:
         # Textures the exporter couldn't bake (Unreal's glTF exporter + a Substrate material =
         # black), sent as tex_* parts and written into the GLB's materials (core/glb_patch.py).
@@ -360,18 +469,18 @@ async def upload_from_app(
         except Exception as exc:
             log.warning("bridge: glb vertex dedup failed, keeping original: %s", exc)
     if not place:
-        asset = await create_library_asset(db, project_id, data, file.content_type, file.filename, meta)
+        asset = await create_library_asset(db, project_id, data, content_type, filename, meta)
         placed = None
     else:
         # The cell OWNS the file (an asset.single, like an upload made in the cell itself), not a
         # reference to a library asset: node_id and project_id are alternatives, never both.
         placed = await _new_row_cell(project_id, dash_id, db)
         try:
-            mime_type, kind = resolve_upload(data, file.content_type)
+            mime_type, kind = resolve_upload(data, content_type)
             key = await get_storage().put_object(data, mime_type, prefix="uploads", kind=kind)
             node = await db.get(Node, uuid.UUID(placed["node_id"]))
             asset = Asset(node_id=node.id, storage_key=key, mime_type=mime_type, kind=kind, selected=True,
-                          meta=meta, name=upload_name(file.filename))
+                          meta=meta, name=upload_name(filename))
             db.add(asset)
             node.status = NodeStatus.done
             await db.commit()

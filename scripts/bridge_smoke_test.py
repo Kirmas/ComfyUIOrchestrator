@@ -116,7 +116,7 @@ async def main():
 
                 targets = (await anon.get("/api/bridge/device/targets", headers=D)).json()
                 mine = next(t for t in targets if t["id"] == pid)
-                assert mine["graphs"][0] == {"id": None, "name": "Main"}, mine
+                assert mine["graphs"][0]["id"] is None and mine["graphs"][0]["name"] == "Main" and mine["graphs"][0]["depth"] == 0, mine
 
                 r = await anon.post("/api/bridge/device/upload", headers=D,
                                     files={"file": ("Cube.png", tiny_png(), "image/png")},

@@ -69,7 +69,7 @@ private:
 			InSection.AddMenuEntry(
 				"SendToOrchestrator",
 				LOCTEXT("SendLabel", "Send to Orchestrator..."),
-				LOCTEXT("SendTooltip", "Put the selected meshes/animations (FBX) or textures (PNG) into a project's library, optionally as a cell in one of its graphs"),
+				LOCTEXT("SendTooltip", "Put the selected meshes (GLB/FBX), grooms (Alembic), animations (FBX) or textures (PNG) into a project's library, optionally as a cell in one of its graphs"),
 				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Upload"),
 				FUIAction(FExecuteAction::CreateLambda([Selected, Conn]()
 				{
