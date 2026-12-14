@@ -43,6 +43,7 @@ export type ModelViewerElement = HTMLElement & {
   /** Snaps the camera to its goal and redraws. */
   jumpCameraToGoal(): void;
   model?: Object3D;
+  availableAnimations?: string[];
   /** Animation playback: seconds into the current clip, and its length. */
   currentTime: number;
   readonly duration: number;
@@ -97,9 +98,9 @@ function stillKey(asset: Asset, front: number[] | null): string {
   // `v=` of its view URL (an Alembic groom's also on how many strands are drawn).
   const converted = asset.mesh_format && asset.mesh_format !== "glb";
   const version = /[?&]v=(\d+)/.exec(asset.view_url ?? "")?.[1] ?? "0";
-  // #sw2 invalidates GLB stills cached before fixSkinWeights + broken eye-shell hiding.
+  // #sw3 invalidates GLB stills cached before CPU morph detaching / phone fix.
   const base = !converted
-    ? `${asset.id}#sw2`
+    ? `${asset.id}#sw3`
     : asset.mesh_format === "abc"
       ? `${asset.id}#abc-h${HAIR_DEFAULT_PCT}-v${version}`
       : `${asset.id}#y-up3-v${version}`;
@@ -340,6 +341,13 @@ function threeSceneOf(viewer: ModelViewerElement): Object3D | null {
   return scene?.model ?? null;
 }
 
+function queueViewerRender(viewer: ModelViewerElement): void {
+  const key = Object.getOwnPropertySymbols(viewer).find((s) => s.description === "scene");
+  const scene = key ? (viewer as unknown as Record<symbol, { queueRender?: () => void } | undefined>)[key] : undefined;
+  if (scene?.queueRender) scene.queueRender();
+  else viewer.jumpCameraToGoal();
+}
+
 type SkinWeightAttr = {
   itemSize: number;
   count: number;
@@ -431,17 +439,39 @@ function hideBrokenUnlitOverlays(model: Object3D): boolean {
   return changed;
 }
 
-/** Applies runtime viewer workarounds for loaded glTF models. */
-function fixLoadedModel(model: Object3D): boolean {
-  const fixedWeights = fixSkinWeights(model);
-  const hidOverlays = hideBrokenUnlitOverlays(model);
-  return fixedWeights || hidOverlays;
+/** Strips heavy GPU morphAttributes (avoiding huge WebGL2 TEXTURE_2D_ARRAY
+ * allocations that exceed mobile MAX_ARRAY_TEXTURE_LAYERS and make heads
+ * render invisible on phones). Source GLB files keep all morphs intact. */
+function stripHeavyMorphTargets(model: Object3D, hasAnimations: boolean): boolean {
+  let changed = false;
+  model.traverse((node) => {
+    const mesh = node as Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    const morphAttrs = mesh.geometry.morphAttributes;
+    const morphCount = morphAttrs?.position?.length ?? morphAttrs?.normal?.length ?? 0;
+    if (morphCount === 0) return;
+    // Keep small GPU morph sets when animated clips exist.
+    if (hasAnimations && morphCount <= 64) return;
+    mesh.geometry.morphAttributes = {};
+    mesh.morphTargetInfluences = undefined;
+    mesh.morphTargetDictionary = undefined;
+    changed = true;
+  });
+  return changed;
 }
 
-/** Upgrades integer skinWeight attributes and hides broken unlit overlays on a loaded <model-viewer> scene. */
+/** Applies runtime viewer workarounds for loaded glTF models. */
+function fixLoadedModel(model: Object3D, opts?: { hasAnimations?: boolean }): boolean {
+  const fixedWeights = fixSkinWeights(model);
+  const hidOverlays = hideBrokenUnlitOverlays(model);
+  const strippedMorphs = stripHeavyMorphTargets(model, Boolean(opts?.hasAnimations));
+  return fixedWeights || hidOverlays || strippedMorphs;
+}
+
+/** Upgrades integer skinWeight attributes, hides broken unlit overlays, and strips heavy GPU morphs on a loaded <model-viewer> scene. */
 export function fixViewerModel(viewer: ModelViewerElement): boolean {
   const model = threeSceneOf(viewer);
-  return model ? fixLoadedModel(model) : false;
+  return model ? fixLoadedModel(model, { hasAnimations: Boolean(viewer.availableAnimations?.length) }) : false;
 }
 
 /** Puts each mesh's authored material back, or swaps in the normal material,
@@ -730,12 +760,13 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
     const viewer = viewerRef.current;
     if (!viewer) return;
     const onLoad = () => {
-      if (fixViewerModel(viewer)) viewer.jumpCameraToGoal();
+      if (fixViewerModel(viewer)) queueViewerRender(viewer);
       setLoaded(true);
     };
     viewer.addEventListener("load", onLoad);
+    if ((viewer as ModelViewerElement & { loaded?: boolean }).loaded) onLoad();
     return () => viewer.removeEventListener("load", onLoad);
-  }, [ready]);
+  }, [ready, anim.src]);
 
   useEffect(() => {
     const viewer = viewerRef.current;

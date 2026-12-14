@@ -337,11 +337,84 @@ def deduplicate_glb_vertices(data: bytes) -> tuple[bytes, dict[str, Any]]:
             vertices_after += new_n
             changed = True
 
+    # Losslessly pack zero-heavy morph target accessors into standard glTF 2.0
+    # sparse accessors (and drop bufferViews on all-zero targets).
+    morph_accessors_sparsified = 0
+    morph_accessors_zeroed = 0
+    for mesh in doc.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            for target in prim.get("targets", []):
+                if not isinstance(target, dict):
+                    continue
+                for acc_idx in target.values():
+                    if not isinstance(acc_idx, int) or not (0 <= acc_idx < len(accessors)):
+                        continue
+                    acc = accessors[acc_idx]
+                    if (
+                        acc_refs.get(acc_idx, 0) != 1
+                        or "bufferView" not in acc
+                        or "sparse" in acc
+                        or "extensions" in acc
+                        or acc.get("componentType") != 5126
+                        or acc.get("type") != "VEC3"
+                    ):
+                        continue
+                    n = int(acc.get("count", 0))
+                    if n <= 0:
+                        continue
+                    bv_idx = acc["bufferView"]
+                    if not (0 <= bv_idx < len(buffer_views)):
+                        continue
+                    bv = buffer_views[bv_idx]
+                    if "extensions" in bv or bv.get("byteStride") not in (None, 12):
+                        continue
+                    acc_off = acc.get("byteOffset", 0)
+                    bv_bytes = bv_payloads[bv_idx]
+                    if acc_off < 0 or acc_off + n * 12 > len(bv_bytes):
+                        continue
+
+                    arr = np.frombuffer(bv_bytes, dtype="<f4", count=n * 3, offset=acc_off).reshape(n, 3)
+                    nz_idx = np.flatnonzero(np.any(arr != 0.0, axis=1))
+                    if nz_idx.size == 0:
+                        acc.pop("bufferView", None)
+                        acc.pop("byteOffset", None)
+                        morph_accessors_zeroed += 1
+                        changed = True
+                        continue
+
+                    idx_ct = 5123 if n < 65536 else 5125
+                    idx_itemsize = 2 if idx_ct == 5123 else 4
+                    sparse_bytes = int(nz_idx.size) * (idx_itemsize + 12)
+                    if sparse_bytes >= n * 12:
+                        continue
+
+                    idx_bytes = np.ascontiguousarray(nz_idx.astype("<u2" if idx_ct == 5123 else "<u4")).tobytes()
+                    val_bytes = np.ascontiguousarray(arr[nz_idx]).tobytes()
+                    # glTF 2.0 forbids "target" on sparse bufferViews.
+                    idx_bv_idx = len(buffer_views)
+                    buffer_views.append({"buffer": 0, "byteOffset": 0, "byteLength": len(idx_bytes)})
+                    bv_payloads.append(idx_bytes)
+                    val_bv_idx = len(buffer_views)
+                    buffer_views.append({"buffer": 0, "byteOffset": 0, "byteLength": len(val_bytes)})
+                    bv_payloads.append(val_bytes)
+
+                    acc.pop("bufferView", None)
+                    acc.pop("byteOffset", None)
+                    acc["sparse"] = {
+                        "count": int(nz_idx.size),
+                        "indices": {"bufferView": idx_bv_idx, "componentType": idx_ct},
+                        "values": {"bufferView": val_bv_idx},
+                    }
+                    morph_accessors_sparsified += 1
+                    changed = True
+
     if not changed:
         return data, {
             "changed": False,
             "vertices_before": vertices_before,
             "vertices_after": vertices_after,
+            "morph_accessors_sparsified": 0,
+            "morph_accessors_zeroed": 0,
         }
 
     # Drop orphaned bufferViews and pack the binary chunk cleanly with 4-byte alignment.
@@ -369,6 +442,8 @@ def deduplicate_glb_vertices(data: bytes) -> tuple[bytes, dict[str, Any]]:
         "changed": True,
         "vertices_before": vertices_before,
         "vertices_after": vertices_after,
+        "morph_accessors_sparsified": morph_accessors_sparsified,
+        "morph_accessors_zeroed": morph_accessors_zeroed,
         "bytes_before": len(data),
         "bytes_after": len(out_bytes),
     }

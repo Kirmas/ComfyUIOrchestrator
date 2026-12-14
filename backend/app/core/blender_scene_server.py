@@ -464,6 +464,11 @@ def info():
             entry.update(vertices=len(o.data.vertices), faces=len(o.data.polygons),
                          materials=[m.name for m in o.data.materials if m], vertex_groups=len(o.vertex_groups),
                          modifiers=[f"{m.name}:{m.type}" for m in o.modifiers])
+            sk = o.data.shape_keys
+            if sk and len(sk.key_blocks) > 1:
+                keys = [kb.name for kb in sk.key_blocks[1:]]
+                entry["shape_key_count"] = len(keys)
+                entry["shape_keys"] = keys[:30]
         elif o.type == "ARMATURE":
             bones = [b.name for b in o.data.bones]
             entry.update(bone_count=len(bones), bones=bones)
