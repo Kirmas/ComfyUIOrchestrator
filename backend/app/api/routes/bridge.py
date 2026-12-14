@@ -33,6 +33,7 @@ from app.api.routes.assets import get_asset_file, resolve_download_name, to_asse
 from app.api.routes.boards import create_library_asset
 from app.core.auth import _extract_token
 from app.core.bridge import APPS, DEVICE_KEY_LIFETIME, BridgeError, PairingError, hash_key, hub, new_device_key, pairing
+from app.core.glb_dedup import deduplicate_glb_vertices
 from app.core.glb_patch import add_material_textures
 from app.core.grid_scope import scope_start_kind
 from app.core.storage import get_storage
@@ -348,6 +349,16 @@ async def upload_from_app(
         except (ValueError, KeyError) as exc:
             changed = [f"failed: {exc}"]
         meta["bridge_textures"] = changed
+    if data[:4] == b"glTF":
+        try:
+            data, dedup_info = await asyncio.to_thread(deduplicate_glb_vertices, data)
+            if dedup_info.get("changed"):
+                meta["bridge_dedup"] = {
+                    "vertices_before": dedup_info["vertices_before"],
+                    "vertices_after": dedup_info["vertices_after"],
+                }
+        except Exception as exc:
+            log.warning("bridge: glb vertex dedup failed, keeping original: %s", exc)
     if not place:
         asset = await create_library_asset(db, project_id, data, file.content_type, file.filename, meta)
         placed = None

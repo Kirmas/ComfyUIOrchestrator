@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -7,10 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core import storage_gc, storage_migration
 from app.core import asset_prefix, asset_response
-from app.core.storage import build_asset_url
+from app.core.glb_dedup import deduplicate_glb_vertices
+from app.core.storage import build_asset_url, get_storage
 from app.api.routes.assets import to_asset_read
 from app.db.base import get_db
-from app.db.models import Asset, Project
+from app.db.models import Asset, AssetKind, Project
 from app.schemas.schemas import AssetRead
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -134,6 +136,82 @@ async def adopt_orphan(body: dict, db: AsyncSession = Depends(get_db)):
     return read
 
 
+@router.post("/storage/dedup-meshes")
+async def dedup_meshes(body: dict | None = None, db: AsyncSession = Depends(get_db)):
+    """Deduplicate exact byte-identical vertices across existing GLB assets."""
+    dry_run = bool(body.get("dry_run", True)) if body else True
+    storage = get_storage()
+    rows = (
+        await db.execute(
+            select(Asset).where(Asset.mime_type == "model/gltf-binary").order_by(Asset.created_at.asc())
+        )
+    ).scalars().all()
+
+    items: list[dict] = []
+    skipped = 0
+    errors: list[dict] = []
+    total_v_before = 0
+    total_v_after = 0
+    total_b_before = 0
+    total_b_after = 0
+
+    for asset in rows:
+        try:
+            raw = await asyncio.to_thread(storage.get_object, asset.storage_key)
+        except FileNotFoundError as exc:
+            errors.append({"id": str(asset.id), "name": asset.name, "error": str(exc)})
+            continue
+        new_data, info = await asyncio.to_thread(deduplicate_glb_vertices, raw)
+        if not info.get("changed"):
+            skipped += 1
+            continue
+
+        vb = int(info["vertices_before"])
+        va = int(info["vertices_after"])
+        bb = len(raw)
+        ba = len(new_data)
+        total_v_before += vb
+        total_v_after += va
+        total_b_before += bb
+        total_b_after += ba
+        items.append(
+            {
+                "id": str(asset.id),
+                "name": asset.name,
+                "vertices_before": vb,
+                "vertices_after": va,
+                "bytes_before": bb,
+                "bytes_after": ba,
+            }
+        )
+
+        if not dry_run:
+            old_key = asset.storage_key
+            prefix = old_key.rsplit("/", 1)[0] if "/" in old_key else "uploads"
+            new_key = await storage.put_object(new_data, asset.mime_type, prefix=prefix, kind=AssetKind.mesh)
+            asset.storage_key = new_key
+            asset.meta = {**(asset.meta or {}), "dedup": {"vertices_before": vb, "vertices_after": va}}
+            await db.commit()
+            still_used = (
+                await db.execute(select(func.count()).select_from(Asset).where(Asset.storage_key == old_key))
+            ).scalar_one()
+            if still_used == 0:
+                await asyncio.to_thread(storage.delete_object, old_key)
+
+    return {
+        "dry_run": dry_run,
+        "scanned": len(rows),
+        "changed": len(items),
+        "skipped": skipped,
+        "errors": errors,
+        "total_vertices_before": total_v_before,
+        "total_vertices_after": total_v_after,
+        "total_bytes_before": total_b_before,
+        "total_bytes_after": total_b_after,
+        "items": items,
+    }
+
+
 @router.get("/unowned-assets")
 async def get_unowned_assets(db: AsyncSession = Depends(get_db)):
     return await storage_gc.scan_unowned_assets(db)
@@ -165,3 +243,79 @@ async def adopt_unowned_asset(body: dict, db: AsyncSession = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
     read = to_asset_read(asset)
     return read
+
+
+@router.post("/storage/dedup-meshes")
+async def dedup_meshes(body: dict | None = None, db: AsyncSession = Depends(get_db)):
+    """Deduplicate exact byte-identical vertices across existing GLB assets."""
+    dry_run = bool(body.get("dry_run", True)) if body else True
+    storage = get_storage()
+    rows = (
+        await db.execute(
+            select(Asset).where(Asset.mime_type == "model/gltf-binary").order_by(Asset.created_at.asc())
+        )
+    ).scalars().all()
+
+    items: list[dict] = []
+    skipped = 0
+    errors: list[dict] = []
+    total_v_before = 0
+    total_v_after = 0
+    total_b_before = 0
+    total_b_after = 0
+
+    for asset in rows:
+        try:
+            raw = await asyncio.to_thread(storage.get_object, asset.storage_key)
+        except FileNotFoundError as exc:
+            errors.append({"id": str(asset.id), "name": asset.name, "error": str(exc)})
+            continue
+        new_data, info = await asyncio.to_thread(deduplicate_glb_vertices, raw)
+        if not info.get("changed"):
+            skipped += 1
+            continue
+
+        vb = int(info["vertices_before"])
+        va = int(info["vertices_after"])
+        bb = len(raw)
+        ba = len(new_data)
+        total_v_before += vb
+        total_v_after += va
+        total_b_before += bb
+        total_b_after += ba
+        items.append(
+            {
+                "id": str(asset.id),
+                "name": asset.name,
+                "vertices_before": vb,
+                "vertices_after": va,
+                "bytes_before": bb,
+                "bytes_after": ba,
+            }
+        )
+
+        if not dry_run:
+            old_key = asset.storage_key
+            prefix = old_key.rsplit("/", 1)[0] if "/" in old_key else "uploads"
+            new_key = await storage.put_object(new_data, asset.mime_type, prefix=prefix, kind=AssetKind.mesh)
+            asset.storage_key = new_key
+            asset.meta = {**(asset.meta or {}), "dedup": {"vertices_before": vb, "vertices_after": va}}
+            await db.commit()
+            still_used = (
+                await db.execute(select(func.count()).select_from(Asset).where(Asset.storage_key == old_key))
+            ).scalar_one()
+            if still_used == 0:
+                await asyncio.to_thread(storage.delete_object, old_key)
+
+    return {
+        "dry_run": dry_run,
+        "scanned": len(rows),
+        "changed": len(items),
+        "skipped": skipped,
+        "errors": errors,
+        "total_vertices_before": total_v_before,
+        "total_vertices_after": total_v_after,
+        "total_bytes_before": total_b_before,
+        "total_bytes_after": total_b_after,
+        "items": items,
+    }
