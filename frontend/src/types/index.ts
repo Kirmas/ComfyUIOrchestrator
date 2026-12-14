@@ -78,7 +78,7 @@ export interface ParamField {
     when: boolean;
     default: boolean;
     max: number;
-    by?: Record<string, { max: number; toggleMax?: number }>;
+    by?: Record<string, { min?: number; max: number; toggleMax?: number }>;
   };
   when?: { field: string; values: string[] };
   options?: string[];

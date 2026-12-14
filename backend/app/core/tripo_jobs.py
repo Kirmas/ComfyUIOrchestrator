@@ -28,7 +28,8 @@ FIXED = {**dict.fromkeys(FETCH, 0), "complete_model": 0, "import_model": 0, "cop
          "split_image": 0, "upscale_image": 10, "uv_unwrap": 20, "generate_pbr": 5, "segment_model": 40,
          "smart_low_poly_model": 30, "rig_model": 20, "retarget_model": 10}
 WRITES = {*IMAGE, *MODELING, *FIXED, "complete_model", "remesh_model", "text_to_motion", "texture_model", "texture_upscale"}
-ACTIVE = ("queued", "submitting", "polling")
+ACTIVE = ("queued", "submitting", "polling", "exporting")
+TERMINAL_FAILURE = {"error", "fail", "failed", "failure", "cancel", "cancelled", "canceled", "expire", "expired", "rejected"}
 # Deployment runs a single uvicorn service. Serialize admission and deduplicate concurrent retries.
 admission_lock = asyncio.Lock()
 
@@ -108,17 +109,24 @@ def summary(job):
     return out
 
 
-async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, confirmed=False, inherited=None):
+async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, confirmed=False, inherited=None, export_format=None):
     check_chat(chat, authenticated)
     if op not in WRITES:
         raise ValueError("Unsupported asset operation")
+    if export_format not in (None, "glb", "fbx"):
+        raise ValueError("Unsupported export format")
     schema = (await verify("tripo_" + op))["schema"]
     validation = dict(args)
     for field in ("source_model_id", "model_id", "image_id"):
         if isinstance(validation.get(field), str) and validation[field].startswith("asset:"):
             validation[field] = str(uuid.UUID(validation[field][6:]))
     jsonschema.validate(validation, schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER)
-    key = str(node_id) + ":" + str(next(iter(args.values()))) if op in FETCH else args["idempotency_key"]
+    if op in FETCH:
+        key = str(node_id) + ":" + str(next(iter(args.values())))
+        if op == "get_model_asset" and export_format:
+            key += ":" + export_format
+    else:
+        key = args["idempotency_key"]
     if not key.strip() or key != key.strip():
         raise ValueError("Invalid idempotency key")
     estimate = cost(op, args)
@@ -143,6 +151,8 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
                 ).values(spent=TripoBudget.spent + estimate))).rowcount)
             if estimate == 0 or approved or reserved:
                 info = {node_metadata.KEY: inherited} if inherited else {}
+                if export_format:
+                    info["export_format"] = export_format
                 if workflow:
                     from app.worker.tasks import _claim_new_output_cell
                     from app.api.routes.nodes import _reject_if_locked
@@ -301,6 +311,8 @@ def outputs(task):
     retarget = task.get("retarget_result")
     if retarget:
         return [("clip", retarget["model_id"], retarget.get("animation_clip", ""))]
+    if task.get("exported_models"):
+        return [("exported_model", item["model_id"], item["export_id"]) for item in task["exported_models"]]
     if task.get("export_id"):
         return [("export", task["export_id"], "")]
     if task.get("motion_id"):
@@ -326,10 +338,38 @@ async def file_url(kind, rid, label, task):
             if clip.get("animation_clip") == label:
                 return clip["download_url"]
         raise ValueError("Animation download unavailable")
+    if kind == "exported_model":
+        data = await call("get_model_export", {"export_id": label})
+        return data.get("export", data)["download_url"]
     tool = "get_model_export" if kind == "export" else f"get_{kind}_asset"
     data = await call(tool, {kind + "_id": rid})
     item = data.get(kind, data)
     return item["model_url" if kind == "model" else "download_url"]
+
+
+async def export_format(db, job) -> str:
+    """Choose fbx for quad / FBX-sourced meshes and glb otherwise."""
+    explicit = (job.result or {}).get("export_format")
+    if explicit in ("fbx", "glb"):
+        return explicit
+    args = job.arguments or {}
+    if args.get("quad") is True:
+        return "fbx"
+    if job.tool in MODELING:
+        return "fbx" if args.get("quad") is None and args.get("model_version") == "Nexus-v2.0-20260801" else "glb"
+    src = args.get("source_model_id") or args.get("resource_key")
+    if isinstance(src, str) and src.startswith("asset:"):
+        asset = await db.get(Asset, uuid.UUID(src[6:]))
+        if asset and asset.mime_type == "model/fbx":
+            return "fbx"
+    return "glb"
+
+
+def export_args(model_id: str, fmt: str, key: str) -> dict:
+    args = {"source_model_id": model_id, "format": fmt, "idempotency_key": key}
+    if fmt == "fbx":
+        args.update(fbx_preset="blender", texture_packaging="embedded")
+    return args
 
 
 async def deliver(db, job, task):
@@ -338,7 +378,8 @@ async def deliver(db, job, task):
         raise ValueError("Tripo returned no downloadable result IDs")
     ids = []
     for kind, rid, label in items:
-        aid = uuid.uuid5(job.id, f"{kind}:{rid}:{label}")
+        is_exported = kind == "exported_model"
+        aid = uuid.uuid5(job.id, f"model:{rid}:" if is_exported else f"{kind}:{rid}:{label}")
         ids.append(str(aid))
         if await db.get(Asset, aid):
             continue
@@ -347,6 +388,9 @@ async def deliver(db, job, task):
             raise ValueError("Missing secure file URL")
         async with httpx.AsyncClient(timeout=180) as client:
             file = await client.get(url)
+        if file.status_code == 403:
+            async with httpx.AsyncClient(http2=True, timeout=180) as client:
+                file = await client.get(url)
         if not file.is_success or not file.content:
             raise RuntimeError("Tripo result download unavailable")
         declared = file.headers.get("content-type", "").split(";")[0]
@@ -357,10 +401,16 @@ async def deliver(db, job, task):
         if in_cell:
             prefix += f"/nodes/{node.id}"
         key = await get_storage().put_object(file.content, mime, prefix=prefix, kind=asset_kind)
+        meta = {
+            "tripo_id": rid,
+            "tripo_result_label": "" if is_exported else label,
+            "tripo_job": str(job.id),
+            "extension": Path(urlsplit(url).path).suffix,
+            **({"tripo_export_id": label} if is_exported else {}),
+            **({node_metadata.KEY: job.result[node_metadata.KEY]} if job.result.get(node_metadata.KEY) else {}),
+        }
         db.add(Asset(id=aid, node_id=node.id if in_cell else None, project_id=None if in_cell else job.project_id,
-                     storage_key=key, mime_type=mime, kind=asset_kind, selected=True,
-                     meta={"tripo_id": rid, "tripo_result_label": label, "tripo_job": str(job.id), "extension": Path(urlsplit(url).path).suffix,
-                           **({node_metadata.KEY: job.result[node_metadata.KEY]} if job.result.get(node_metadata.KEY) else {})}))
+                     storage_key=key, mime_type=mime, kind=asset_kind, selected=True, meta=meta))
         if in_cell:
             node.status = NodeStatus.done
         else:
@@ -378,8 +428,71 @@ async def deliver(db, job, task):
     job.state = "done"
 
 
+async def advance_exports(db, job):
+    models = (job.result or {}).get("pending_models", [])
+    exports = dict((job.result or {}).get("exports") or {})
+    fmt = await export_format(db, job)
+    for rid in models:
+        if exports.get(rid, {}).get("export_id"):
+            continue
+        entry = dict(exports.get(rid) or {})
+        if rid not in exports:
+            key = str(uuid.uuid5(job.id, f"export:{rid}"))
+            entry = {"key": key, "format": fmt, "state": "submitting"}
+            exports[rid] = entry
+            job.result = {**job.result, "exports": exports}
+            job.state = "exporting"
+            job.detail = "exporting"
+            await db.commit()
+            response = await call("export_model", export_args(rid, fmt, key))
+        elif entry.get("state") == "submitting":
+            response = await call("get_model_task_by_idempotency_key",
+                                  {"creation_tool": "tripo_export_model", "idempotency_key": entry["key"]})
+            if not response.get("found") or response.get("admission_unconfirmed"):
+                job.state = "uncertain"
+                job.detail = "Model export submission unconfirmed; no replacement submitted"
+                return
+        else:
+            response = await call("get_model_task", {"task_id": entry["task_id"]})
+        task = response.get("task", response)
+        entry["task_id"] = task["task_id"]
+        entry["state"] = "polling"
+        status = task.get("status", "")
+        if status == "success":
+            if not task.get("export_id"):
+                raise ValueError("Tripo export succeeded without export_id")
+            entry["export_id"] = task["export_id"]
+            entry["state"] = "done"
+            exports[rid] = entry
+            job.result = {**job.result, "exports": exports}
+            await db.commit()
+        elif status.lower() in TERMINAL_FAILURE:
+            entry["state"] = "failed"
+            exports[rid] = entry
+            job.result = {**job.result, "exports": exports}
+            job.state = "failed"
+            job.detail = f"export {status}"
+            return
+        else:
+            exports[rid] = entry
+            job.result = {**job.result, "exports": exports}
+            job.detail = f"exporting ({status})" if status else "exporting"
+            return
+    await deliver(db, job, {"exported_models": [{"model_id": rid, "export_id": exports[rid]["export_id"]} for rid in models]})
+
+
 async def advance(db, job):
+    if job.state == "exporting":
+        await advance_exports(db, job)
+        return
     if job.tool in FETCH:
+        if job.tool == "get_model_asset":
+            job.result = {**job.result, "pending_models": [job.arguments["model_id"]], "exports": {}}
+            job.state = "exporting"
+            job.detail = "exporting"
+            await db.commit()
+            await advance_exports(db, job)
+            return
         kind = FETCH[job.tool]
         value = job.arguments[kind + "_id"]
         field = kind + "_ids" if kind in ("model", "image") else kind + "_id"
@@ -412,8 +525,15 @@ async def advance(db, job):
             source = await db.get(Asset, uuid.UUID(resource[6:]))
             if source:
                 source.meta = {**(source.meta or {}), "tripo_id": task["model_ids"][0]}
+        if task.get("model_ids") and not (task.get("retarget_result") or task.get("export_id") or task.get("motion_id")):
+            job.result = {**job.result, "pending_models": list(task["model_ids"]), "exports": {}}
+            job.state = "exporting"
+            job.detail = "exporting"
+            await db.commit()
+            await advance_exports(db, job)
+            return
         await deliver(db, job, task)
-    elif status.lower() in {"error", "fail", "failed", "failure", "cancel", "cancelled", "canceled", "expire", "expired", "rejected"}:
+    elif status.lower() in TERMINAL_FAILURE:
         job.state = "failed"
 
 
@@ -502,7 +622,21 @@ async def cancel_workflow(db, node):
             return
         if job.state == "submitting":
             raise ValueError("Studio is confirming submission. Try Stop again once its task ID appears.")
-        if job.task_id:
+        if job.state == "exporting":
+            entries = list((job.result or {}).get("exports", {}).values())
+            if any(entry.get("state") == "submitting" for entry in entries):
+                raise ValueError("Studio is confirming export submission. Try Stop again once its task ID appears.")
+            active = [entry["task_id"] for entry in entries if entry.get("state") == "polling" and entry.get("task_id")]
+            if active:
+                for task_id in active:
+                    await call("cancel_model_task", {"task_id": task_id})
+                job.detail = "Cancellation requested"
+                job.next_check = 0
+            else:
+                job.state = "cancelled"
+                job.detail = "Cancelled during export"
+                await sync_workflow(db, job)
+        elif job.task_id:
             await call("cancel_model_task", {"task_id":job.task_id})
             job.detail = "Cancellation requested"
             job.next_check = 0

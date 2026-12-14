@@ -18,8 +18,9 @@ from app.db.models import TripoDelivery
 
 ACCOUNT = BASE_DIR / ".tripo-plan.json"
 UPSTREAM = "https://raw.githubusercontent.com/Tripo-Developer/Tripo-Studio-MCP/main/"
-PRICE_HASH = "f4e20c283ea53825814e93cb1866d6b3b08e124ef4c6949eac88271c5066d5b6"
-PLUGIN_VERSION = "0.1.5"
+PRICE_HASH = "0312025082f31cb7d079c14f57e3bd256be23e95abef45ebc36b1d9e92897567"
+CATALOG_HASH = "ae55bf692306f5bfba54e0389a9788a567a19e1025f5433f224c48020add8ea8"
+PLUGIN_VERSION = "0.1.15"
 monitor = {"alerts": [], "checked": None}
 
 
@@ -81,7 +82,7 @@ async def watch():
                 if load().get("access_token"):
                     names = (await verify())["tools"]
                     signature = hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
-                    if signature != "be19656a916bc5f7d18f6d237614512d459dab7d98f852e83a99b47bf4ab79d8":
+                    if signature != CATALOG_HASH:
                         alerts.append("catalog")
                 monitor.update(alerts=alerts, checked=time.time(), check_failed=False)
         except (HTTPException, httpx.HTTPError, ValueError, KeyError):

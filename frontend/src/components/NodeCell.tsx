@@ -1640,9 +1640,11 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
     const allFields = template?.param_schema.fields ?? [];
     for (const field of allFields) {
       if (field.slider && (field.slider.toggle === name || field.slider.field === name)) {
+        const nextMin = sliderMin(field, allFields, nextParams);
         const nextMax = sliderMax(field, allFields, nextParams);
         const count = Number(nextParams[field.name] ?? field.default);
-        if (count > nextMax) patch[field.name] = nextMax;
+        if (count < nextMin) patch[field.name] = nextMin;
+        else if (count > nextMax) patch[field.name] = nextMax;
       }
     }
     return updateParams(patch);
@@ -1983,7 +1985,8 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
             </>
           ) : field.slider ? (
             <PolygonSlider label={field.label ?? field.name} value={Number(node.params[field.name] ?? field.default)}
-              min={field.min!} max={sliderMax(field, template.param_schema.fields, node.params)}
+              min={sliderMin(field, template.param_schema.fields, node.params)}
+              max={sliderMax(field, template.param_schema.fields, node.params)}
               onCommit={value => updateParam(field.name, value)} />
           ) : field.type === "bool" ? (
             <input
@@ -2991,11 +2994,20 @@ function isFieldVisible(field: ParamField, fields: ParamField[], params: Record<
   return field.when.values.includes(val);
 }
 
-function sliderMax(field: ParamField, fields: ParamField[], params: Record<string, unknown>): number {
+function sliderLimits(field: ParamField, fields: ParamField[], params: Record<string, unknown>) {
   const s = field.slider!;
   const controller = s.field ? fields.find((f) => f.name === s.field) : undefined;
   const key = s.field ? String(params[s.field] ?? controller?.default ?? "") : "";
-  const limits = key ? s.by?.[key] : undefined;
+  return key ? s.by?.[key] : undefined;
+}
+
+function sliderMin(field: ParamField, fields: ParamField[], params: Record<string, unknown>): number {
+  return sliderLimits(field, fields, params)?.min ?? field.min!;
+}
+
+function sliderMax(field: ParamField, fields: ParamField[], params: Record<string, unknown>): number {
+  const s = field.slider!;
+  const limits = sliderLimits(field, fields, params);
   const toggled = (params[s.toggle] ?? s.default) === s.when;
   if (limits) return toggled ? (limits.toggleMax ?? limits.max) : limits.max;
   return toggled ? s.max : field.max!;

@@ -78,22 +78,37 @@ class TestDelivery(unittest.IsolatedAsyncioTestCase):
         content = b"test-delivery-payload"
         async def mock_studio(op,args):
             if op=="get_model_task":
-                return {"task":{"task_id":"task1","status":"success","model_ids":["model1","model2"]}}
-            self.assertEqual(op,"get_model_asset")
-            return {"model":{"model_url":"https://files.example/model.glb"}}
+                tid = args["task_id"]
+                if tid == "task1":
+                    return {"task":{"task_id":"task1","status":"success","model_ids":["model1","model2"]}}
+                return {"task":{"task_id":tid,"status":"success","export_id":"exp-"+tid}}
+            if op=="export_model":
+                self.assertEqual(args["format"],"glb")
+                self.assertNotIn("texture_packaging",args)
+                self.assertNotIn("fbx_preset",args)
+                return {"task":{"task_id":"t-"+args["source_model_id"],"status":"running"}}
+            self.assertEqual(op,"get_model_export")
+            return {"export":{"download_url":"https://files.example/model.glb"}}
         client = httpx.AsyncClient
         transport=httpx.MockTransport(lambda req:httpx.Response(200,content=content))
         with patch.object(studio, "call", mock_studio), patch.object(studio.httpx, "AsyncClient",lambda **kw:client(transport=transport)):
             async with async_session_maker() as db:
                 job=await db.get(TripoDelivery,job_id)
                 await studio.advance(db,job)
+                self.assertEqual(job.state,"exporting")
+                await studio.advance(db,job)
+                self.assertEqual(job.state,"exporting")
+                await studio.advance(db,job)
                 await db.commit()
                 self.assertEqual(job.state,"done")
                 self.assertEqual(len(job.result["asset_ids"]),2)
+                self.assertEqual(job.result["studio_ids"],["model1","model2"])
                 # Replay delivery after a simulated crash following the file commit.
-                await studio.deliver(db,job,{"model_ids":["model1","model2"]})
+                await studio.deliver(db,job,{"exported_models":[{"model_id":"model1","export_id":"exp-t-model1"},{"model_id":"model2","export_id":"exp-t-model2"}]})
                 assets=(await db.scalars(select(Asset).where(Asset.node_id==self.node))).all()
                 self.assertEqual(len(assets),2)
+                self.assertEqual({a.meta["tripo_id"] for a in assets},{"model1","model2"})
+                self.assertEqual({a.meta["tripo_export_id"] for a in assets},{"exp-t-model1","exp-t-model2"})
                 for asset in assets:
                     self.assertEqual(get_storage().get_object(asset.storage_key),content)
 
@@ -220,9 +235,23 @@ class TestDelivery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             arguments("smart_low_poly_image", {"model_version": "P1.0 - Fast", "quad": False, "face_limit": 22000}, with_assets=False)
 
-        p2_tri = arguments("smart_low_poly_image", {"model_version": "P2.0", "quad": False, "face_limit": 25000}, with_assets=False)
+        p2_quad = arguments("smart_low_poly_image", {"model_version": "P2.0", "quad": True, "face_limit": 25000}, with_assets=False)
+        self.assertEqual(p2_quad["model_version"], "Nexus-v2.0-20260801")
+        self.assertEqual(studio.cost("image_to_model", p2_quad), 100)
+        with self.assertRaises(ValueError):
+            arguments("smart_low_poly_image", {"model_version": "P2.0", "quad": True, "face_limit": 25001}, with_assets=False)
+
+        p2_tri = arguments("smart_low_poly_image", {"model_version": "P2.0", "quad": False, "face_limit": 50000}, with_assets=False)
         self.assertEqual(p2_tri["model_version"], "Nexus-v2.0-20260801")
         self.assertEqual(studio.cost("image_to_model", p2_tri), 100)
+        with self.assertRaises(ValueError):
+            arguments("smart_low_poly_image", {"model_version": "P2.0", "quad": False, "face_limit": 50001}, with_assets=False)
+
+        h35_min = arguments("high_poly_image", {"model_version": "H3.5", "hd_faces": 500}, with_assets=False)
+        self.assertEqual(studio.cost("image_to_model", h35_min), 30)
+
+        h31_min = arguments("high_poly_image", {"model_version": "H3.1", "hd_faces": 500}, with_assets=False)
+        self.assertEqual(studio.cost("image_to_model", h31_min), 15)
 
         h31 = arguments("high_poly_image", {"model_version": "H3.1", "ultra": True, "hd_faces": 2000000}, with_assets=False)
         self.assertEqual(h31["model_version"], "v3.1-20260211")
@@ -233,6 +262,8 @@ class TestDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h30["model_version"], "v3.0-20250812")
         self.assertNotIn("geometry_quality", h30)
         self.assertEqual(studio.cost("image_to_model", h30), 15)
+        with self.assertRaises(ValueError):
+            arguments("high_poly_image", {"model_version": "H3.0", "hd_faces": 19999}, with_assets=False)
         with self.assertRaises(ValueError):
             arguments("high_poly_image", {"model_version": "H3.0", "hd_faces": 1500000}, with_assets=False)
 
@@ -310,6 +341,140 @@ class TestDelivery(unittest.IsolatedAsyncioTestCase):
                 job.detail = "boom"
                 await studio.sync_workflow(db, job)
         api.assert_not_called()
+
+    async def test_export_format_selection_and_save_model(self):
+        from app.mcp import tools
+        async with async_session_maker() as db:
+            fbx = Asset(node_id=self.node, storage_key="fbx", kind="mesh", mime_type="model/fbx", selected=True)
+            glb = Asset(node_id=self.node, storage_key="glb", kind="mesh", mime_type="model/gltf-binary", selected=False)
+            db.add_all([fbx, glb])
+            await db.commit()
+            fbx_id, glb_id = fbx.id, glb.id
+
+            p2_quad = TripoDelivery(chat_id=self.chat, tool="image_to_model", intent="p2q", node_id=self.node,
+                                    project_id=uuid.uuid4(), arguments={"model_version": "Nexus-v2.0-20260801", "quad": True},
+                                    state="exporting", result={})
+            p2_default = TripoDelivery(chat_id=self.chat, tool="image_to_model", intent="p2d", node_id=self.node,
+                                       project_id=uuid.uuid4(), arguments={"model_version": "Nexus-v2.0-20260801"},
+                                       state="exporting", result={})
+            p2_tri = TripoDelivery(chat_id=self.chat, tool="image_to_model", intent="p2t", node_id=self.node,
+                                   project_id=uuid.uuid4(), arguments={"model_version": "Nexus-v2.0-20260801", "quad": False},
+                                   state="exporting", result={})
+            hd_job = TripoDelivery(chat_id=self.chat, tool="multiview_to_model", intent="hd", node_id=self.node,
+                                   project_id=uuid.uuid4(), arguments={"model_version": "v3.5-20261108", "quad": False},
+                                   state="exporting", result={})
+            uv_fbx = TripoDelivery(chat_id=self.chat, tool="uv_unwrap", intent="uvf", node_id=self.node,
+                                   project_id=uuid.uuid4(), arguments={"source_model_id": f"asset:{fbx_id}"},
+                                   state="exporting", result={})
+            uv_glb = TripoDelivery(chat_id=self.chat, tool="uv_unwrap", intent="uvg", node_id=self.node,
+                                   project_id=uuid.uuid4(), arguments={"source_model_id": f"asset:{glb_id}"},
+                                   state="exporting", result={})
+            self.assertEqual(await studio.export_format(db, p2_quad), "fbx")
+            self.assertEqual(await studio.export_format(db, p2_default), "fbx")
+            self.assertEqual(await studio.export_format(db, p2_tri), "glb")
+            self.assertEqual(await studio.export_format(db, hd_job), "glb")
+            self.assertEqual(await studio.export_format(db, uv_fbx), "fbx")
+            self.assertEqual(await studio.export_format(db, uv_glb), "glb")
+
+        self.assertEqual(studio.export_args("m1", "fbx", "k1"),
+                         {"source_model_id": "m1", "format": "fbx", "idempotency_key": "k1",
+                          "fbx_preset": "blender", "texture_packaging": "embedded"})
+        self.assertEqual(studio.export_args("m1", "glb", "k1"),
+                         {"source_model_id": "m1", "format": "glb", "idempotency_key": "k1"})
+
+        mid = uuid.uuid4()
+        with patch.object(tools, "_tripo_chat", return_value=self.chat):
+            save_glb = await tools.tripo_save_model(mid, self.node, self.chat)
+            save_fbx = await tools.tripo_save_model(mid, self.node, self.chat, format="fbx")
+        self.assertNotEqual(save_glb["job_id"], save_fbx["job_id"])
+
+        async def mock_save(op, args):
+            if op == "export_model":
+                self.assertEqual(args["format"], "fbx")
+                self.assertEqual(args["fbx_preset"], "blender")
+                self.assertEqual(args["texture_packaging"], "embedded")
+                return {"task": {"task_id": "exp-t1", "status": "success", "export_id": "exp-1"}}
+            self.assertEqual(op, "get_model_export")
+            return {"export": {"download_url": "https://files.example/saved.fbx"}}
+
+        client = httpx.AsyncClient
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=b"Kaydara FBX Binary  \x00"))
+        with patch.object(studio, "call", mock_save), \
+             patch.object(studio.httpx, "AsyncClient", lambda **kw: client(transport=transport)):
+            async with async_session_maker() as db:
+                job = await db.get(TripoDelivery, uuid.UUID(save_fbx["job_id"]))
+                await studio.advance(db, job)
+                await db.commit()
+                self.assertEqual(job.state, "done")
+                asset = await db.get(Asset, uuid.UUID(job.result["asset_ids"][0]))
+                self.assertEqual(asset.meta["tripo_id"], str(mid))
+                self.assertEqual(asset.meta["tripo_export_id"], "exp-1")
+
+    async def test_export_crash_recovery_and_cancel(self):
+        async with async_session_maker() as db:
+            src = await db.get(Node, self.node)
+            mesh = Asset(node_id=src.id, storage_key="mesh", kind="mesh", mime_type="model/fbx", selected=True, meta={"tripo_id": "cached"})
+            wf = Node(track_id=src.track_id, step_index=1, node_type="native.tripo_uv_unwrap", kind="workflow", inputs=[], params={})
+            db.add_all([mesh, wf])
+            await db.commit()
+            wf_id = wf.id
+
+        with patch.object(studio, "ask_person", AsyncMock()):
+            await studio.set_budget(self.chat, 40, self.chat)
+            queued = await studio.start_workflow(wf_id, self.chat, "exp-cancel", self.chat)
+        self.assertEqual((await studio.budget(self.chat))["remaining"], 20)
+
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, uuid.UUID(queued["job_id"]))
+            exp_key = str(uuid.uuid5(job.id, "export:m-out"))
+            job.state = "exporting"
+            job.result = {**job.result, "pending_models": ["m-out"],
+                          "exports": {"m-out": {"key": exp_key, "format": "glb", "state": "submitting"}}}
+            await db.commit()
+
+            # Unconfirmed export admission -> uncertain without submitting a duplicate export
+            with patch.object(studio, "call", AsyncMock(return_value={"found": False})) as lookup:
+                await studio.advance(db, job)
+                self.assertEqual(job.state, "uncertain")
+                lookup.assert_awaited_once_with("get_model_task_by_idempotency_key",
+                                                {"creation_tool": "tripo_export_model", "idempotency_key": exp_key})
+
+            # Confirmed export admission -> resumes polling and allows cancel_workflow without budget refund
+            job.state = "exporting"
+            await db.commit()
+            with patch.object(studio, "call", AsyncMock(return_value={"found": True, "task": {"task_id": "exp-live", "status": "running"}})):
+                await studio.advance(db, job)
+                await db.commit()
+                self.assertEqual(job.state, "exporting")
+                self.assertEqual(job.result["exports"]["m-out"]["task_id"], "exp-live")
+
+            node = await db.get(Node, wf_id)
+            with patch.object(studio, "call", AsyncMock(return_value={})) as cancel_call:
+                await studio.cancel_workflow(db, node)
+                cancel_call.assert_awaited_once_with("cancel_model_task", {"task_id": "exp-live"})
+        self.assertEqual((await studio.budget(self.chat))["remaining"], 20)
+
+    async def test_export_download_403_retries_with_http2(self):
+        with patch.object(studio, "ask_person", AsyncMock()):
+            res = await studio.enqueue(self.chat, "get_model_export", {"export_id": str(uuid.uuid4())}, self.node, None)
+        client = httpx.AsyncClient
+        seen_http2 = []
+        def client_factory(**kw):
+            h2 = bool(kw.get("http2"))
+            seen_http2.append(h2)
+            return client(transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, content=b"glb-bytes") if h2 else httpx.Response(403)
+            ))
+        with patch.object(studio, "call", AsyncMock(return_value={"export": {"download_url": "https://files.example/a.glb"}})), \
+             patch.object(studio.httpx, "AsyncClient", client_factory):
+            async with async_session_maker() as db:
+                job = await db.get(TripoDelivery, uuid.UUID(res["job_id"]))
+                await studio.advance(db, job)
+                await db.commit()
+                self.assertEqual(job.state, "done")
+                asset = await db.get(Asset, uuid.UUID(job.result["asset_ids"][0]))
+                self.assertEqual(get_storage().get_object(asset.storage_key), b"glb-bytes")
+        self.assertEqual(seen_http2, [False, True])
 
 if __name__=="__main__":
     unittest.main()

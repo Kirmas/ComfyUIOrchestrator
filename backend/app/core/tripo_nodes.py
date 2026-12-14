@@ -25,14 +25,14 @@ OPS = {
 PREFIX = "native.tripo_"
 VIEWS = ("front", "left", "right", "back")
 SMART_VERSIONS = {
-    "P2.0": ("Nexus-v2.0-20260801", True, 20000, 25000),
+    "P2.0": ("Nexus-v2.0-20260801", True, 25000, 50000),
     "P1.0 - Fast": ("Nexus-v1.0-20260214", False, 20000, 20000),
 }
 HD_VERSIONS = {
-    "H3.5": ("v3.5-20261108", True, 2000000, 5000000),
-    "H3.1": ("v3.1-20260211", True, 1000000, 2000000),
-    "H3.0": ("v3.0-20250812", False, 1000000, 1000000),
-    "H2.5": ("v2.5-20250123", False, 1000000, 1000000),
+    "H3.5": ("v3.5-20261108", True, 500, 2000000, 5000000),
+    "H3.1": ("v3.1-20260211", True, 500, 1000000, 2000000),
+    "H3.0": ("v3.0-20250812", False, 20000, 1000000, 1000000),
+    "H2.5": ("v2.5-20250123", False, 20000, 1000000, 1000000),
 }
 SMART_BY_ID = {v[0]: v for v in SMART_VERSIONS.values()}
 HD_BY_ID = {v[0]: v for v in HD_VERSIONS.values()}
@@ -61,19 +61,19 @@ def fields(op):
         by = {k: {"max": max_tri, "toggleMax": max_quad} for k, (_, _, max_quad, max_tri) in SMART_VERSIONS.items()}
         result.extend([
             dict(name="model_version", type="enum", label="Model", options=list(SMART_VERSIONS), default="P2.0"),
-            dict(name="face_limit", type="int", label="Smart Mesh polygon count", default=4000, min=500, max=25000,
-                 slider=dict(field="model_version", toggle="quad", when=True, default=True, max=20000, by=by)),
+            dict(name="face_limit", type="int", label="Smart Mesh polygon count", default=4000, min=500, max=50000,
+                 slider=dict(field="model_version", toggle="quad", when=True, default=True, max=25000, by=by)),
             dict(name="quad", type="bool", label="Smart Mesh quads", default=True,
                  when=dict(field="model_version", values=[k for k, (_, q, _, _) in SMART_VERSIONS.items() if q])),
         ])
     if family == "hd":
-        by = {k: {"max": max_det, "toggleMax": max_std} for k, (_, _, max_std, max_det) in HD_VERSIONS.items()}
+        by = {k: {"min": min_f, "max": max_det, "toggleMax": max_std} for k, (_, _, min_f, max_std, max_det) in HD_VERSIONS.items()}
         result.extend([
             dict(name="model_version", type="enum", label="Model", options=list(HD_VERSIONS), default="H3.5"),
-            dict(name="hd_faces", type="int", label="HD triangle count", default=2000000, min=20000, max=5000000,
+            dict(name="hd_faces", type="int", label="HD triangle count", default=2000000, min=500, max=5000000,
                  slider=dict(field="model_version", toggle="ultra", when=False, default=False, max=2000000, by=by)),
             dict(name="ultra", type="bool", label="HD detailed geometry", default=False,
-                 when=dict(field="model_version", values=[k for k, (_, u, _, _) in HD_VERSIONS.items() if u])),
+                 when=dict(field="model_version", values=[k for k, (_, u, _, _, _) in HD_VERSIONS.items() if u])),
         ])
     if op in TEXTURERS:
         result.extend([
@@ -107,11 +107,11 @@ def arguments(op, values, with_assets=True):
             spec = HD_VERSIONS.get(raw_ver) or HD_BY_ID.get(raw_ver)
             if not spec:
                 raise ValueError("Unknown HD model version")
-            version, has_ultra, max_std, max_det = spec
+            version, has_ultra, min_faces, max_std, max_det = spec
             ultra = bool(params["ultra"]) if has_ultra else False
             max_faces = max_det if ultra else max_std
             face_limit = params["hd_faces"]
-            if not 20000 <= face_limit <= max_faces:
+            if not min_faces <= face_limit <= max_faces:
                 raise ValueError("HD polygon count is outside the range for this geometry quality")
             args.update(family=family, model_version=version, texture=False, quad=False, face_limit=face_limit)
             if has_ultra:

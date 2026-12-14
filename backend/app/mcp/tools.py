@@ -18,6 +18,7 @@ import mimetypes
 import re
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image as PILImage
 from sqlalchemy import select
@@ -1806,9 +1807,11 @@ async def hand_off(chat_id: str, target: str, task: str, reason: str, done_so_fa
 
 
 @mcp_server.tool()
-async def tripo_save_model(model_id: uuid.UUID, node_id: uuid.UUID, chat_id: str | None = None) -> dict:
-    """Durably download an existing model into node_id. Returns a local delivery job."""
-    return await tripo_submit(chat_id or _tripo_chat() or "000000000000", node_id, "get_model_asset", {"model_id": str(model_id)})
+async def tripo_save_model(model_id: uuid.UUID, node_id: uuid.UUID, chat_id: str | None = None,
+                           format: Literal["glb", "fbx"] = "glb") -> dict:
+    """Durably download an existing model (glb or fbx) into node_id. Returns a local delivery job."""
+    return await studio.enqueue(chat_id or _tripo_chat() or "000000000000", "get_model_asset",
+                                {"model_id": str(model_id)}, node_id, _tripo_chat(), export_format=format)
 
 
 def _tripo_chat():
