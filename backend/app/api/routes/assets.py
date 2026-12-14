@@ -1,9 +1,11 @@
 import math
+import asyncio
 import mimetypes
 import uuid
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +21,27 @@ from app.schemas.schemas import AssetFrontUpdate, AssetMoveUpdate, AssetNameUpda
 from app.core.upload_type import resolve_upload
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
+
+
+class ProjectionPreview(BaseModel):
+    camera: dict | None = None
+    hidden: list[tuple[int,int]] = Field(default_factory=list)
+    aspect: float = Field(default=1, ge=1/256, le=256)
+    channel: str = "shaded"
+
+
+@router.post("/{asset_id}/projection-preview")
+async def projection_preview(asset_id: uuid.UUID, body: ProjectionPreview, db: AsyncSession = Depends(get_db)):
+    from app.core.mesh_view import projection_mesh_bytes
+    from app.core.projection_nodes import preview
+    asset = await db.get(Asset,asset_id)
+    if asset is None:
+        raise HTTPException(404, "Mesh not found")
+    try:
+        data = await projection_mesh_bytes(asset)
+        return await asyncio.to_thread(preview,data,body.camera,body.hidden,body.aspect,body.channel)
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def to_asset_read(asset: Asset) -> AssetRead:

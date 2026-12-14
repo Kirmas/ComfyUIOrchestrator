@@ -24,6 +24,9 @@ class AssetRef:
     mime_type: str
     kind: str = "image"
     meta: dict[str, Any] | None = None
+    node_metadata: dict[str, Any] | None = None  # None value consumes an owned namespace
+    spatial_metadata: tuple[str, ...] = ()
+    crop_frame: tuple[float, float, float, float] | None = None
 
 
 @dataclass

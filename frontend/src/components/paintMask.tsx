@@ -450,6 +450,7 @@ export function MaskZoomViewport({
 }) {
   return (
     <div
+      className="mask-zoom-viewport"
       ref={zoom.containerRef}
       {...zoom.handlers}
       style={{

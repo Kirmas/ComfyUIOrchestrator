@@ -35,6 +35,9 @@ export type ModelViewerElement = HTMLElement & {
   cameraTarget: string;
   getCameraOrbit(): { theta: number; phi: number; radius: number; toString(): string };
   getCameraTarget(): { x: number; y: number; z: number };
+  getFieldOfView(): number;
+  getIdealAspect(): number;
+  fieldOfView: string;
   /** The current frame as an image data URL. */
   toDataURL(type?: string, encoderOptions?: number): string;
   /** Snaps the camera to its goal and redraws. */
@@ -50,7 +53,7 @@ export type ModelViewerElement = HTMLElement & {
 
 // React has no JSX types for <model-viewer>, and its settings are attributes
 // anyway, so the one loose typing lives here instead of on every use.
-const ModelViewer = "model-viewer" as unknown as ElementType;
+export const ModelViewer = "model-viewer" as unknown as ElementType;
 
 /** True once @google/model-viewer has registered its element. */
 export function useModelViewerReady(): boolean {

@@ -42,8 +42,7 @@ export async function resolveSlotAsset(
   nodesById: Record<string, NodeItem>,
   outputsFor = storeOutputsFor,
 ): Promise<Asset | null> {
-  const ref: InputRef | undefined = node.inputs[slotIndex];
-  if (!ref) return null;
+  const ref: InputRef = node.inputs[slotIndex] ?? {type:"cell_index", index:slotIndex};
 
   if (ref.type === "explicit") {
     if (!ref.output_id) return null;

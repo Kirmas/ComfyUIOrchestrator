@@ -18,6 +18,7 @@ import { backendColors, cx, formatDuration } from "../utils";
 import { capabilityUsesMultiAngleLora } from "../multiAngleLora";
 import { capabilityUsesIdeogram4 } from "../ideogram4";
 import { CaptionBoxEditor, type CaptionBgOption } from "./CaptionBoxEditor";
+import { MeshProjectionEditor, BakeInputs, mapLabel, type Projection, type MapSettings } from "./MeshProjectionEditor";
 import { CropPreview, type CropBox } from "./CropPreview";
 import { MaskPreview } from "./MaskPreview";
 import { TransplantPreview } from "./TransplantPreview";
@@ -142,10 +143,12 @@ function assetDims(asset: Asset, loaded: { w: number; h: number } | undefined) {
 function AssetMetaTag({
   dims,
   backendName,
+  channel,
   kind,
   seed,
 }: {
   dims: { w: number; h: number } | undefined;
+  channel?: string;
   backendName: string | undefined;
   kind?: AssetKind;
   seed?: number;
@@ -157,8 +160,8 @@ function AssetMetaTag({
   // component today (it renders via MeshThumb instead, which carries its own
   // vertex/triangle line), but the check isn't hand-tied to "mask" either way.
   const showKind = Boolean(kind) && kind !== "image";
-  if (!dims && !backendName && !showKind && seed === undefined) return null;
-  const parts = [dims ? `${dims.w}×${dims.h}` : null, backendName ?? null].filter((p): p is string => p !== null);
+  if (!dims && !channel && !backendName && !showKind && seed === undefined) return null;
+  const parts = [channel, dims ? `${dims.w}×${dims.h}` : null, backendName ?? null].filter((p): p is string => p !== null);
   return (
     <span
       className="asset-meta-tag"
@@ -269,7 +272,7 @@ function CandidatesGrid({
             >
               <span style={{ fontSize: 24, marginBottom: 4 }}>🎵</span>
               <audio src={resolveAssetUrl(asset.url)} controls style={{ width: "100%", height: 30 }} onClick={(e) => e.stopPropagation()} />
-              <AssetMetaTag
+              <AssetMetaTag channel={mapLabel(asset)}
                 dims={undefined}
                 backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
                 seed={typeof asset.meta.seed === "number" ? asset.meta.seed : undefined}
@@ -349,7 +352,7 @@ function CandidatesGrid({
               >
                 ⬇
               </a>
-              <AssetMetaTag
+              <AssetMetaTag channel={mapLabel(asset)}
                 dims={assetDims(asset, dimsById[asset.id])}
                 backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
                 seed={typeof asset.meta.seed === "number" ? asset.meta.seed : undefined}
@@ -447,7 +450,7 @@ function AssetFaceView({
             >
               ⬇
             </a>
-            <AssetMetaTag
+            <AssetMetaTag channel={mapLabel(asset)}
               dims={undefined}
               backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
                 seed={typeof asset.meta.seed === "number" ? asset.meta.seed : undefined}
@@ -520,7 +523,7 @@ function AssetFaceView({
             >
               ⬇
             </a>
-            <AssetMetaTag
+            <AssetMetaTag channel={mapLabel(asset)}
               dims={assetDims(asset, dims)}
               backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
                 seed={typeof asset.meta.seed === "number" ? asset.meta.seed : undefined}
@@ -1799,7 +1802,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
           f.type !== "file" &&
           f.type !== "video" &&
           f.type !== "audio" &&
-          f.type !== "seed" &&
+          f.type !== "seed" && f.type !== "mesh_view" && f.type !== "mesh_maps" &&
           !cropFieldNames.has(f.name) &&
           !maskFieldNames.has(f.name) &&
           !layerMaskFieldNames.has(f.name) &&
@@ -2512,6 +2515,13 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                 </div>
               )}
 
+              {node.node_type === "native.render_mesh_maps" && (resolvedSlotRefs[0]?.asset.kind === "mesh" ?
+                <MeshProjectionEditor key={resolvedSlotRefs[0].asset.id} asset={resolvedSlotRefs[0].asset}
+                  value={(node.params.projection as Projection) ?? {}} width={Number(node.params.width ?? 1024)}
+                  height={Number(node.params.height ?? 1024)} change={v=>void updateParam("projection",v)}/> :
+                <p>{t("projection.connect")}</p>)}
+              {node.node_type === "native.bake_mesh_maps" && <BakeInputs slots={resolvedSlotRefs}
+                value={(node.params.map_settings as MapSettings) ?? {}} change={v=>void updateParam("map_settings",v)}/>}
               {paramFieldInputs}
             </div>
           </div>,

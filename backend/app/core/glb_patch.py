@@ -54,6 +54,18 @@ def _join(doc: dict, binary: bytearray) -> bytes:
     return b"".join(out)
 
 
+def append_texture(doc: dict, binary: bytearray, png: bytes, name: str, sampler=None) -> int:
+    binary.extend(b"\0" * (-len(binary) % 4))
+    views = doc.setdefault("bufferViews", [])
+    views.append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(png)})
+    binary.extend(png)
+    images = doc.setdefault("images", [])
+    images.append({"bufferView": len(views) - 1, "mimeType": "image/png", "name": name})
+    textures = doc.setdefault("textures", [])
+    textures.append({"source": len(images) - 1, **({"sampler": sampler} if sampler is not None else {})})
+    return len(textures) - 1
+
+
 def add_material_textures(data: bytes, fixups: dict, images: dict[str, bytes], only_missing: bool = True) -> tuple[bytes, list[str]]:
     """`fixups` = {material name: {"baseColor": image key, ..., "baseColorFactor": [r,g,b,a]}},
     `images` = {image key: PNG bytes}. A slot the exporter already filled is left alone
@@ -67,14 +79,7 @@ def add_material_textures(data: bytes, fixups: dict, images: dict[str, bytes], o
     def texture(key: str) -> int:
         if key not in texture_of:
             png = images[key]
-            while len(binary) % 4:
-                binary.append(0)
-            view = {"buffer": 0, "byteOffset": len(binary), "byteLength": len(png)}
-            binary.extend(png)
-            doc.setdefault("bufferViews", []).append(view)
-            doc.setdefault("images", []).append({"bufferView": len(doc["bufferViews"]) - 1, "mimeType": "image/png", "name": key})
-            doc.setdefault("textures", []).append({"source": len(doc["images"]) - 1})
-            texture_of[key] = len(doc["textures"]) - 1
+            texture_of[key] = append_texture(doc, binary, png, key)
         return texture_of[key]
 
     def image_size(tex_index: int) -> tuple[int, int] | None:

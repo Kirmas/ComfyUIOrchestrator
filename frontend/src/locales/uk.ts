@@ -9,6 +9,19 @@ import type { TKey } from "./en";
  * wording is the original Ukrainian text those features shipped with.
  */
 export const uk: Record<TKey, string> = {
+  "projection.capture": "Зафіксувати цей ракурс",
+  "projection.camera": "Змінити ракурс",
+  "projection.faces": "Виділити полігони",
+  "projection.mask": "Намалювати маску",
+  "projection.shaded": "З освітленням",
+  "projection.loading": "Рендер ракурсу…",
+  "projection.brush": "Пензель",
+  "projection.hide": "Сховати вибрані",
+  "projection.show": "Показати всі",
+  "projection.source": "Вибрати вихідний ракурс",
+  "projection.channel": "Канал матеріалу",
+  "projection.missing": "Відсутні метадані проєкції",
+  "projection.connect": "Підключи меш, щоб вибрати ракурс.",
   // --- shared ---------------------------------------------------------
   "common.cancel": "Скасувати",
   "common.save": "Зберегти",

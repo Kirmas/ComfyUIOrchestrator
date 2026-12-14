@@ -15,6 +15,7 @@ Pillow==12.3.0
 # 0.29.2, past every pyo3 advisory; all 76 crates in its lock clean on OSV.
 resvg-py==0.5.0
 numpy==2.2.1
+moderngl==5.12.0
 # MCP server (app/mcp/) -- FastMCP lives inside this package; it is not FastAPI.
 # 1.28.1 is the first release with all published transport advisories closed
 # (unverified-session and DNS-rebinding fixes landed in 1.27.2, Host/Origin

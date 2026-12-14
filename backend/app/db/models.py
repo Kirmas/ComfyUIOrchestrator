@@ -490,6 +490,9 @@ class Job(Base):
     status: Mapped[JobStatusEnum] = mapped_column(String(32), default=JobStatusEnum.pending, nullable=False)
     external_job_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     retries: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Snapshot from the same input assets sent to this particular dispatch.
+    # An external job may finish after a restart or after its grid inputs move.
+    input_metadata: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Annotated float but backed by an Integer column on purpose -- every
     # writer (worker/tasks.py's on_progress) only ever assigns whole percents

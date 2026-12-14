@@ -12,6 +12,19 @@
  * since substitution only ever touches names the caller actually passed.
  */
 export const en = {
+  "projection.capture": "Capture this view",
+  "projection.camera": "Change view",
+  "projection.faces": "Select polygons",
+  "projection.mask": "Paint mask",
+  "projection.shaded": "Shaded",
+  "projection.loading": "Rendering view…",
+  "projection.brush": "Brush",
+  "projection.hide": "Hide selected",
+  "projection.show": "Show all",
+  "projection.source": "Choose source view",
+  "projection.channel": "Material channel",
+  "projection.missing": "Missing projection metadata",
+  "projection.connect": "Connect a mesh to set its view.",
   // --- shared ---------------------------------------------------------
   "common.cancel": "Cancel",
   "common.save": "Save",

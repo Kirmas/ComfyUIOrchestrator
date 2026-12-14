@@ -31,6 +31,19 @@ _BLENDER_CONVERTERS = {FBX_MIME: fbx_to_glb, ABC_MIME: abc_to_glb}
 def converts_via_blender(mime: str) -> bool:
     return mime in _BLENDER_CONVERTERS
 
+
+async def projection_mesh_bytes(asset) -> bytes:
+    from app.core.storage import get_storage
+
+    if asset.kind != "mesh":
+        raise ValueError("Connect a mesh asset to the mesh input")
+    def read():
+        return get_storage().get_object(asset.storage_key)
+    if asset.mime_type == "model/gltf-binary":
+        return await asyncio.to_thread(read)
+    path = await mesh_view_path(asset.storage_key, read, asset.mime_type)
+    return await asyncio.to_thread(path.read_bytes)
+
 # Bump whenever a converter's output changes: it names the cache directory AND is the
 # `?v=` of the view URL (core/storage.build_view_url). The URL has to change because
 # the file is served `immutable` -- a browser never asks again, so a better GLB under

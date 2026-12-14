@@ -5,6 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_task import TaskError, existing_agent_task, revise_agent_task
+from app.core import node_metadata
 from app.core.asset_types import (
     ASSET_NODE_TYPES,
     RefAssetNode,
@@ -1181,11 +1182,18 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
             effective = await resolve_effective_template(db, node)
             track = await db.get(Track, node.track_id)
             project = await db.get(Project, track.project_id)
-            inputs = await resolve_node_inputs(db, node, effective.param_schema, effective.defaults, by_reference=True)
+            slot_metadata = {}
+            inputs = await resolve_node_inputs(
+                db, node, effective.param_schema, effective.defaults,
+                by_reference=True, slot_metadata=slot_metadata,
+            )
             try:
                 task_updated = await revise_agent_task(job.external_job_id, project.name, inputs)
             except TaskError as exc:
                 raise HTTPException(exc.status, str(exc)) from exc
+            if task_updated:
+                job.input_metadata = node_metadata.merge([job.input_metadata, *slot_metadata.values()]) or None
+                await db.flush()
         # Older watchers could mark a quota-paused task as failed. Reattach
         # the same persisted job so it can finish through the normal path.
         if job is not None and job.status in (JobStatusEnum.error, JobStatusEnum.done) and (
@@ -1200,6 +1208,8 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
             await db.commit()
             await job_queue.enqueue(_resume_orphaned_job, job_id)
             await db.refresh(node)
+        elif task_updated:
+            await db.commit()
         return NodeGenerateRead.model_validate(node).model_copy(update={
             "reused_agent_task": True,
             "agent_chat_id": job.external_job_id if job else None,
@@ -1218,7 +1228,7 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     # only if there's no template to resolve is_native from -- that already
     # fails generation its own way below.
     effective = await resolve_effective_template(db, node)
-    if effective is not None and not await has_room_for_output(db, node, effective.is_native):
+    if effective is not None and not await has_room_for_output(db, node, effective.settles_output):
         raise HTTPException(
             409,
             "This node's output cell is blocked in a way that can't be resolved automatically -- inserting a row here would "
@@ -1322,7 +1332,7 @@ async def reroll_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     # 2026-07-20 incident): old's own prior outputs were just discarded
     # above, so they don't count against this.
     effective = await resolve_effective_template(db, old)
-    if effective is not None and not await has_room_for_output(db, old, effective.is_native):
+    if effective is not None and not await has_room_for_output(db, old, effective.settles_output):
         raise HTTPException(
             409,
             "This node's output cell is blocked in a way that can't be resolved automatically -- inserting a row here would "

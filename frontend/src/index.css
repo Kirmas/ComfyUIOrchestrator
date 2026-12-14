@@ -4940,3 +4940,23 @@ button.scene-danger { color: var(--danger); border-color: var(--danger); }
   min-height: 36px;
   white-space: normal;
 }
+
+.projection-editor { width: 100%; min-width: 0; }
+.projection-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .5rem; }
+.projection-tools label { display: inline-flex; align-items: center; gap: .25rem; }
+.projection-tools label input[type=checkbox] { width: auto; }
+.projection-tools button[aria-pressed=true] { color: var(--accent); }
+.projection-overlay { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+
+/* Keep the live camera, face overlay and mask on the same fitted rectangle. */
+.projection-editor .projection-stage,
+.projection-editor .mask-zoom-viewport {
+  display: block;
+  position: relative;
+  width: min(100%, calc(48dvh * var(--projection-aspect)));
+  height: auto;
+  aspect-ratio: var(--projection-aspect);
+  margin-inline: auto;
+}
+.projection-stage > img { display: block; width: 100%; height: 100%; }
+.projection-editor > button { display: block; margin: .5rem auto 0; }

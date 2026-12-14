@@ -147,7 +147,8 @@ class CropBackend(NativeBackend):
 
         buf = BytesIO()
         cropped.save(buf, format="PNG")
-        return [AssetRef(data=buf.getvalue(), mime_type="image/png", kind="image")]
+        return [AssetRef(data=buf.getvalue(), mime_type="image/png", kind="image",
+                         crop_frame=(x/image.width, y/image.height, width/image.width, height/image.height))]
 
 
 # Smallest margin kept around the painted region when windowing the work

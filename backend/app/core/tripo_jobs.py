@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
 from app.api.routes.tripo import studio_session, verify
-from app.core import node_watch, tripo_nodes
+from app.core import node_metadata, node_watch, tripo_nodes
 from app.core.storage import get_storage
 from app.core.upload_type import resolve_upload
 from app.core.ws_manager import ws_manager
@@ -108,7 +108,7 @@ def summary(job):
     return out
 
 
-async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, confirmed=False):
+async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, confirmed=False, inherited=None):
     check_chat(chat, authenticated)
     if op not in WRITES:
         raise ValueError("Unsupported asset operation")
@@ -142,7 +142,7 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
                     TripoBudget.chat_id == chat, TripoBudget.ceiling - TripoBudget.spent >= estimate
                 ).values(spent=TripoBudget.spent + estimate))).rowcount)
             if estimate == 0 or approved or reserved:
-                info = {}
+                info = {node_metadata.KEY: inherited} if inherited else {}
                 if workflow:
                     from app.worker.tasks import _claim_new_output_cell
                     from app.api.routes.nodes import _reject_if_locked
@@ -359,7 +359,8 @@ async def deliver(db, job, task):
         key = await get_storage().put_object(file.content, mime, prefix=prefix, kind=asset_kind)
         db.add(Asset(id=aid, node_id=node.id if in_cell else None, project_id=None if in_cell else job.project_id,
                      storage_key=key, mime_type=mime, kind=asset_kind, selected=True,
-                     meta={"tripo_id": rid, "tripo_result_label": label, "tripo_job": str(job.id), "extension": Path(urlsplit(url).path).suffix}))
+                     meta={"tripo_id": rid, "tripo_result_label": label, "tripo_job": str(job.id), "extension": Path(urlsplit(url).path).suffix,
+                           **({node_metadata.KEY: job.result[node_metadata.KEY]} if job.result.get(node_metadata.KEY) else {})}))
         if in_cell:
             node.status = NodeStatus.done
         else:
@@ -479,13 +480,15 @@ async def start_workflow(node_id, chat, intent, authenticated=None, *, confirmat
         if not node or node.kind != "workflow" or not (node.node_type or "").startswith(tripo_nodes.PREFIX):
             raise ValueError("Choose a Tripo workflow cell")
         op = node.node_type.removeprefix(tripo_nodes.PREFIX)
-        values = await resolve_node_inputs(db, node, {"fields":tripo_nodes.fields(op)}, by_reference=True)
+        slot_metadata = {}
+        values = await resolve_node_inputs(db, node, {"fields":tripo_nodes.fields(op)}, by_reference=True, slot_metadata=slot_metadata)
         args = tripo_nodes.arguments(op, values)
     provider = tripo_nodes.provider_tool(op)
     if confirmation is not None and confirmation != cost(provider, args):
         raise ValueError("Studio estimate changed; review the price again")
     args["idempotency_key"] = intent
-    return await enqueue(chat, provider, args, node_id, authenticated, workflow=op, confirmed=confirmation is not None)
+    return await enqueue(chat, provider, args, node_id, authenticated, workflow=op, confirmed=confirmation is not None,
+                         inherited=node_metadata.merge(slot_metadata.values()))
 
 
 execution_lock = asyncio.Lock()

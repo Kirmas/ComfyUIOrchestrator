@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_task import INPUT_SLOTS, AgentTaskBackend
+from app.core.projection_nodes import BakeMeshMaps, RenderMeshMaps, IMAGE_SLOTS
 from app.core.native_backend import (
     DEFAULT_TRANSPLANT_FEATHER,
     CharacterChartBackend,
@@ -48,9 +49,31 @@ class NativeNodeType:
     defaults: dict[str, Any]
     backend_cls: type[NativeBackend]
     prompt_instruction: str | None = None
+    pick_outputs: bool = False
 
 
 NATIVE_NODE_TYPES: dict[str, NativeNodeType] = {
+    "render_mesh_maps": NativeNodeType(
+        slug="render_mesh_maps", name="Render Mesh Maps", backend_cls=RenderMeshMaps,
+        defaults={}, pick_outputs=True, param_schema={"fields": [
+            {"name": "mesh", "type": "file", "label": "Mesh", "required": True},
+            {"name": "projection", "type": "mesh_view", "label": "Projection"},
+            {"name": "width", "type": "int", "label": "Width", "default": 1024, "min": 16, "max": 4096},
+            {"name": "height", "type": "int", "label": "Height", "default": 1024, "min": 16, "max": 4096},
+        ]},
+    ),
+    "bake_mesh_maps": NativeNodeType(
+        slug="bake_mesh_maps", name="Bake Mesh Maps", backend_cls=BakeMeshMaps,
+        defaults={}, param_schema={"fields": [
+            {"name": "mesh", "type": "file", "label": "Target mesh", "required": True},
+            {"name": "image", "type": "image", "label": "Edited map", "required": True},
+            {"name": "mask", "type": "image", "label": "Paint mask", "required": False},
+            *[{"name": key, "type": "image", "label": f"Edited map {i}", "required": False}
+              for i,key in enumerate(IMAGE_SLOTS[1:],2)],
+            {"name": "map_settings", "type": "mesh_maps", "label": "Input maps"},
+            {"name": "texture_size", "type": "int", "label": "Minimum texture size (long edge)", "default": 1024, "min": 16, "max": 4096},
+        ]},
+    ),
     "character_chart": NativeNodeType(
         slug="character_chart",
         name="Character Chart",
@@ -243,6 +266,10 @@ class EffectiveTemplate:
     is_native: bool
     native: NativeNodeType | None = None
     db_template: NodeTemplate | None = None
+
+    @property
+    def settles_output(self) -> bool:
+        return self.native is not None and not self.native.pick_outputs
 
     @property
     def prompt_instruction(self) -> str | None:

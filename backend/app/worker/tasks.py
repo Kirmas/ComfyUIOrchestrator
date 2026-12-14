@@ -2,13 +2,14 @@ import asyncio
 import base64
 import logging
 import random
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from sqlalchemy import delete, select, update
 
-from app.core import node_watch
+from app.core import node_metadata, node_watch
 from app.config import get_settings
 from app.core import dispatch_stats, dispatcher, push
 from app.core.asset_types import (
@@ -434,6 +435,8 @@ async def resolve_node_inputs(
     defaults: dict[str, Any] | None = None,
     by_reference: bool = False,
     variant_index: int = 0,
+    slot_metadata: dict | None = None,
+    glb_slots: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Merge Node.inputs (InputRef list, matched positionally to image/file
     slot fields in param_schema) with Node.params (direct values for the
@@ -547,7 +550,12 @@ async def resolve_node_inputs(
             logger.warning("node %s slot '%s': unknown input ref type %r -- no image resolved", node.id, field_name, ref_type)
             asset = None
 
-        if asset is not None and by_reference:
+        if asset is not None and slot_metadata is not None and (asset.meta or {}).get(node_metadata.KEY):
+            slot_metadata[field_name] = asset.meta[node_metadata.KEY]
+        if asset is not None and field_name in glb_slots:
+            from app.core.mesh_view import projection_mesh_bytes
+            resolved[field_name] = await projection_mesh_bytes(asset)
+        elif asset is not None and by_reference:
             resolved[field_name] = AssetInput(asset_id=str(asset.id), kind=str(getattr(asset.kind, "value", asset.kind)), mime_type=asset.mime_type)
         elif asset is not None:
             resolved[field_name] = storage.get_object(asset.storage_key)
@@ -782,7 +790,7 @@ async def _materialize_job_result(
     if assets is None:
         assets = await wait_with_timeout(instance.result(external_job_id), settings.job_timeout_seconds)
     storage = get_storage()
-    asset_node = await _get_or_create_output_asset_node(db, node, effective.is_native)
+    asset_node = await _get_or_create_output_asset_node(db, node, effective.settles_output)
 
     # Surfaced on the frontend (asset cell face + candidate thumbnails) so a
     # user comparing variants can see which backend produced which one --
@@ -801,13 +809,15 @@ async def _materialize_job_result(
         key = await storage.put_object(
             asset_ref.data, asset_ref.mime_type, prefix=f"projects/{project_id}/nodes/{asset_node.id}", kind=asset_ref.kind
         )
-        meta = dict(asset_ref.meta or {})
+        asset_id = uuid.uuid4()
+        meta = node_metadata.for_output(job.input_metadata, asset_ref, str(asset_id), getattr(instance, "managed_metadata", ()))
         if backend_name:
             meta["backend_name"] = backend_name
         if seed is not None:
             meta["seed"] = seed
         db.add(
             Asset(
+                id=asset_id,
                 node_id=asset_node.id,
                 storage_key=key,
                 mime_type=asset_ref.mime_type,
@@ -941,7 +951,16 @@ async def run_variant_job(job_id: str, exclude_backend_ids: list[str] | None = N
             # `retryable = False` turns the automatic retries off.
             budget = getattr(choice.instance, "job_timeout_s", settings.job_timeout_seconds)
             agentic = getattr(choice.instance, "agentic", False)
-            resolved_inputs = await resolve_node_inputs(db, node, effective.param_schema, effective.defaults, by_reference=agentic, variant_index=job.variant_index)
+            slot_metadata = {}
+            resolved_inputs = await resolve_node_inputs(
+                db, node, effective.param_schema, effective.defaults, by_reference=agentic,
+                variant_index=job.variant_index, slot_metadata=slot_metadata,
+                glb_slots=getattr(choice.instance, "glb_slots", ()),
+            )
+            job.input_metadata = node_metadata.merge(slot_metadata.values()) or None
+            config = choice.capability.config if choice.capability else {}
+            if getattr(choice.instance, "reads_node_metadata", False):
+                config = {**config, "input_metadata": slot_metadata}
             used_seed = next(
                 (resolved_inputs[f["name"]] for f in (effective.param_schema or {}).get("fields", []) if f.get("type") == "seed"),
                 None,
@@ -950,7 +969,7 @@ async def run_variant_job(job_id: str, exclude_backend_ids: list[str] | None = N
                 # Where the work belongs, for a backend that opens a chat about it.
                 resolved_inputs["_task"] = {"node_id": str(node.id), "project_id": str(project_id), "job_id": job_id}
             external_job_id = await wait_with_timeout(
-                choice.instance.submit(choice.capability.config if choice.capability else {}, resolved_inputs),
+                choice.instance.submit(config, resolved_inputs),
                 settings.job_timeout_seconds,
             )
             job.external_job_id = external_job_id
