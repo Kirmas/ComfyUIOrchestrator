@@ -167,6 +167,8 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
                                     arguments=args, estimate=estimate, budgeted=reserved, state="queued", result=info, next_check=0)
                 db.add(job)
                 await db.commit()
+                from app.core.proxmox_power import power_manager
+                await power_manager.on_new_node_job(str(node.id), is_agent=(chat != "000000000000"), node_type="tripo")
                 if workflow:
                     for changed in (info["workflow_id"], str(node.id)):
                         await ws_manager.broadcast(str(track.project_id), {"type":"node", "node_id":changed, "status":"running"})

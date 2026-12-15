@@ -1048,3 +1048,54 @@ export interface MeshViewInfo {
   source?: { format: string; frames: number; frame_start: number; frame_end: number; static_first_frame: boolean };
   root_motion?: boolean;
 }
+
+export type PowerState = "idle" | "waiting_idle" | "countdown" | "shutting_down" | "error";
+
+export interface PowerConfig {
+  url: string;
+  node: string;
+  token_id: string;
+  has_token_secret: boolean;
+  verify_ssl: boolean;
+  delay_seconds: number;
+  configured: boolean;
+}
+
+export interface PowerConfigUpdate {
+  url?: string;
+  node?: string;
+  token_id?: string;
+  token_secret?: string;
+  clear_token_secret?: boolean;
+  verify_ssl?: boolean;
+  delay_seconds?: number;
+}
+
+export interface PowerStatus {
+  state: PowerState;
+  reason: string;
+  requested_by: "user" | "agent" | null;
+  requested_by_chat_id: string | null;
+  delay_seconds: number;
+  scheduled_at: number | null;
+  countdown_started_at: number | null;
+  shutdown_at: number | null;
+  remaining_seconds: number | null;
+  active_blockers: string[];
+  error: string | null;
+  last_cancelled_reason: string | null;
+  last_cancelled_at: number | null;
+}
+
+export interface PowerOverview {
+  config: PowerConfig;
+  status: PowerStatus;
+}
+
+export interface PowerTestResult {
+  ok: boolean;
+  version?: string;
+  has_power_mgmt?: boolean | null;
+  node_reachable?: boolean | null;
+  detail: string;
+}

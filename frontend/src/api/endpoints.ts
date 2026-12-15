@@ -45,6 +45,9 @@ import type {
   NodeTemplate,
   OrphanScanResult,
   PermissionDecision,
+  PowerConfigUpdate,
+  PowerOverview,
+  PowerTestResult,
   Project,
   ProjectCategory,
   ProjectImage,
@@ -413,6 +416,13 @@ export const systemApi = {
   deleteUnownedAsset: (assetId: string) => api.post<void>("/api/system/unowned-assets/delete", { asset_id: assetId }),
   adoptUnownedAsset: (assetId: string, projectId: string) =>
     api.post<Asset>("/api/system/unowned-assets/adopt", { asset_id: assetId, project_id: projectId }),
+
+  power: () => api.get<PowerOverview>("/api/system/power"),
+  updatePowerConfig: (body: PowerConfigUpdate) => api.put<PowerOverview>("/api/system/power/config", body),
+  testPower: () => api.post<PowerTestResult>("/api/system/power/test"),
+  scheduleShutdown: (body: { reason?: string; delay_seconds?: number; immediate?: boolean }) =>
+    api.post<PowerOverview>("/api/system/power/shutdown", body),
+  cancelShutdown: (reason?: string) => api.post<PowerOverview>("/api/system/power/cancel", reason ? { reason } : {}),
 };
 
 export const agentChatsApi = {

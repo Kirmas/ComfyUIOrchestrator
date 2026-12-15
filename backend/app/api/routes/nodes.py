@@ -17,6 +17,7 @@ from app.core.asset_types import (
 from app.core.node_types import resolve_effective_template, slot_count, slot_fields
 from app.api.routes.dashboards import enforce_pointer_deletion
 from app.core.grid_scope import scope_start_kind, set_scope_start_kind
+from app.core.proxmox_power import power_manager
 from app.core.queue import job_queue
 from app.core.track_order import ordered_tracks, scope_of, splice_after
 from app.core.subgraph_copy import workflow_node_copy
@@ -1163,7 +1164,7 @@ async def expand_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{node_id}/generate", response_model=NodeGenerateRead)
-async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+async def generate_node(node_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db)):
     node = await db.get(Node, node_id, with_for_update=True)
     if not node:
         raise HTTPException(404, "Node not found")
@@ -1237,6 +1238,11 @@ async def generate_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 
     node.status = NodeStatus.queued
     await db.commit()
+    await power_manager.on_new_node_job(
+        str(node.id),
+        is_agent=(request.headers.get(AGENT_ACTOR_HEADER) or "").lower() == "agent",
+        node_type=node.node_type,
+    )
     await job_queue.enqueue(enqueue_node_job, str(node.id))
     await db.refresh(node)
     return node
@@ -1296,7 +1302,7 @@ async def discard_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{node_id}/reroll", response_model=NodeRead, status_code=201)
-async def reroll_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+async def reroll_node(node_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db)):
     """Re-roll: none of the N variants were good -> the old step is marked
     discarded (kept for history) and a new step with the same inputs is created
     and immediately queued for a fresh generation."""
@@ -1375,6 +1381,11 @@ async def reroll_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         _node_event(new_node.id, new_node.status),
     )
 
+    await power_manager.on_new_node_job(
+        str(new_node.id),
+        is_agent=(request.headers.get(AGENT_ACTOR_HEADER) or "").lower() == "agent",
+        node_type=new_node.node_type,
+    )
     await job_queue.enqueue(enqueue_node_job, str(new_node.id))
     return new_node
 

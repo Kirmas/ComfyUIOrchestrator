@@ -1,5 +1,6 @@
 import { TripoConnection } from "./TripoConnection";
 import { BridgeSection } from "./BridgeSend";
+import { PowerSection } from "./PowerControl";
 import { useEffect, useRef, useState } from "react";
 import { assetsApi, backendsApi, capabilitiesApi, nodeTemplatesApi, projectsApi, systemApi } from "../api/endpoints";
 import { NodeTypeDescription } from "./NodeTypeDescription";
@@ -1495,6 +1496,7 @@ export function Settings() {
       <NotificationsSection />
       <TripoConnection />
       <BridgeSection />
+      <PowerSection />
       <StorageSection />
       <BackendsSection items={backends} reload={reloadBackends} />
       <NodeTypesSection

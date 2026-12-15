@@ -13,6 +13,7 @@ import { DesignDoc, type DocLanding, type DocLang } from "./components/DesignDoc
 import { Grid } from "./components/Grid";
 import { Logs } from "./components/Logs";
 import { ProjectsPage } from "./components/ProjectsPage";
+import { PowerBanner, PowerButton } from "./components/PowerControl";
 import { Scenes } from "./components/Scenes";
 import { Storage } from "./components/Storage";
 import { Settings } from "./components/Settings";
@@ -295,8 +296,10 @@ export default function App() {
             {t("app.settings")}
           </button>
           <ConnectionBar />
+          <PowerButton onOpen={() => setMenuOpen(false)} />
         </div>
       </div>
+      <PowerBanner />
       {view === "projects" ||
       (!projectId && (view === "grid" || view === "board" || view === "doc" || view === "storage")) ||
       (view === "gdoc" && !globalDoc) ? (

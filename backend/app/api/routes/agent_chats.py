@@ -32,6 +32,7 @@ from app.config import get_settings
 from app.api.routes.assets import resolve_download_name
 from app.api.routes.nodes import upload_asset_to_node
 from app.db.base import get_db
+from app.core.proxmox_power import power_manager
 from app.core.storage import get_storage
 from app.core.asset_preview import build_fit
 from app.db.models import Asset, Project
@@ -300,7 +301,9 @@ async def delete_chat(chat_id: str):
 @router.post("/{chat_id}/messages")
 async def post_message(chat_id: str, payload: AgentMessage):
     # Files can be tens of MB: longer than the usual 30 s to hand them over.
-    return await _call("POST", f"/chats/{chat_id}/messages", json=payload.model_dump(), timeout=httpx.Timeout(600.0))
+    body = payload.model_dump()
+    body["text"] = await power_manager.on_chat_message(chat_id, payload.text, task_update=payload.task_update)
+    return await _call("POST", f"/chats/{chat_id}/messages", json=body, timeout=httpx.Timeout(600.0))
 
 
 @router.post("/{chat_id}/queue/{qid}/now")

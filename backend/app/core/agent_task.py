@@ -227,7 +227,13 @@ class AgentTaskBackend:
         self._forget_old()
         TASKS[chat_id] = state
         try:
-            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": build_task_prompt(chat_id, project_name, inputs)})
+            from app.core.proxmox_power import power_manager
+
+            prompt_text = build_task_prompt(chat_id, project_name, inputs)
+            cancel_notice = power_manager.pop_pending_task_notice(state.node_id)
+            if cancel_notice:
+                prompt_text = f"{cancel_notice}\n\n{prompt_text}"
+            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": prompt_text})
         except BaseException:  # incl. a cancel arriving mid-submit: don't leave an orphan chat behind
             TASKS.pop(chat_id, None)
             await self._try(_api("DELETE", f"/api/agent-chats/{chat_id}"))

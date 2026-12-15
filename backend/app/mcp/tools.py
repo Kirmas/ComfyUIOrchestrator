@@ -1971,3 +1971,48 @@ def register_mesh_workflow(slug):
 
 for mesh_slug in studio.tripo_nodes.GENERATORS:
     register_mesh_workflow(mesh_slug)
+
+
+# ---------- Proxmox host power management ----------
+
+
+@mcp_server.tool()
+async def schedule_server_shutdown(
+    reason: str = "",
+    chat_id: str | None = None,
+    delay_seconds: int | None = None,
+) -> dict:
+    """Schedule a graceful shutdown of the Proxmox host running this orchestrator.
+
+    Use this ONLY when the person asked you to shut down the server after
+    finishing your task (or when your chat cancelled an earlier scheduled
+    shutdown and you are now finished). Blocked while Night Mode is active.
+
+    Does not shut down immediately: the orchestrator waits until your current
+    turn and any other active jobs/chats become idle, then sends a Web Push
+    notification and runs a countdown (default 60 s) with a Cancel banner before
+    telling Proxmox to power off. Still write your final reply after calling
+    this tool.
+    """
+    resolved_chat = chat_id or _tripo_chat()
+    payload: dict = {"reason": reason, "immediate": False}
+    if resolved_chat:
+        payload["chat_id"] = resolved_chat
+    if delay_seconds is not None:
+        payload["delay_seconds"] = delay_seconds
+    res = await _post("/api/system/power/shutdown", payload)
+    return {"configured": res["config"]["configured"], "status": res["status"]}
+
+
+@mcp_server.tool()
+async def cancel_server_shutdown(reason: str = "") -> dict:
+    """Cancel a pending or counting-down Proxmox host shutdown."""
+    res = await _post("/api/system/power/cancel", {"reason": reason})
+    return {"configured": res["config"]["configured"], "status": res["status"]}
+
+
+@mcp_server.tool()
+async def get_server_shutdown_status() -> dict:
+    """Read whether Proxmox power control is configured and the current shutdown state."""
+    res = await _get("/api/system/power")
+    return {"configured": res["config"]["configured"], "status": res["status"]}

@@ -16,6 +16,7 @@ from app.core.auth import auth_middleware
 from app.core.blender_scene import scene_manager, scene_sweeper_loop
 from app.core.heartbeat import heartbeat_loop
 from app.core.logging_setup import configure_logging
+from app.core.proxmox_power import power_manager
 from app.core.queue import job_queue
 from app.mcp import tools  # noqa: F401 -- importing registers the MCP tools
 from app.mcp.client import set_app
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI):
     # processes, so mark them closed, then keep an eye on idle/memory/TTL.
     await scene_manager.recover()
     scene_task = asyncio.create_task(scene_sweeper_loop())
+    power_task = asyncio.create_task(power_manager.monitor_loop())
     # The MCP session manager owns the streamable-HTTP transport's own
     # background state; it has to be entered for /mcp to answer at all.
     async with mcp_server.session_manager.run():
@@ -74,6 +76,7 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(studio_watch, delivery_task, return_exceptions=True)
     heartbeat_task.cancel()
     scene_task.cancel()
+    power_task.cancel()
     await scene_manager.shutdown()
     await job_queue.stop()
 

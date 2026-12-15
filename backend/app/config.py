@@ -95,6 +95,16 @@ class Settings(BaseSettings):
     agent_runner_url: str = "http://127.0.0.1:8765"
     agent_mcp_url: str = "http://127.0.0.1:8000/mcp/"
 
+    # Proxmox VE host power management (core/proxmox_power.py). Optional;
+    # configured via Settings (persisted to backend/.env via env_file.py) or
+    # directly in .env. Token should only hold Sys.PowerMgmt on /nodes/<node>.
+    proxmox_url: str = ""
+    proxmox_node: str = ""
+    proxmox_token_id: str = ""
+    proxmox_token_secret: str = ""
+    proxmox_verify_ssl: bool = False
+    proxmox_shutdown_delay_seconds: int = 60
+
     @model_validator(mode="after")
     def _resolve_relative_paths(self) -> "Settings":
         if self.database_url.startswith("sqlite") and ":///" in self.database_url:

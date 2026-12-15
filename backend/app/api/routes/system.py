@@ -2,17 +2,19 @@ import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.core import storage_gc, storage_migration
+from app.core import proxmox_power, storage_gc, storage_migration
 from app.core import asset_prefix, asset_response
 from app.core.glb_dedup import deduplicate_glb_vertices
 from app.core.storage import build_asset_url, get_storage
 from app.api.routes.assets import to_asset_read
 from app.db.base import get_db
 from app.db.models import Asset, AssetKind, Project
+from app.mcp.client import AGENT_ACTOR_HEADER
 from app.schemas.schemas import AssetRead
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -66,6 +68,7 @@ async def migrate(body: dict):
         raise HTTPException(409, str(exc)) from exc
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
+    await proxmox_power.power_manager.on_new_node_job("storage_migration", is_agent=False)
     return storage_migration.get_status()
 
 
@@ -319,3 +322,87 @@ async def dedup_meshes(body: dict | None = None, db: AsyncSession = Depends(get_
         "total_bytes_after": total_b_after,
         "items": items,
     }
+
+
+# ---------- Proxmox host power management ----------
+
+
+class PowerConfigUpdate(BaseModel):
+    url: str | None = None
+    node: str | None = None
+    token_id: str | None = None
+    token_secret: str | None = None
+    clear_token_secret: bool = False
+    verify_ssl: bool | None = None
+    delay_seconds: int | None = None
+
+
+class PowerShutdownRequest(BaseModel):
+    reason: str = Field(default="", max_length=300)
+    delay_seconds: int | None = None
+    immediate: bool = False
+    chat_id: str | None = None
+
+
+class PowerCancelRequest(BaseModel):
+    reason: str = Field(default="", max_length=300)
+
+
+def _is_agent(request: Request) -> bool:
+    return (request.headers.get(AGENT_ACTOR_HEADER) or "").lower() == "agent"
+
+
+@router.get("/power")
+async def get_power_status():
+    return {
+        "config": proxmox_power.get_config(),
+        "status": proxmox_power.power_manager.get_status(),
+    }
+
+
+@router.put("/power/config")
+async def update_power_config(payload: PowerConfigUpdate, request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot modify Proxmox power configuration")
+    try:
+        cfg = proxmox_power.update_config(
+            url=payload.url,
+            node=payload.node,
+            token_id=payload.token_id,
+            token_secret=payload.token_secret,
+            clear_token_secret=payload.clear_token_secret,
+            verify_ssl=payload.verify_ssl,
+            delay_seconds=payload.delay_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"config": cfg, "status": proxmox_power.power_manager.get_status()}
+
+
+@router.post("/power/test")
+async def test_power_connection(request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot test Proxmox credentials directly")
+    return await proxmox_power.test_connection()
+
+
+@router.post("/power/shutdown")
+async def schedule_power_shutdown(payload: PowerShutdownRequest, request: Request):
+    is_agent = _is_agent(request)
+    status = await proxmox_power.power_manager.schedule(
+        reason=payload.reason,
+        delay_seconds=payload.delay_seconds,
+        requested_by="agent" if is_agent else "user",
+        chat_id=payload.chat_id,
+        immediate=payload.immediate,
+    )
+    return {"config": proxmox_power.get_config(), "status": status}
+
+
+@router.post("/power/cancel")
+async def cancel_power_shutdown(request: Request, payload: PowerCancelRequest | None = None):
+    is_agent = _is_agent(request)
+    default_reason = "Cancelled by agent" if is_agent else "Cancelled by user"
+    reason = payload.reason.strip() if payload and payload.reason.strip() else default_reason
+    status = await proxmox_power.power_manager.cancel(reason=reason)
+    return {"config": proxmox_power.get_config(), "status": status}
