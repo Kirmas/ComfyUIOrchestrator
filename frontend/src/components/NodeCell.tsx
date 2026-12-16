@@ -568,9 +568,36 @@ export function FullSizeModal({
   onDiscard?: () => void;
 }) {
   const t = useT();
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const downOnEmptyRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return createPortal(
-    <div className="image-modal-backdrop" onClick={onClose}>
-      <div className="image-modal-content image-modal-fullscreen" onClick={(e) => e.stopPropagation()}>
+    <div
+      ref={backdropRef}
+      className="image-modal-backdrop"
+      onPointerDown={(e) => {
+        downOnEmptyRef.current = e.target === backdropRef.current || e.target === contentRef.current;
+      }}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (downOnEmptyRef.current && (e.target === backdropRef.current || e.target === contentRef.current)) {
+          onClose();
+        }
+        downOnEmptyRef.current = false;
+      }}
+    >
+      <div ref={contentRef} className="image-modal-content image-modal-fullscreen">
         <button type="button" className="image-modal-close" onClick={onClose} title={t("cell.closeFullSize")}>
           ×
         </button>
@@ -603,7 +630,7 @@ export function FullSizeModal({
             <audio src={url} controls autoPlay />
           </div>
         ) : (
-          <ZoomableImage src={url} />
+          <ZoomableImage src={url} onBackdropClick={onClose} />
         )}
         {(onSelect || onDiscard) && (
           <div className="candidate-actions">

@@ -3503,6 +3503,11 @@ th, td {
   object-fit: contain;
 }
 
+.agent-media-preview-link {
+  display: inline-block;
+  cursor: zoom-in;
+}
+
 .agent-generated-images img {
   max-width: min(100%, 560px);
   max-height: 560px;

@@ -30,6 +30,7 @@ import { loadChatDraft, saveChatDraft } from "../chatDrafts";
 import type { AgentNodeRef, AgentSceneView } from "../state/agentDock";
 import { cx } from "../utils";
 import { MeshAssetPreview } from "./MeshAssetPreview";
+import { FullSizeModal } from "./NodeCell";
 
 const LAST_CHAT_KEY = LAST_AGENT_CHAT_KEY;
 // A new chat starts on whatever model was picked last, not always the default.
@@ -1156,6 +1157,7 @@ function ChatMedia({
 }) {
   const t = useT();
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [previewItem, setPreviewItem] = useState<ChatMediaItem | null>(null);
 
   const copyLink = async (item: ChatMediaItem) => {
     try {
@@ -1173,7 +1175,17 @@ function ChatMedia({
         {items.map((item) => (
           <div key={item.id} className="agent-media-item">
             {item.mimeType.startsWith("image/") ? (
-              <a href={item.url} target="_blank" rel="noreferrer">
+              <a
+                href={item.url}
+                target="_blank"
+                rel="noreferrer"
+                className="agent-media-preview-link"
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  setPreviewItem(item);
+                }}
+              >
                 <img src={item.previewUrl ?? item.url} alt={caption || item.name || ""} loading="lazy" />
               </a>
             ) : item.mimeType.startsWith("video/") ? (
@@ -1213,6 +1225,7 @@ function ChatMedia({
         ))}
       </div>
       {caption && <div className="agent-media-caption">{caption}</div>}
+      {previewItem && <FullSizeModal url={previewItem.url} onClose={() => setPreviewItem(null)} />}
     </>
   );
 }

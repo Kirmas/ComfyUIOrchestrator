@@ -12,13 +12,16 @@ export function ZoomableImage({
   src,
   maxWidth = "calc(95vw - 24px)",
   maxHeight = "calc(95vh - 24px)",
+  onBackdropClick,
 }: {
   src: string;
   maxWidth?: string;
   maxHeight?: string;
+  onBackdropClick?: () => void;
 }) {
   const t = useT();
   const containerRef = useRef<HTMLDivElement>(null);
+  const emptyTapRef = useRef<{ x: number; y: number } | null>(null);
   const { view, grabbing, reset, zoomBy, handlers } = usePinchPan(containerRef);
 
   // A freshly opened image should always start fit-to-screen, not wherever the
@@ -32,8 +35,37 @@ export function ZoomableImage({
     <div
       ref={containerRef}
       className="zoomable-image"
-      {...handlers}
-      onDoubleClick={() => (view.zoom > MIN_ZOOM ? reset() : zoomBy(2))}
+      onPointerDown={(e) => {
+        emptyTapRef.current =
+          e.isPrimary && e.target === containerRef.current && view.zoom === MIN_ZOOM
+            ? { x: e.clientX, y: e.clientY }
+            : null;
+        handlers.onPointerDown(e);
+      }}
+      onPointerMove={(e) => {
+        if (emptyTapRef.current && Math.hypot(e.clientX - emptyTapRef.current.x, e.clientY - emptyTapRef.current.y) > 8) {
+          emptyTapRef.current = null;
+        }
+        handlers.onPointerMove(e);
+      }}
+      onPointerUp={handlers.onPointerUp}
+      onPointerCancel={(e) => {
+        emptyTapRef.current = null;
+        handlers.onPointerCancel(e);
+      }}
+      onClick={(e) => {
+        if (onBackdropClick && emptyTapRef.current && e.target === containerRef.current && view.zoom === MIN_ZOOM) {
+          emptyTapRef.current = null;
+          onBackdropClick();
+          return;
+        }
+        emptyTapRef.current = null;
+      }}
+      onDoubleClick={(e) => {
+        if (e.target === containerRef.current && view.zoom === MIN_ZOOM) return;
+        if (view.zoom > MIN_ZOOM) reset();
+        else zoomBy(2);
+      }}
       // Fed to the img's max-width/height via CSS var rather than an inline
       // style on the img itself -- an inline style would win over the
       // fullscreen media query that wants the image to fill the whole phone
