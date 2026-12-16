@@ -142,17 +142,18 @@ class ProjectionMesh:
                     )
                     joint_mats = np.array([worlds[j] @ m for j, m in zip(skin["joints"], inv)], dtype="f4")
                     positions = np.zeros_like(p)
-                    for k in range(4):
-                        if f"JOINTS_{k}" not in attrs:
-                            break
-                        joints = self.accessor(attrs[f"JOINTS_{k}"])
-                        weights = self.accessor(attrs[f"WEIGHTS_{k}"])
-                        for col in range(joints.shape[1]):
-                            active = weights[:, col] > 0
-                            m = joint_mats[joints[active, col]]
-                            positions[active] += (
-                                np.einsum("nij,nj->ni", m[:, :3, :3], p[active]) + m[:, :3, 3]
-                            ) * weights[active, col, None]
+                    # Match the four influences used by the browser's Three.js skinned mesh.
+                    joints = self.accessor(attrs["JOINTS_0"])
+                    weights = self.accessor(attrs["WEIGHTS_0"]).astype("f4", copy=True)
+                    totals = weights.sum(axis=1, keepdims=True)
+                    weights /= np.where(totals > 0, totals, 1)
+                    weights[totals[:, 0] == 0, 0] = 1
+                    for col in range(joints.shape[1]):
+                        active = weights[:, col] > 0
+                        m = joint_mats[joints[active, col]]
+                        positions[active] += (
+                            np.einsum("nij,nj->ni", m[:, :3, :3], p[active]) + m[:, :3, 3]
+                        ) * weights[active, col, None]
                 if "material" not in prim:
                     if not hasattr(self, "_default_material"):
                         materials = self.doc.setdefault("materials", [])

@@ -97,6 +97,11 @@ def _record(records, choice, field):
         if len(matches) == 1:
             return matches[0]
         raise ValueError(f"{field}: the selected projection changed. Choose its source again")
+    # Templates often inherit both the material image and its paint mask.
+    mask_slot = field == "Mask"
+    candidates = [r for r in records if (r["value"]["channel"] == "mask") == mask_slot]
+    if len(candidates) == 1:
+        return candidates[0]
     raise ValueError(f"{field}: multiple projections. Choose the source view in Bake Mesh Maps settings")
 
 

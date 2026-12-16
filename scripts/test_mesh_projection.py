@@ -11,7 +11,7 @@ from app.core.glb_writer import write_glb
 from app.core.job_backend import AssetRef
 from app.core.node_metadata import KEY, PROJECTION, for_output, merge
 from app.core.projection_mesh import ProjectionMesh, png
-from app.core.projection_nodes import _bake, _render, preview
+from app.core.projection_nodes import _record, _bake, _render, preview
 
 
 def sheets():
@@ -40,6 +40,16 @@ def sheets():
 
 
 class ProjectionTest(unittest.TestCase):
+    def test_foreground_blocks_projection(self):
+        mesh = sheets()
+        camera = {"eye": [0.15, 0.1, 3], "target": [0, 0, 0], "fov": 55}
+        ref = _render(mesh, {"camera": camera, "channels": ["base_color"]}, 64, 64)[0]
+        tags = for_output({}, ref, "source", (PROJECTION,))[KEY]
+        edit = png(Image.new("RGB", (64, 64), "lime"))
+        baked = ProjectionMesh(_bake({"mesh": mesh, "image": edit, "texture_size": 64}, {"image": tags})[0].data)
+        self.assertEqual(baked.image(0, "base_color").getpixel((32, 32)), (0, 0, 255, 255))
+        self.assertEqual(baked.image(1, "base_color").getpixel((32, 32)), (0, 255, 0, 255))
+
     def test_upscale_existing_map_before_projection(self):
         mesh = ProjectionMesh(sheets())
         mesh.write_image(0, "base_color", Image.new("RGBA", (16, 8), "blue"))
@@ -49,6 +59,14 @@ class ProjectionTest(unittest.TestCase):
         for requested, expected in [(64, (64, 32)), (16, (16, 8))]:
             result = _bake({"mesh": data, "image": ref.data, "texture_size": requested}, {"image": tags})
             self.assertEqual(ProjectionMesh(result[0].data).image(0, "base_color").size, expected)
+
+    def test_inherited_mask_and_material(self):
+        material = {"value": {"channel": "base_color"}, "sources": ["color"]}
+        mask = {"value": {"channel": "mask"}, "sources": ["mask"]}
+        records = [mask, material]
+        self.assertEqual(_record(records, {}, "image"), material)
+        self.assertEqual(_record(records, {}, "Mask"), mask)
+        self.assertEqual(_record(records, {"source": "mask"}, "image"), mask)
 
     def test_capture_edit_bake(self):
         mesh = sheets()

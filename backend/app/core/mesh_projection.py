@@ -66,13 +66,26 @@ void main() {
     if (clip.w <= 0.0) discard;
     vec3 proj = clip.xyz / clip.w * 0.5 + 0.5;
     if (!inside(proj.xy) || proj.z < 0.0 || proj.z > 1.0) discard;
-    ivec2 pixel = ivec2(proj.xy * vec2(textureSize(visible_faces,0)));
+    vec2 screen = proj.xy * vec2(textureSize(visible_faces,0));
+    ivec2 pixel = ivec2(screen);
+    // During UV rasterization each derivative is per atlas texel. Convert
+    // the depth gradient to camera pixels before comparing with a pixel sample.
+    vec3 dx = dFdx(vec3(screen, proj.z)), dy = dFdy(vec3(screen, proj.z));
+    float det = dx.x * dy.y - dx.y * dy.x;
+    vec2 slope = abs(det) > 1e-12
+        ? vec2(dx.z * dy.y - dy.z * dx.y, dx.x * dy.z - dy.x * dx.z) / det
+        : vec2(0.0);
     ivec4 hit = ivec4(round(texelFetch(visible_faces,pixel,0)*255.0));
     int hit_id = hit.r | (hit.g<<8) | (hit.b<<16) | (hit.a<<24);
     // Adjacent small triangles can share a screen pixel. Compare its actual
     // surface depth as well as its triangle, never paint through empty sky.
     float z = texelFetch(visible_depth,pixel,0).r;
-    if (hit_id == 0 || (hit_id != id && abs(z-proj.z) > 0.000002)) discard;
+    if (hit_id == 0) discard;
+    if (hit_id != id) {
+        vec2 offset = vec2(pixel) + 0.5 - screen;
+        float footprint = dot(abs(offset), abs(slope));
+        if (abs(z - proj.z) > 0.000002 + min(2.0 * footprint, 0.0005)) discard;
+    }
     vec2 top = vec2(proj.x, 1.0-proj.y);
     vec2 edit = (top-frame.xy)/frame.zw, mask = (top-mask_frame.xy)/mask_frame.zw;
     if (!inside(edit) || !inside(mask)) discard;
