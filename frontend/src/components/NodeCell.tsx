@@ -30,6 +30,7 @@ import { MeshThumb, MeshViewer, meshViewUrl, useMeshStill } from "./Mesh3D";
 import { AssetNameDialog } from "./AssetNameDialog";
 import { BridgeSendButton } from "./BridgeSend";
 import { refreshTripoBalance, useTripoBalance } from "./TripoPlan";
+import { refreshGoogleAccount, useGoogleAccount, usd } from "./GoogleAccount";
 import { ReferencePicker } from "./ReferencePicker";
 import { ZoomableImage } from "./ZoomableImage";
 
@@ -1698,6 +1699,20 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
     return () => { active = false; };
   }, [studioOp, node.params]);
 
+  const googleOp = node.node_type?.startsWith("native.google_") ? node.node_type.slice("native.google_".length) : null;
+  const googleAccount = useGoogleAccount(Boolean(googleOp));
+  const googleBalance = googleAccount?.configured ? googleAccount.balance ?? null : null;
+  const [googlePrice, setGooglePrice] = useState<number | null>(null);
+  useEffect(() => {
+    let active = true;
+    setGooglePrice(null);
+    if (googleOp) api.post<{usd:number}>("/api/google/estimate", {operation:googleOp, params:node.params ?? {}})
+      .then(result => { if (active) setGooglePrice(result.usd); }).catch(() => {});
+    return () => { active = false; };
+  }, [googleOp, node.params]);
+  useEffect(() => { if (googleOp && node.status === "done") void refreshGoogleAccount(); }, [googleOp, node.status]);
+  const paidLabel = studioOp ? ` · ≈ ${studioPrice ?? "…"} Tripo` : googleOp ? ` · ≈ ${googlePrice === null ? "…" : usd(googlePrice)}` : "";
+
   const generate = async () => {
     if (studioOp) {
       if (studioPrice === null) return;
@@ -1738,11 +1753,11 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
   const [payConfirmAction, setPayConfirmAction] = useState<null | "generate" | "reroll">(null);
 
   const requestGenerate = () => {
-    if (studioOp || (node.use_api && apiCapability)) setPayConfirmAction("generate");
+    if (studioOp || googleOp || (node.use_api && apiCapability)) setPayConfirmAction("generate");
     else generate();
   };
   const requestReroll = () => {
-    if (node.use_api && apiCapability) setPayConfirmAction("reroll");
+    if (googleOp || (node.use_api && apiCapability)) setPayConfirmAction("reroll");
     else reroll();
   };
   const confirmPaidAction = async () => {
@@ -2052,7 +2067,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       title={canEditParams ? t("cell.editParamsHint") : undefined}
     >
       <div className="node-cell-header">
-        <span title={customLabel ? template?.name : undefined}>{studioOp && <img className="tripo-mark" src="/tripo-studio.png" alt="Tripo" />}{studioOp && !customLabel && !collapseInfo ? displayName.replace(/^Tripo · /, "") : displayName}</span>
+        <span title={customLabel ? template?.name : undefined}>{studioOp && <img className="tripo-mark" src="/tripo-studio.png" alt="Tripo" />}{googleOp && <img className="tripo-mark" src="/google-g.svg" alt="Google" />}{studioOp && !customLabel && !collapseInfo ? displayName.replace(/^Tripo · /, "") : displayName}</span>
         {isNative && !collapseInfo && (
           <span className="native-pill" title={studioOp ? "Tripo Studio MCP" : t("cell.nativeTitle")}>
             {studioOp ? "API" : t("cell.native")}
@@ -2160,8 +2175,8 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
               e.preventDefault();
             }}>
             {[
-              [t("cell.groupNative"), templates.filter(i => i.node_type.startsWith("native.") && !i.node_type.startsWith("native.tripo_"))],
-              [t("cell.groupExternalApi"), templates.filter(i => i.node_type.startsWith("native.tripo_"))],
+              [t("cell.groupNative"), templates.filter(i => i.node_type.startsWith("native.") && !i.node_type.startsWith("native.tripo_") && !i.node_type.startsWith("native.google_"))],
+              [t("cell.groupExternalApi"), templates.filter(i => i.node_type.startsWith("native.tripo_") || i.node_type.startsWith("native.google_"))],
               ...groupTemplatesByCategory(templates).map(([category, items, only]) =>
                 [only ? t("cell.groupTemplates") : t("cell.groupTemplates") + " · " + (category || t("cell.categoryOther")), items] as const),
             ].map(entry => {
@@ -2172,6 +2187,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                   picker.current?.close();
                   void chooseTemplate(item.id);
                 }}>{item.node_type.startsWith("native.tripo_") ? <><img className="tripo-mark" src="/tripo-studio.png" alt="Tripo" />{item.name.replace(/^Tripo · /, "")}</>
+                  : item.node_type.startsWith("native.google_") ? <><img className="tripo-mark" src="/google-g.svg" alt="Google" />{item.name.replace(/^Google · /, "")}</>
                   : (item.node_type.startsWith("native.") ? "⚡ " : "") + item.name}</button>)}
               </section>;
             })}
@@ -2238,7 +2254,6 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                     gates every api_call capability on Node.use_api regardless
                     of backend_mode, so there's nothing this option could do
                     yet. Only offered once it could actually work. */}
-                {node.use_api && apiCapability && <option value="api_only">{t("cell.backendApiOnly")}</option>}
                 <option value="manual">{t("cell.backendManual")}</option>
               </select>
               {node.backend_mode === "manual" && (
@@ -2251,7 +2266,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                 >
                   <option value="">{t("cell.chooseBackend")}</option>
                   {backends
-                    .filter((b) => b.kind !== "api_provider" || (node.use_api && apiCapability))
+                    .filter((b) => b.kind !== "api_provider")
                     .map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.name}
@@ -2262,19 +2277,6 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
             </div>
           )}
 
-          {!isNative && apiCapability && (
-            <div className="field-row">
-              <label title={t("cell.useApiTitle")}>{t("cell.useApi")}</label>
-              <input
-                type="checkbox"
-                checked={node.use_api}
-                onChange={async (e) => {
-                  const updated = await nodesApi.update(node.id, { use_api: e.target.checked });
-                  setNode(updated);
-                }}
-              />
-            </div>
-          )}
         </div>
       )}
 
@@ -2355,7 +2357,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       {template && !collapseInfo && (
         <div className="node-actions" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
           <button className="primary" onClick={requestGenerate} disabled={(!!studioOp && studioPrice === null) || node.status === "queued" || node.status === "running"}>
-            {t("cell.generate")}{studioOp && ` · ≈ ${studioPrice ?? "…"} Tripo`}
+            {t("cell.generate")}{paidLabel}
           </button>
           {(node.status === "queued" || node.status === "running") && (
             <button onClick={cancel} title={t("cell.cancelRunTitle")}>
@@ -2370,6 +2372,11 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
           <button onClick={discard} disabled={node.status === "discarded"}>
             {t("cell.discard")}
           </button>
+          {googleOp && googleBalance !== null && (
+            <span style={{ fontSize: 11, color: googlePrice !== null && googlePrice > googleBalance ? "var(--danger)" : "var(--muted)", alignSelf: "center" }}>
+              {t("google.balanceShort", { balance: usd(googleBalance) })}
+            </span>
+          )}
           {studioOp && studioBalance !== null && (
             <span style={{ fontSize: 11, color: "var(--muted)", alignSelf: "center" }}>
               {t("tripo.balanceShort", { balance: studioBalance.toLocaleString() })}
@@ -2387,10 +2394,16 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
               </div>
               <p style={{ fontSize: 13 }}>
                 {t("cell.paidBodyPrefix")}
-                <strong>{studioOp ? `Tripo Studio · ≈ ${studioPrice ?? "…"}` : apiBackend?.name ?? apiBackend?.provider ?? t("cell.paidApiFallback")}</strong>
+                <strong>{studioOp ? `Tripo Studio · ≈ ${studioPrice ?? "…"}` : googleOp ? `Google · ${String(node.params?.model ?? "")} · ≈ ${googlePrice === null ? "…" : usd(googlePrice)}` : apiBackend?.name ?? apiBackend?.provider ?? t("cell.paidApiFallback")}</strong>
                 {apiCapability?.config.model_id ? ` (${apiCapability.config.model_id as string})` : ""}
                 {t("cell.paidBodySuffix")}
               </p>
+              {googleOp && (
+                <p style={{ fontSize: 12, color: "var(--muted)", marginTop: -4 }}>
+                  {googleBalance !== null ? t("google.balanceShort", { balance: usd(googleBalance) }) : t("google.notSet")}
+                  {" · "}<a href={googleAccount?.billing_url ?? "https://aistudio.google.com/billing"} target="_blank" rel="noopener noreferrer">{t("google.openBilling")} ↗</a>
+                </p>
+              )}
               {studioOp && studioBalance !== null && (
                 <p style={{ fontSize: 12, color: "var(--muted)", marginTop: -4 }}>
                   {t("tripo.balanceShort", { balance: studioBalance.toLocaleString() })}

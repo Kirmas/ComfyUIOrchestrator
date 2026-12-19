@@ -383,3 +383,15 @@ for operation, title in tripo_nodes.OPS.items():
         backend_cls=NativeBackend,
         prompt_instruction="Run this Studio workflow with run_node and the current chat_id. Inputs come from grid cells.",
     )
+
+from app.core import google_nodes
+
+for operation, title in google_nodes.OPS.items():
+    fields = google_nodes.fields(operation)
+    NATIVE_NODE_TYPES["google_" + operation] = NativeNodeType(
+        slug="google_" + operation, name=title, param_schema={"fields": fields},
+        defaults={f["name"]: f["default"] for f in fields if "default" in f},
+        backend_cls=google_nodes.BACKENDS[operation], pick_outputs=True,
+        prompt_instruction="A paid Google Gemini API call (prepaid balance). `prompt` says what to make; optional image "
+                           "slots are references. Run it only when the person asked for it.",
+    )

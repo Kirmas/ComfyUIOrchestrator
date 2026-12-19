@@ -689,7 +689,7 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
     node = await _get(f"/api/nodes/{node_id}")
     if (node.get("node_type") or "").startswith(studio.tripo_nodes.PREFIX):
         return await studio.start_workflow(uuid.UUID(node_id), chat_id, str(uuid.uuid4()), _tripo_chat())
-    use_api = backend == "api"
+    use_api = backend == "api" or (node.get("node_type") or "").startswith("native.google_")
     if use_api and session_mode == "auto":
         node = await _get(f"/api/nodes/{node_id}")
         track = await _get(f"/api/tracks/{node['track_id']}")

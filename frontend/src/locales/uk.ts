@@ -482,6 +482,16 @@ export const uk: Record<TKey, string> = {
   "crash.retry": "Спробувати ще раз",
 
   // --- Settings: language ---------------------------------------------
+  "google.estimated": "Орієнтовний баланс Google API",
+  "google.notSet": "Баланс не задано — введи те, що показує AI Studio",
+  "google.spent": "Витрачено тут: {day} / 24 год · {month} / 30 днів",
+  "google.openBilling": "Глянути баланс в AI Studio",
+  "google.correct": "Поточний баланс $",
+  "google.monthly": "Щомісячний кредит $",
+  "google.resetDay": "День нарахування",
+  "google.hint": "У Google немає API для балансу. Введи раз те, що показує AI Studio; щомісячний кредит AI Pro додається, а витрати цього застосунку віднімаються автоматично. Витрати деінде не видно — час від часу коригуй.",
+  "google.recent": "Останні запити",
+  "google.balanceShort": "Google: ≈ {balance}",
   "tripo.estimated": "Орієнтовний залишок Studio-кредитів",
   "tripo.balanceShort": "Кредитів: ≈ {balance}",
   "tripo.unpriced": "Операції з невідомою ціною",

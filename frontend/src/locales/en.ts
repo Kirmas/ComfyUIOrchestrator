@@ -485,6 +485,16 @@ export const en = {
   "crash.retry": "Try again",
 
   // --- Settings: language ---------------------------------------------
+  "google.estimated": "Estimated Google API balance",
+  "google.notSet": "Balance not set — enter what AI Studio shows",
+  "google.spent": "Spent here: {day} / 24h · {month} / 30 days",
+  "google.openBilling": "Check balance in AI Studio",
+  "google.correct": "Current balance $",
+  "google.monthly": "Monthly credit $",
+  "google.resetDay": "Credit day",
+  "google.hint": "Google has no API for the balance. Enter what AI Studio shows once; the monthly AI Pro credit is added and this app's spending subtracted automatically. Spending from elsewhere isn't seen — correct it now and then.",
+  "google.recent": "Recent calls",
+  "google.balanceShort": "Google: ≈ {balance}",
   "tripo.estimated": "Estimated Studio credits remaining",
   "tripo.balanceShort": "Credits: ≈ {balance}",
   "tripo.unpriced": "Operations with unknown cost",

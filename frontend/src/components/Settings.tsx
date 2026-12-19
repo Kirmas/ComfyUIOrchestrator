@@ -1,3 +1,4 @@
+import { GoogleAccountSection } from "./GoogleAccount";
 import { TripoConnection } from "./TripoConnection";
 import { BridgeSection } from "./BridgeSend";
 import { PowerSection } from "./PowerControl";
@@ -1172,7 +1173,9 @@ function NodeTypeCard({
   const [comfyBackendId, setComfyBackendId] = useState<string | null>(null);
   const [copySourceId, setCopySourceId] = useState("");
   const attachedBackendIds = capabilities.map((c) => c.backend_id);
-  const pickableBackends = backends.filter((b) => !attachedBackendIds.includes(b.id));
+  // Paid APIs are their own native nodes now (Google · Image/Video/...), not a
+  // second instance of a ComfyUI template.
+  const pickableBackends = backends.filter((b) => b.kind !== "api_provider" && !attachedBackendIds.includes(b.id));
   // Existing ComfyUI instances whose workflow this new one can be copied from,
   // instead of re-uploading a (usually identical) workflow.json.
   const copyableSources = capabilities.filter(
@@ -1495,6 +1498,7 @@ export function Settings() {
       <LanguageSection />
       <NotificationsSection />
       <TripoConnection />
+      <GoogleAccountSection />
       <BridgeSection />
       <PowerSection />
       <StorageSection />
