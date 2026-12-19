@@ -18,9 +18,9 @@ from app.db.models import TripoDelivery
 
 ACCOUNT = BASE_DIR / ".tripo-plan.json"
 UPSTREAM = "https://raw.githubusercontent.com/Tripo-Developer/Tripo-Studio-MCP/main/"
-PRICE_HASH = "0312025082f31cb7d079c14f57e3bd256be23e95abef45ebc36b1d9e92897567"
+PRICE_HASH = "e077157617da726ae8297ef36a90ea0f4e73c1949257570822d4ea7866c80133"
 CATALOG_HASH = "ae55bf692306f5bfba54e0389a9788a567a19e1025f5433f224c48020add8ea8"
-PLUGIN_VERSION = "0.1.15"
+PLUGIN_VERSION = "0.1.16"
 monitor = {"alerts": [], "checked": None}
 
 
@@ -47,6 +47,11 @@ def configure(body):
     if body.balance is not None:
         data.update(corrected_at=time.time(), corrected_balance=body.balance)
     save(data, ACCOUNT)
+
+
+async def current_plan():
+    from app.api.routes.tripo import load
+    return load(ACCOUNT).get("plan")
 
 
 async def status():

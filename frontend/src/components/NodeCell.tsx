@@ -29,7 +29,7 @@ import { MultiAngleBuilder } from "./MultiAngleBuilder";
 import { MeshThumb, MeshViewer, meshViewUrl, useMeshStill } from "./Mesh3D";
 import { AssetNameDialog } from "./AssetNameDialog";
 import { BridgeSendButton } from "./BridgeSend";
-import { refreshTripoBalance, useTripoBalance } from "./TripoPlan";
+import { TRIPO_PLANS, refreshTripoBalance, useTripoBalance, useTripoPlan } from "./TripoPlan";
 import { refreshGoogleAccount, useGoogleAccount, usd } from "./GoogleAccount";
 import { ReferencePicker } from "./ReferencePicker";
 import { ZoomableImage } from "./ZoomableImage";
@@ -1687,6 +1687,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
 
   const studioOp = node.node_type?.startsWith("native.tripo_") ? node.node_type.slice("native.tripo_".length) : null;
   const studioBalance = useTripoBalance(Boolean(studioOp));
+  const studioPlan = useTripoPlan(Boolean(studioOp));
   const [studioPrice, setStudioPrice] = useState<number | null>(null);
   const [studioError, setStudioError] = useState("");
   useEffect(() => {
@@ -1871,11 +1872,15 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
                 updateParam(field.name, next);
               }}
             >
-              {(field.options ?? []).map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
+              {(field.options ?? []).map((opt) => {
+                const need = field.option_min_plan?.[opt];
+                const locked = Boolean(need && studioPlan && TRIPO_PLANS.indexOf(studioPlan) < TRIPO_PLANS.indexOf(need));
+                return (
+                  <option key={opt} value={opt} disabled={locked && opt !== node.params[field.name]}>
+                    {locked ? `🔒 ${opt} (${need}+)` : opt}
+                  </option>
+                );
+              })}
             </select>
           ) : field.type === "text" && field.multiline === false ? (
             (() => {

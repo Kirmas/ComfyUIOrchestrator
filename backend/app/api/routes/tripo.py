@@ -209,8 +209,16 @@ class Estimate(BaseModel):
 @router.post("/estimate")
 async def estimate(body: Estimate):
     from app.core import tripo_jobs, tripo_nodes
+    from app.core import tripo_account
     try:
-        return {"credits": tripo_jobs.cost(tripo_nodes.provider_tool(body.operation), tripo_nodes.arguments(body.operation, body.params, False))}
+        tool = tripo_nodes.provider_tool(body.operation)
+        args = tripo_nodes.arguments(body.operation, body.params, False)
+        plan = await tripo_account.current_plan()
+        problem = tripo_nodes.plan_error(tool, args, plan) or (
+            tripo_nodes.plan_error(body.operation, args, plan) if body.operation in tripo_nodes.OP_MIN_PLAN else None)
+        if problem:
+            raise ValueError(problem)
+        return {"credits": tripo_jobs.cost(tool, args)}
     except (ValueError, KeyError) as exc:
         raise HTTPException(422, str(exc)) from exc
 

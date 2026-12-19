@@ -5,6 +5,8 @@ import { useT } from "../i18n";
 type Account = { configured: boolean; plan?: string; monthly?: number; reset_day?: number;
   balance?: number; unknown?: number; alerts: string[]; check_failed?: boolean };
 
+export const TRIPO_PLANS = ["Basic", "Starter", "Pro", "Advanced", "Max"];
+let cachedPlan: string | null = null;
 let cachedBalance: number | null | undefined = undefined;
 let inflightBalance: Promise<number | null> | null = null;
 const balanceListeners = new Set<(b: number | null) => void>();
@@ -17,6 +19,7 @@ function notifyBalance(next: number | null) {
 export function refreshTripoBalance(): Promise<number | null> {
   if (!inflightBalance) {
     inflightBalance = api.get<Account>("/api/tripo/account")
+      .then(a => { cachedPlan = a.configured ? a.plan ?? null : null; return a; })
       .then(a => (a.configured && typeof a.balance === "number" ? a.balance : null))
       .catch(() => null)
       .finally(() => { inflightBalance = null; });
@@ -35,6 +38,12 @@ export function useTripoBalance(enabled: boolean): number | null {
     return () => { balanceListeners.delete(setBalance); };
   }, [enabled]);
   return enabled ? balance : null;
+}
+
+/** Configured Studio plan (null = unknown -> nothing is restricted). */
+export function useTripoPlan(enabled: boolean): string | null {
+  useTripoBalance(enabled);
+  return enabled ? cachedPlan : null;
 }
 
 export function TripoPlan() {

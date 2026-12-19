@@ -26,8 +26,8 @@ MODELING = {"text_to_model", "image_to_model", "multiview_to_model"}
 FETCH = {"get_model_asset": "model", "get_image_asset": "image", "get_motion_asset": "motion", "get_model_export": "export"}
 FIXED = {**dict.fromkeys(FETCH, 0), "complete_model": 0, "import_model": 0, "copy_model": 0, "export_model": 0, "generate_multiview_images": 0,
          "split_image": 0, "upscale_image": 10, "uv_unwrap": 20, "generate_pbr": 5, "segment_model": 40,
-         "smart_low_poly_model": 30, "rig_model": 20, "retarget_model": 10}
-WRITES = {*IMAGE, *MODELING, *FIXED, "complete_model", "remesh_model", "text_to_motion", "texture_model", "texture_upscale"}
+         "rig_model": 20, "retarget_model": 10}
+WRITES = {*IMAGE, *MODELING, *FIXED, "smart_low_poly_model", "complete_model", "remesh_model", "text_to_motion", "texture_model", "texture_upscale"}
 ACTIVE = ("queued", "submitting", "polling", "exporting")
 TERMINAL_FAILURE = {"error", "fail", "failed", "failure", "cancel", "cancelled", "canceled", "expire", "expired", "rejected"}
 # Deployment runs a single uvicorn service. Serialize admission and deduplicate concurrent retries.
@@ -37,6 +37,8 @@ admission_lock = asyncio.Lock()
 def cost(op, args):
     if op in FIXED:
         return FIXED[op]
+    if op == "smart_low_poly_model":
+        return (40 if args.get("quad") else 35) + (20 if args.get("smart_uv") else 0)
     if op == "text_to_motion" and len(args["segments"]) == 1:
         return 20  # multiple segments have no documented unit price
     if op == "texture_upscale":
@@ -129,6 +131,10 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
         key = args["idempotency_key"]
     if not key.strip() or key != key.strip():
         raise ValueError("Invalid idempotency key")
+    from app.core import tripo_account
+    problem = tripo_nodes.plan_error(op, args, await tripo_account.current_plan())
+    if problem:
+        raise ValueError(problem)
     estimate = cost(op, args)
     approved = confirmed
     while True:

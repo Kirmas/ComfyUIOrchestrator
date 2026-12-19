@@ -82,6 +82,8 @@ export interface ParamField {
   };
   when?: { field: string; values: string[] };
   options?: string[];
+  // enum only: option -> minimum Studio plan needed to use it
+  option_min_plan?: Record<string, string>;
   // "text" only: when false, renders a plain single-line <input type="text">
   // without prompt helpers (Refs bar, idea picker, macro preview).
   multiline?: boolean;

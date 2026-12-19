@@ -34,6 +34,33 @@ HD_VERSIONS = {
     "H3.0": ("v3.0-20250812", False, 20000, 1000000, 1000000),
     "H2.5": ("v2.5-20250123", False, 20000, 1000000, 1000000),
 }
+PLANS = ("Basic", "Starter", "Pro", "Advanced", "Max")
+# Minimum plan per Studio credit-rules.md ("unavailable" rows only; soft/uncertain rules are not blocked).
+OPTION_MIN_PLAN = {"P2.0": "Starter"}
+OP_MIN_PLAN = {"uv_unwrap": "Pro", "smart_low_poly_multiview": "Starter", "high_poly_multiview": "Starter"}
+TOOL_MIN_PLAN = {"uv_unwrap": "Pro", "segment_model": "Starter", "upscale_image": "Starter", "multiview_to_model": "Starter"}
+
+
+def plan_error(tool, args, plan):
+    """Why this call is unavailable on `plan`, or None. Unknown plan: no restriction."""
+    if plan not in PLANS:
+        return None
+    need = TOOL_MIN_PLAN.get(tool)
+    if tool in ("image_to_model", "text_to_model", "multiview_to_model"):
+        if args.get("model_version") in ("Nexus-v2.0-20260801", "P-v4.0-20261209"):
+            need = need if need and PLANS.index(need) > 1 else "Starter"
+        if args.get("generate_parts"):
+            need = need if need and PLANS.index(need) > 1 else "Starter"
+    if tool == "smart_low_poly_model":
+        if args.get("smart_uv"):
+            need = "Pro"
+        elif args.get("model_version") == "P-v4.0-20261209":
+            need = "Starter"
+    if need and PLANS.index(plan) < PLANS.index(need):
+        return f"{tool} requires the {need} plan or higher (current: {plan})"
+    return None
+
+
 SMART_BY_ID = {v[0]: v for v in SMART_VERSIONS.values()}
 HD_BY_ID = {v[0]: v for v in HD_VERSIONS.values()}
 
@@ -60,7 +87,8 @@ def fields(op):
     if family == "smart_mesh":
         by = {k: {"max": max_tri, "toggleMax": max_quad} for k, (_, _, max_quad, max_tri) in SMART_VERSIONS.items()}
         result.extend([
-            dict(name="model_version", type="enum", label="Model", options=list(SMART_VERSIONS), default="P2.0"),
+            dict(name="model_version", type="enum", label="Model", options=list(SMART_VERSIONS), default="P2.0",
+                 option_min_plan=OPTION_MIN_PLAN),
             dict(name="face_limit", type="int", label="Smart Mesh polygon count", default=4000, min=500, max=50000,
                  slider=dict(field="model_version", toggle="quad", when=True, default=True, max=25000, by=by)),
             dict(name="quad", type="bool", label="Smart Mesh quads", default=True,
