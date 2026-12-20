@@ -245,7 +245,11 @@ async def create_dashboard(payload: DashboardCreate, db: AsyncSession = Depends(
     """
     node, track = await _claim_pointer_cell(db, payload.node_id)
 
-    dashboard = Dashboard(project_id=track.project_id, name=payload.name or "")
+    dashboard = Dashboard(
+        project_id=track.project_id,
+        name=payload.name or "",
+        asset_only_view=bool(payload.asset_only_view),
+    )
     db.add(dashboard)
     await db.flush()
 
@@ -322,7 +326,7 @@ async def copy_dashboard(dashboard_id: uuid.UUID, payload: DashboardCreate, db: 
         project_id=source.project_id,
         name=payload.name or "",
         start_kind=source.start_kind,
-        asset_only_view=source.asset_only_view,
+        asset_only_view=source.asset_only_view if payload.asset_only_view is None else payload.asset_only_view,
     )
     db.add(dashboard)
     await db.flush()

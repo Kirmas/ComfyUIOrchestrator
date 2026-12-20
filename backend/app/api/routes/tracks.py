@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.routes.dashboards import _owner_chain_reaches_root
 from app.core.grid_layout import compute_layout
 from app.core.grid_scope import scope_start_kind, set_scope_start_kind
 from app.core.track_order import ordered_tracks, scope_of, splice_after, unlink_track
@@ -207,19 +208,20 @@ async def move_tracks_to_dashboard(payload: TracksMove, db: AsyncSession = Depen
                     "A workflow and its own output would end up in different grids -- move them together.",
                 )
 
-    # A smart pointer never rides along -- flat refusal, no reachability
-    # analysis. A pointer is pinned to the dashboard it was created in (that
-    # pinning is what makes the main pointers a spanning tree), and letting a
-    # track carry one across would be a way around it: a pointer moved into its
-    # own subgraph takes the only route in with it. The supported way to have a
-    # pointer somewhere else is to make a new one there and transfer ownership
-    # to it, which is checked properly on its own endpoint.
+    # A smart pointer may ride along into another container as lossless
+    # restructuring. The only structural hazard is moving a container's *owner*
+    # pointer inside itself or inside a container reachable only through it,
+    # which would detach the ownership tree from the main grid -- guarded by
+    # _owner_chain_reaches_root (same rule as nodes.py's _ensure_same_scope).
     for node in scope_nodes:
         if node.track_id in moving and node.subgraph_dashboard_id is not None:
-            raise HTTPException(
-                409,
-                "That selection contains a subgraph pointer, which can't be moved between grids -- create a new pointer where you want it and transfer ownership to it instead.",
-            )
+            dashboard = await db.get(Dashboard, node.subgraph_dashboard_id)
+            if dashboard is not None and dashboard.owner_node_id == node.id:
+                if not await _owner_chain_reaches_root(db, target_dashboard, forbidden_id=node.subgraph_dashboard_id):
+                    raise HTTPException(
+                        409,
+                        "That container can't be moved inside itself or inside a container reachable only through it -- that would cut it off from the main grid.",
+                    )
 
     # Past every refusal, so nothing is mutated on a move that then fails.
     # Track.spawned_from_node_id is provenance, not structure: a row is just a

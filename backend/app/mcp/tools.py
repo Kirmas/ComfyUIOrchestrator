@@ -301,6 +301,37 @@ async def set_node_inputs(node_id: str, inputs: list[dict]) -> dict:
 
 
 @mcp_server.tool()
+async def set_node_exclude_from_preview(node_id: str, exclude: bool) -> dict:
+    """Show or hide an asset node from its parent container dashboard's collage preview.
+
+    Set `exclude=True` on helper/reference cells (e.g. Chart_*, Front/Back/Left/Right)
+    so only the hero asset (e.g. the 3D mesh) appears on the container's cover.
+    """
+    return await _patch(f"/api/nodes/{node_id}", {"exclude_from_dashboard_preview": exclude})
+
+
+@mcp_server.tool()
+async def move_node(
+    node_id: str,
+    track_id: str | None = None,
+    step_index: int | None = None,
+) -> dict:
+    """Move a node to another free cell.
+
+    - Regular nodes can move within the SAME dashboard/grid scope only.
+    - Container pointers (`asset.subgraph`, even human-created ones) can also
+      be moved into another container in the same project as lossless
+      restructuring, as long as the move wouldn't put a container's main
+      pointer inside itself or its own subtree (and the target column is an
+      asset column).
+    - To show a regular asset inside another sub-dashboard without moving or
+      deleting it, use `link_reference_asset`.
+    """
+    payload = {k: v for k, v in {"track_id": track_id, "step_index": step_index}.items() if v is not None}
+    return await _patch(f"/api/nodes/{node_id}", payload)
+
+
+@mcp_server.tool()
 async def delete_node(node_id: str) -> dict:
     """Delete a node from the grid that was created by an agent.
 
@@ -543,6 +574,7 @@ async def create_dashboard(
     step_index: int | None = None,
     name: str = "",
     node_id: str | None = None,
+    asset_only_view: bool = False,
 ) -> dict:
     """Create a brand-new, empty sub-dashboard (its own nested grid) and the
     pointer cell that opens it, in one call.
@@ -558,13 +590,18 @@ async def create_dashboard(
 
     `name` is the only place in this app a container gets a name at all --
     individual nodes and tracks have none. Pass the chart/picture name here,
-    e.g. "Chart_Gambeson". The response's `id` is the new dashboard: pass it as
-    `dashboard_id` to create_track / create_node / get_project_recipe to build
-    out its contents (an asset cell for the source image, a workflow cell next
-    to it, etc.).
+    e.g. "Chart_Gambeson". Set `asset_only_view=True` for an assets-only
+    container (gallery collage preview instead of a single result); you can
+    also toggle it later with `rename_dashboard`. The response's `id` is the
+    new dashboard: pass it as `dashboard_id` to create_track / create_node /
+    get_project_recipe to build out its contents (an asset cell for the source
+    image, a workflow cell next to it, etc.).
     """
     resolved_node_id = await _resolve_or_create_pointer_cell(node_id, track_id, step_index)
-    return await _post("/api/dashboards", {"node_id": resolved_node_id, "name": name})
+    return await _post(
+        "/api/dashboards",
+        {"node_id": resolved_node_id, "name": name, "asset_only_view": asset_only_view},
+    )
 
 
 @mcp_server.tool()

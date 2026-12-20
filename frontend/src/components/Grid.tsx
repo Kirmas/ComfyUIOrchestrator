@@ -1283,17 +1283,28 @@ export function Grid({ projectId }: { projectId: string }) {
    * navigate anyway.
    */
   const moveDestinations = useMemo(() => {
+    // Don't offer any container that lives on a selected row as a destination
+    // for that same selection (you can't move a container into itself).
+    const excludedDashboardIds = new Set<string>();
+    for (const node of Object.values(nodesById)) {
+      if (moveSelection.has(node.track_id) && node.subgraph_dashboard_id) {
+        excludedDashboardIds.add(node.subgraph_dashboard_id);
+      }
+    }
     const out: { id: string | null; label: string }[] = [];
     if (navStack.length > 1) {
       const parent = navStack[navStack.length - 2];
       out.push({ id: parent.dashboardId, label: parent.dashboardId === null ? t("subgraph.mainGrid") : parent.name });
     }
+    const seen = new Set<string | null>(out.map((d) => d.id));
     for (const node of Object.values(nodesById)) {
       const id = node.subgraph_dashboard_id;
-      if (id) out.push({ id, label: dashboardNames[id] || t("subgraph.untitled") });
+      if (!id || excludedDashboardIds.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, label: dashboardNames[id] || t("subgraph.untitled") });
     }
     return out;
-  }, [navStack, nodesById, dashboardNames, t]);
+  }, [navStack, nodesById, dashboardNames, moveSelection, t]);
 
   useEffect(() => {
     const ids = Object.values(nodesById)

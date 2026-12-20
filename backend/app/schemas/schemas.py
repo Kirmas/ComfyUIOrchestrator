@@ -753,6 +753,7 @@ class DashboardCreate(BaseModel):
     # The asset cell that becomes this dashboard's main pointer.
     node_id: uuid.UUID
     name: str = ""
+    asset_only_view: bool | None = None
 
 
 class PointerCreate(BaseModel):

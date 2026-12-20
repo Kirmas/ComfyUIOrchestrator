@@ -15,7 +15,7 @@ from app.core.asset_types import (
     resolve_asset_node,
 )
 from app.core.node_types import resolve_effective_template, slot_count, slot_fields
-from app.api.routes.dashboards import enforce_pointer_deletion
+from app.api.routes.dashboards import _owner_chain_reaches_root, enforce_pointer_deletion
 from app.core.grid_scope import scope_start_kind, set_scope_start_kind
 from app.core.proxmox_power import power_manager
 from app.core.queue import job_queue
@@ -149,21 +149,21 @@ async def _ensure_output_binding(db: AsyncSession, node: Node, target_track_id, 
         raise denied
 
 
-async def _ensure_same_scope(db: AsyncSession, node: Node, target_track_id) -> None:
-    """A node stays in the grid scope it already lives in.
+async def _ensure_same_scope(db: AsyncSession, node: Node, target_track_id, target_step: int) -> None:
+    """Guard cross-dashboard moves on PATCH /api/nodes/{id}.
 
-    Positions (row order, step_index, row-spans, output binding) only mean
-    anything within one dashboard, so relocating a single node across scopes
-    would silently strand its creator/output relationships in a coordinate
-    space they no longer share. Moving finished work between dashboards is
-    meant to be a deliberate whole-track operation, not a side effect of a
-    generic PATCH.
+    Regular nodes stay in the grid scope they already live in: positions
+    (row order, step_index, row-spans, output binding) only mean anything
+    within one dashboard, so relocating a single node across scopes would
+    silently strand its creator/output relationships.
 
-    This is also what pins a smart pointer to the dashboard it was created in
-    -- rule 1 of the ownership tree in api/routes/dashboards.py, without which
-    a pointer could be carried somewhere unreachable and take its subgraph with
-    it. POST /api/nodes/{id}/move can't cross scopes at all (it indexes into
-    one scope's ordered track list), so this only has to guard PATCH.
+    Container pointers (`asset.subgraph`, `subgraph_dashboard_id` set) are the
+    safe exception: they carry no creator/output binding and own no Asset rows
+    directly, so moving one into another container in the same project is
+    lossless restructuring (even for human-created containers). The only
+    structural hazard is moving a container's *owner* pointer inside itself
+    or inside a container reachable only through it, which would detach the
+    ownership tree from the main grid -- guarded by _owner_chain_reaches_root.
     """
     if target_track_id == node.track_id:
         return
@@ -173,9 +173,26 @@ async def _ensure_same_scope(db: AsyncSession, node: Node, target_track_id) -> N
         raise HTTPException(404, "Track not found")
     if current is not None and current.dashboard_id == target.dashboard_id:
         return
-    if node.subgraph_dashboard_id is not None:
-        raise HTTPException(409, "A subgraph pointer can't leave the dashboard it was created in.")
-    raise HTTPException(409, "A node can't be moved into a different dashboard.")
+    if node.subgraph_dashboard_id is None:
+        raise HTTPException(409, "A node can't be moved into a different dashboard.")
+    if current is None or current.project_id != target.project_id:
+        raise HTTPException(409, "A container pointer can only move within the same project.")
+    if node.created_by_node_id is not None:
+        raise HTTPException(409, "A workflow's own output can't be moved into a different dashboard.")
+    target_start_kind = await scope_start_kind(db, target.project_id, target.dashboard_id)
+    if target_start_kind is not None and _kind_for_step(target_start_kind, target_step) != NodeKind.asset:
+        raise HTTPException(409, "That column holds workflow cells -- a container pointer needs an asset column.")
+    dashboard = await db.get(Dashboard, node.subgraph_dashboard_id)
+    if dashboard is not None and dashboard.owner_node_id == node.id:
+        if not await _owner_chain_reaches_root(db, target.dashboard_id, forbidden_id=node.subgraph_dashboard_id):
+            raise HTTPException(
+                409,
+                "That container can't be moved inside itself or inside a container reachable only through it -- that would cut it off from the main grid.",
+            )
+    if target_start_kind is None:
+        await set_scope_start_kind(
+            db, target.project_id, target.dashboard_id, NodeKind.asset if target_step % 2 == 0 else NodeKind.workflow
+        )
 
 
 async def _is_locked(db: AsyncSession, node_id) -> bool:
@@ -806,8 +823,8 @@ async def update_node(node_id: uuid.UUID, payload: NodeUpdate, db: AsyncSession 
     if payload.track_id is not None or payload.step_index is not None:
         target_track_id = payload.track_id if payload.track_id is not None else node.track_id
         target_step = payload.step_index if payload.step_index is not None else node.step_index
-        await _ensure_same_scope(db, node, target_track_id)
         await _ensure_slot_free(db, target_track_id, target_step, exclude_node_id=node.id)
+        await _ensure_same_scope(db, node, target_track_id, target_step)
         await _ensure_output_binding(db, node, target_track_id, target_step, is_move=True)
 
     data = payload.model_dump(mode="json", exclude_unset=True)
