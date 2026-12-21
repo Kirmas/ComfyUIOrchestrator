@@ -452,6 +452,10 @@ input, select, textarea {
   text-decoration: none;
 }
 
+.copy-link-button {
+  right: 56px;
+}
+
 .refresh-button {
   right: auto;
   left: 30px;
@@ -806,6 +810,24 @@ input, select, textarea {
      fills the whole screen and comes later in the DOM, so without this it
      would paint over the close button and swallow its taps. */
   z-index: 10;
+}
+
+.image-modal-copy-link {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 10;
+  background: rgba(0, 0, 0, 0.75);
+  color: white;
+  border: none;
+  border-radius: 16px;
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.image-modal-copy-link:hover {
+  background: rgba(0, 0, 0, 0.9);
 }
 
 /* Send to Unreal / Blender (BridgeSend.tsx), just left of the close button. */
@@ -1267,6 +1289,10 @@ th, td {
 
   .download-button {
     right: 42px;
+  }
+
+  .copy-link-button {
+    right: 80px;
   }
 
   .refresh-button {
@@ -3404,7 +3430,21 @@ th, td {
   min-width: 0;
 }
 
+.agent-input-tools {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-shrink: 0;
+}
+
 @container (max-width: 620px) {
+  .agent-input-tools {
+    display: grid;
+    grid-auto-flow: column;
+    grid-template-rows: repeat(2, auto);
+    gap: 4px;
+  }
+
   .agent-compact-wrap {
     position: relative;
   }
@@ -3631,6 +3671,16 @@ th, td {
 
 .agent-attach {
   padding: 6px 8px;
+}
+
+.agent-attach.listening {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.agent-attach.speaking {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .agent-stop {

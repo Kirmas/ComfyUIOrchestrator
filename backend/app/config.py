@@ -78,6 +78,12 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = ["http://localhost:5173"]
 
+    # Optional Google Cloud Text-to-Speech (used by /api/agent-chats/tts;
+    # when unset, the frontend falls back to browser speechSynthesis).
+    google_tts_api_key: str | None = None
+    google_tts_voice_uk: str = "uk-UA-Chirp3-HD-Aoede"
+    google_tts_voice_en: str = "en-US-Chirp3-HD-Aoede"
+
     # Host header values the MCP server (/mcp) accepts -- DNS-rebinding
     # protection (mcp SDK's TransportSecuritySettings) rejects any request
     # whose Host doesn't match one of these, which is correct but means the

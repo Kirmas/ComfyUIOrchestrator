@@ -1,7 +1,7 @@
 import { LAST_AGENT_CHAT_KEY } from "../agentNav";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { agentChatsApi, nodesApi } from "../api/endpoints";
-import { useT } from "../i18n";
+import { useLangStore, useT } from "../i18n";
 import type { TKey } from "../locales/en";
 import { renderMarkdown } from "../markdown";
 import { openPlace, type PlaceKind } from "../nodeNav";
@@ -28,7 +28,7 @@ import type {
 } from "../types";
 import { loadChatDraft, saveChatDraft } from "../chatDrafts";
 import type { AgentNodeRef, AgentSceneView } from "../state/agentDock";
-import { cx } from "../utils";
+import { copyTextToClipboard, cx, toAbsoluteUrl } from "../utils";
 import { MeshAssetPreview } from "./MeshAssetPreview";
 import { FullSizeModal } from "./NodeCell";
 
@@ -42,6 +42,92 @@ const lastEffortKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAge
 const lastFastKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentFast:${provider}`;
 const lastOrchestratorKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentOrchestrator:${provider}`;
 const LIMITS_POLL_MS = 30000;
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+const AUTO_SPEAK_KEY = "comfy-orchestrator:agentAutoSpeak";
+
+function pickBestVoice(voices: SpeechSynthesisVoice[], langPrefix: string): SpeechSynthesisVoice | null {
+  const matching = voices.filter((v) => v.lang.toLowerCase().startsWith(langPrefix.toLowerCase()));
+  if (!matching.length) return null;
+  const score = (v: SpeechSynthesisVoice) => {
+    const n = v.name.toLowerCase();
+    let s = 0;
+    if (n.includes("natural") || n.includes("neural")) s += 4;
+    if (n.includes("online") || n.includes("google")) s += 2;
+    if (!v.localService) s += 1;
+    return s;
+  };
+  return [...matching].sort((a, b) => score(b) - score(a))[0] ?? null;
+}
+
+function stripMarkdownForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/[*_~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitSpeechChunks(text: string, maxLen = 220): string[] {
+  if (text.length <= maxLen) return [text];
+  const sentences = text.split(/(?<=[.!?…])\s+/);
+  const chunks: string[] = [];
+  let current = "";
+  for (const s of sentences) {
+    if (!s) continue;
+    if (current && current.length + 1 + s.length > maxLen) {
+      chunks.push(current);
+      current = s;
+    } else {
+      current = current ? `${current} ${s}` : s;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
 // Each read runs `<cli> --version` for every CLI; the newest version is cached
 // an hour in the runner anyway.
 const CLI_VERSIONS_POLL_MS = 10 * 60 * 1000;
@@ -500,28 +586,6 @@ function onNodeLinkClick(ev: React.MouseEvent) {
   openPlace(a.dataset.place as PlaceKind, a.dataset.id);
 }
 
-async function copyChatText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // The app can be served over plain HTTP on the LAN.
-    const field = document.createElement("textarea");
-    field.value = text;
-    field.readOnly = true;
-    field.style.position = "fixed";
-    field.style.opacity = "0";
-    document.body.append(field);
-    const focused = document.activeElement;
-    try {
-      field.select();
-      if (!document.execCommand("copy")) throw new Error("Clipboard copy failed");
-    } finally {
-      field.remove();
-      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
-    }
-  }
-}
-
 function ChatMarkdown({ text, isNodeId }: { text: string; isNodeId: (id: string) => PlaceKind | null }) {
   const t = useT();
   const copyLabel = t("common.copy");
@@ -542,7 +606,7 @@ function ChatMarkdown({ text, isNodeId }: { text: string; isNodeId: (id: string)
         if (button.dataset.copying) return;
         button.dataset.copying = "true";
         try {
-          await copyChatText(code.textContent ?? "");
+          await copyTextToClipboard(code.textContent ?? "");
           button.textContent = t("agent.copied");
         } catch {
           button.textContent = t("agent.copyCodeFailed");
@@ -1161,7 +1225,7 @@ function ChatMedia({
 
   const copyLink = async (item: ChatMediaItem) => {
     try {
-      await copyChatText(item.url);
+      await copyTextToClipboard(toAbsoluteUrl(item.url));
       setCopiedId(item.id);
       setTimeout(() => setCopiedId((c) => (c === item.id ? null : c)), 2000);
     } catch {
@@ -1337,9 +1401,21 @@ export function ChatView({
   dock?: ChatDockExtras;
 }) {
   const t = useT();
+  const uiLang = useLangStore((s) => s.lang);
   const { events, connected } = useChatEvents(chat.id);
   const isNodeId = useKnownNodeIds(events.flatMap((e) => (e.type === "text" || e.type === "user" ? [e.text] : [])));
   const [draft, setDraft] = useState("");
+  const [listening, setListening] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(() => localStorage.getItem(AUTO_SPEAK_KEY) === "1");
+  const [googleTtsAvailable, setGoogleTtsAvailable] = useState(false);
+  const [ttsVoices, setTtsVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [speakingSeq, setSpeakingSeq] = useState<number | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceBaseRef = useRef("");
+  const lastSpokenTurnSeqRef = useRef<number | null>(null);
+  const speakTokenRef = useRef(0);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [fileAttachments, setFileAttachments] = useState<FileAttachment[]>([]);
   // 0..1 while a message with files is being uploaded; null otherwise.
@@ -1588,7 +1664,222 @@ export function ChatView({
   const refs = dock?.refs ?? [];
   const sceneView = dock?.sceneView ?? null;
   const canAttach = !!(chat.accepts_images || chat.accepts_files);
+
+  useEffect(() => {
+    agentChatsApi.ttsStatus().then((r) => setGoogleTtsAvailable(r.available)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const load = () => setTtsVoices(window.speechSynthesis.getVoices());
+    load();
+    window.speechSynthesis.addEventListener?.("voiceschanged", load);
+    return () => window.speechSynthesis.removeEventListener?.("voiceschanged", load);
+  }, []);
+
+  const stopAudio = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    lastSpokenTurnSeqRef.current = null;
+    return () => {
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
+      setListening(false);
+      speakTokenRef.current += 1;
+      stopAudio();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      setSpeakingSeq(null);
+    };
+  }, [chat.id]);
+
+  const stopSpeaking = () => {
+    speakTokenRef.current += 1;
+    stopAudio();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingSeq(null);
+  };
+
+  const speakBrowser = (clean: string, seq: number, token: number) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      if (speakTokenRef.current === token) setSpeakingSeq(null);
+      alert(t("agent.ttsUnsupported"));
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const chunks = splitSpeechChunks(clean);
+    const cyr = (clean.match(/[а-яА-ЯіІїЇєЄґҐ]/g) ?? []).length;
+    const lat = (clean.match(/[a-zA-Z]/g) ?? []).length;
+    const detectedLang = cyr > 0 && (cyr >= lat || cyr / Math.max(1, cyr + lat) >= 0.3) ? "uk" : uiLang;
+    const ttsLang = detectedLang === "uk" ? "uk-UA" : "en-US";
+    const voice = pickBestVoice(ttsVoices, detectedLang);
+    setSpeakingSeq(seq);
+    const speakNext = (idx: number) => {
+      if (speakTokenRef.current !== token || idx >= chunks.length) {
+        if (speakTokenRef.current === token) setSpeakingSeq(null);
+        return;
+      }
+      const utter = new SpeechSynthesisUtterance(chunks[idx]);
+      utter.lang = voice?.lang ?? ttsLang;
+      if (voice) utter.voice = voice;
+      utter.onend = () => speakNext(idx + 1);
+      utter.onerror = () => {
+        if (speakTokenRef.current === token) setSpeakingSeq(null);
+      };
+      window.speechSynthesis.speak(utter);
+    };
+    speakNext(0);
+  };
+
+  const speakMessage = async (rawText: string, seq: number) => {
+    const clean = stripMarkdownForSpeech(rawText);
+    if (!clean) return;
+    const token = ++speakTokenRef.current;
+    stopAudio();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    if (googleTtsAvailable) {
+      setSpeakingSeq(seq);
+      try {
+        const blob = await agentChatsApi.ttsAudio(clean.slice(0, 4000), uiLang);
+        if (speakTokenRef.current !== token) return;
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audioUrlRef.current = url;
+        audioRef.current = audio;
+        audio.onended = () => {
+          if (speakTokenRef.current === token) {
+            stopAudio();
+            setSpeakingSeq(null);
+          }
+        };
+        audio.onerror = () => {
+          if (speakTokenRef.current === token) {
+            stopAudio();
+            setSpeakingSeq(null);
+          }
+        };
+        await audio.play();
+        return;
+      } catch {
+        if (speakTokenRef.current !== token) return;
+        stopAudio();
+      }
+    }
+    speakBrowser(clean, seq, token);
+  };
+
+  const toggleAutoSpeak = () => {
+    if (!autoSpeak && !googleTtsAvailable && (typeof window === "undefined" || !("speechSynthesis" in window))) {
+      alert(t("agent.ttsUnsupported"));
+      return;
+    }
+    const next = !autoSpeak;
+    localStorage.setItem(AUTO_SPEAK_KEY, next ? "1" : "0");
+    if (!next) stopSpeaking();
+    setAutoSpeak(next);
+  };
+
+  useEffect(() => {
+    if (!autoSpeak) {
+      lastSpokenTurnSeqRef.current = null;
+      return;
+    }
+    const maxSeq = events.length ? events[events.length - 1].seq : 0;
+    if (lastSpokenTurnSeqRef.current === null) {
+      lastSpokenTurnSeqRef.current = maxSeq;
+      return;
+    }
+    let latestResultIdx = -1;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.seq <= lastSpokenTurnSeqRef.current) break;
+      if (ev.type === "result") {
+        latestResultIdx = i;
+        break;
+      }
+    }
+    if (latestResultIdx === -1) return;
+    lastSpokenTurnSeqRef.current = events[latestResultIdx].seq;
+    // Speak only the final assistant text of the completed turn (skipping intermediate
+    // pre-tool chatter and ignoring non-text turns).
+    for (let i = latestResultIdx - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.type === "user" || ev.type === "result") break;
+      if (ev.type === "text") {
+        speakMessage(ev.text, ev.seq);
+        break;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [events, autoSpeak]);
+
+  const toggleVoice = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      alert(t("agent.voiceUnsupported"));
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = uiLang === "uk" ? "uk-UA" : "en-US";
+    rec.continuous = true;
+    rec.interimResults = true;
+    voiceBaseRef.current = draft;
+    rec.onresult = (e) => {
+      let spoken = "";
+      for (let i = 0; i < e.results.length; i++) {
+        spoken += e.results[i][0].transcript;
+      }
+      const trimmed = spoken.trimStart();
+      const base = voiceBaseRef.current;
+      const sep = base && !/\s$/.test(base) && trimmed ? " " : "";
+      setDraft(base + sep + trimmed);
+    };
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        alert(t("agent.voiceBlocked"));
+      } else if (e.error !== "aborted" && e.error !== "no-speech") {
+        alert(t("agent.voiceError", { error: e.error }));
+      }
+    };
+    rec.onend = () => {
+      recognitionRef.current = null;
+      setListening(false);
+    };
+    try {
+      rec.start();
+      recognitionRef.current = rec;
+      setListening(true);
+    } catch (err) {
+      recognitionRef.current = null;
+      setListening(false);
+      alert(t("agent.voiceError", { error: err instanceof Error ? err.message : String(err) }));
+    }
+  };
+
   const send = async () => {
+    if (recognitionRef.current) {
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+      setListening(false);
+    }
     const text = draft.trim();
     if ((!text && !attachments.length && !fileAttachments.length && !refs.length && !sceneView) || sending || isFrozen) return;
     setSending(true);
@@ -2032,6 +2323,14 @@ export function ChatView({
                     <button
                       type="button"
                       className="agent-msg-action"
+                      title={t(speakingSeq === e.seq ? "agent.ttsStop" : "agent.ttsSpeak")}
+                      onClick={() => (speakingSeq === e.seq ? stopSpeaking() : speakMessage(e.text, e.seq))}
+                    >
+                      {speakingSeq === e.seq ? "⏹" : "🔊"}
+                    </button>
+                    <button
+                      type="button"
+                      className="agent-msg-action"
                       title={t("agent.quoteMessageTitle")}
                       onClick={() => quoteText(e.text)}
                     >
@@ -2401,6 +2700,7 @@ export function ChatView({
             : undefined
         }
       >
+        <div className="agent-input-tools">
         {canAttach && (
           <>
             <button className="agent-attach" title={t(chat.accepts_files ? "agent.attachFiles" : "agent.attach")} disabled={isFrozen || sending} onClick={() => fileRef.current?.click()}>
@@ -2436,6 +2736,28 @@ export function ChatView({
             ↗
           </button>
         )}
+        <button
+          type="button"
+          className={cx("agent-attach", listening && "listening")}
+          title={t(listening ? "agent.voiceStop" : "agent.voiceStart")}
+          aria-label={t(listening ? "agent.voiceStop" : "agent.voiceStart")}
+          aria-pressed={listening}
+          disabled={isFrozen || sending}
+          onClick={toggleVoice}
+        >
+          {listening ? "⏹" : "🎤"}
+        </button>
+        <button
+          type="button"
+          className={cx("agent-attach", autoSpeak && "speaking")}
+          title={t(autoSpeak ? "agent.ttsAutoOn" : "agent.ttsAutoOff")}
+          aria-label={t(autoSpeak ? "agent.ttsAutoOn" : "agent.ttsAutoOff")}
+          aria-pressed={autoSpeak}
+          onClick={toggleAutoSpeak}
+        >
+          {autoSpeak ? "🔊" : "🔇"}
+        </button>
+        </div>
         <textarea
           ref={textareaRef}
           value={draft}

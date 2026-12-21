@@ -17,6 +17,7 @@ stopped while the agent kept working in the runner the whole time.
 
 import asyncio
 import io
+import base64
 import re
 import uuid
 from urllib.parse import quote
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.core import google_nodes
 from app.api.routes.assets import resolve_download_name
 from app.api.routes.nodes import upload_asset_to_node
 from app.db.base import get_db
@@ -130,6 +132,11 @@ class AgentMessage(BaseModel):
     task_update: bool = False
 
 
+class AgentTtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    lang: str = "uk"
+
+
 def _runner() -> httpx.AsyncClient:
     settings = get_settings()
     return httpx.AsyncClient(
@@ -179,6 +186,111 @@ async def ask_person(chat_id: str, tool: str, description: str, details: dict | 
         "timeout": "The person didn't answer within 10 minutes. Nothing was changed.",
         "cancelled": "The chat was stopped. Nothing was changed.",
     }.get(decision, f"Not approved ({decision}). Nothing was changed."))
+
+
+async def _resolve_gemini_key() -> str | None:
+    try:
+        return await google_nodes.api_key()
+    except RuntimeError:
+        return None
+
+
+@router.get("/tts/status")
+async def tts_status():
+    if get_settings().google_tts_api_key:
+        return {"available": True}
+    return {"available": bool(await _resolve_gemini_key())}
+
+
+@router.post("/tts")
+async def synthesize_tts(req: AgentTtsRequest):
+    settings = get_settings()
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(400, "Text is empty")
+    if settings.google_tts_api_key:
+        is_uk = req.lang.lower().startswith("uk")
+        lang_code = "uk-UA" if is_uk else "en-US"
+        voice_name = settings.google_tts_voice_uk if is_uk else settings.google_tts_voice_en
+        payload = {
+            "input": {"text": text},
+            "voice": {"languageCode": lang_code, "name": voice_name},
+            "audioConfig": {"audioEncoding": "MP3"},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+                res = await client.post(
+                    "https://texttospeech.googleapis.com/v1/text:synthesize",
+                    headers={"X-Goog-Api-Key": settings.google_tts_api_key},
+                    json=payload,
+                )
+        except httpx.TransportError as exc:
+            raise HTTPException(502, f"Google TTS unreachable ({exc.__class__.__name__})")
+        if res.status_code != 200:
+            detail = ""
+            try:
+                detail = (res.json().get("error") or {}).get("message") or ""
+            except Exception:
+                pass
+            raise HTTPException(502, f"Google TTS failed ({res.status_code}){': ' + detail if detail else ''}")
+        audio_b64 = res.json().get("audioContent")
+        if not audio_b64:
+            raise HTTPException(502, "Google TTS returned empty audio")
+        return Response(content=base64.b64decode(audio_b64), media_type="audio/mpeg")
+
+    key = await _resolve_gemini_key()
+    if not key:
+        raise HTTPException(503, "No Google API key configured")
+    cyrillic = len(re.findall(r"[а-яА-ЯіІїЇєЄґҐ]", text))
+    latin = len(re.findall(r"[a-zA-Z]", text))
+    use_uk = cyrillic > 0 and (cyrillic >= latin or cyrillic / max(1, cyrillic + latin) >= 0.3)
+    lang_code = "uk-UA" if use_uk else "en-US"
+    model = google_nodes.SPEECH_MODELS[0]  # gemini-3.8-flash-tts
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "languageCode": lang_code,
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}},
+            },
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            res = await client.post(
+                google_nodes.ENDPOINT.format(model=model),
+                headers={"x-goog-api-key": key},
+                json=body,
+            )
+    except httpx.TransportError as exc:
+        raise HTTPException(502, f"Gemini TTS unreachable ({exc.__class__.__name__})")
+    if res.status_code >= 400:
+        detail = ""
+        try:
+            detail = (res.json().get("error") or {}).get("message") or ""
+        except Exception:
+            pass
+        raise HTTPException(502, f"Gemini TTS failed ({res.status_code}){': ' + detail[:300] if detail else ''}")
+    data = res.json()
+    for cand in data.get("candidates", []):
+        for part in cand.get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not inline or not inline.get("data"):
+                continue
+            raw = base64.b64decode(inline["data"])
+            mime = inline.get("mimeType") or inline.get("mime_type") or "audio/wav"
+            if mime.startswith(("audio/L16", "audio/pcm")):
+                rate = 24000
+                if "rate=" in mime:
+                    rate = int(mime.split("rate=")[1].split(";")[0])
+                raw, mime = google_nodes._wav(raw, rate), "audio/wav"
+            mime = mime.split(";")[0]
+            est = google_nodes.estimate("speech", {"prompt": text, "model": model})
+            actual = google_nodes._actual("speech", model, data.get("usageMetadata"), est)
+            await google_nodes.record_spend("speech", model, actual)
+            return Response(content=raw, media_type=mime)
+    raise HTTPException(502, "Gemini TTS returned empty audio")
 
 
 @router.get("")

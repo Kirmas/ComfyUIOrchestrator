@@ -426,6 +426,20 @@ export const systemApi = {
 };
 
 export const agentChatsApi = {
+  ttsStatus: () => api.get<{ available: boolean }>("/api/agent-chats/tts/status"),
+  ttsAudio: async (text: string, lang: string): Promise<Blob> => {
+    const token = getApiToken();
+    const res = await fetch(`${getApiBaseUrl()}/api/agent-chats/tts`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ text, lang }),
+    });
+    if (!res.ok) throw new Error(`TTS failed (${res.status})`);
+    return res.blob();
+  },
   list: () => api.get<AgentChat[]>("/api/agent-chats"),
   providers: () => api.get<{ providers: AgentProviderInfo[] }>("/api/agent-chats/models"),
   kinds: () => api.get<{ kinds: AgentChatKind[] }>("/api/agent-chats/kinds"),
