@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { nodesApi, projectsApi, tracksApi } from "../api/endpoints";
+import { invalidateDashboardFace } from "../assetNodes";
 import type { Annotation, Asset, NodeItem, ProgressEvent, Track } from "../types";
 
 // The API returns tracks already in list order (backend walks the linked
@@ -23,6 +24,18 @@ function scheduleLayoutRefresh() {
     const { projectId, reloadLayout } = useProjectStore.getState();
     if (projectId) reloadLayout(projectId).catch(() => undefined);
   }, 60);
+}
+
+let gridRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleGridRefresh() {
+  if (gridRefreshTimer) clearTimeout(gridRefreshTimer);
+  gridRefreshTimer = setTimeout(() => {
+    const { projectId, dashboardId, loadProject } = useProjectStore.getState();
+    if (!projectId) return;
+    loadProject(projectId, dashboardId)
+      .then(() => useProjectStore.setState((s) => ({ gridVersion: s.gridVersion + 1 })))
+      .catch(() => undefined);
+  }, 250);
 }
 
 type NavEntry = { dashboardId: string | null; name: string };
@@ -80,6 +93,9 @@ interface ProjectState {
   // Comment blocks. Held flat here; the frame each one draws is derived at
   // render time from where its member nodes currently are.
   annotations: Annotation[];
+  // Bumped whenever a server-sent grid_changed reload finishes so local view
+  // metadata (container name / asset_only_view toggle) re-fetches too.
+  gridVersion: number;
 
   loadProject: (projectId: string, dashboardId?: string | null) => Promise<void>;
   // Entry point for mounting a project fresh (initial load, F5, or picking a
@@ -117,6 +133,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   spans: {},
   blockedCells: new Set(),
   annotations: [],
+  gridVersion: 0,
 
   loadProject: async (projectId: string, dashboardId: string | null = null) => {
     const tracks = withRowIndex(await projectsApi.tracks(projectId, dashboardId));
@@ -283,6 +300,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (event.type === "annotations") {
       const pid = get().projectId;
       if (pid) get().reloadAnnotations(pid).catch(() => undefined);
+      return;
+    }
+    if (event.type === "grid_changed") {
+      if (event.dashboard_id) invalidateDashboardFace(event.dashboard_id);
+      scheduleGridRefresh();
       return;
     }
     if (event.type === "node_deleted") {

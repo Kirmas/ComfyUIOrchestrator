@@ -64,7 +64,7 @@ function isPickable(node: NodeItem, outputs: Asset[]): boolean {
 
 export function Grid({ projectId }: { projectId: string }) {
   const t = useT();
-  const { tracks, nodesById, outputsByNode, spans, blockedCells, annotations, dashboardId, navStack, loadProject, restoreProject, reloadTracks, reloadAnnotations, applyProgressEvent, addNode, setNode, removeNode, removeTrack, refreshNodeOutputs, leaveDashboard } =
+  const { tracks, nodesById, outputsByNode, spans, blockedCells, annotations, dashboardId, navStack, gridVersion, loadProject, restoreProject, reloadTracks, reloadAnnotations, applyProgressEvent, addNode, setNode, removeNode, removeTrack, refreshNodeOutputs, leaveDashboard } =
     useProjectStore();
   // Nodes ticked for grouping into a comment block. Shift/Ctrl/Cmd-click on a
   // cell toggles membership; a plain click is left alone so it keeps meaning
@@ -306,7 +306,7 @@ export function Grid({ projectId }: { projectId: string }) {
       setDashboardStartKind(null);
       setDashboardAssetOnlyView(false);
     }
-  }, [dashboardId]);
+  }, [dashboardId, gridVersion]);
 
   useProjectWs(projectId, applyProgressEvent);
 

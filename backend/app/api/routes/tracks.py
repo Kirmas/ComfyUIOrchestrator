@@ -8,6 +8,7 @@ from app.api.routes.dashboards import _owner_chain_reaches_root
 from app.core.grid_layout import compute_layout
 from app.core.grid_scope import scope_start_kind, set_scope_start_kind
 from app.core.track_order import ordered_tracks, scope_of, splice_after, unlink_track
+from app.core.ws_manager import ws_manager
 from app.db.base import get_db
 from app.db.models import Dashboard, Node, NodeStatus, Track
 from app.schemas.schemas import NodeRead, TrackCreate, TrackRead, TracksMove
@@ -47,6 +48,7 @@ async def create_track(payload: TrackCreate, db: AsyncSession = Depends(get_db))
     await splice_after(db, payload.project_id, track, after, at_head=payload.place_at_head, dashboard_id=dashboard_id)
     await db.commit()
     await db.refresh(track)
+    await ws_manager.broadcast(str(track.project_id), {"type": "grid_changed"})
     return track
 
 
@@ -92,9 +94,11 @@ async def delete_track(track_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
                 409,
                 "This row is part of a multi-input workflow's span -- move or remove that workflow first, then delete the row.",
             )
+    project_id = track.project_id
     await unlink_track(db, track)
     await db.delete(track)
     await db.commit()
+    await ws_manager.broadcast(str(project_id), {"type": "grid_changed"})
 
 
 @router.post("/move-to-dashboard", response_model=list[TrackRead])
@@ -271,4 +275,5 @@ async def move_tracks_to_dashboard(payload: TracksMove, db: AsyncSession = Depen
         anchor = track
 
     await db.commit()
+    await ws_manager.broadcast(str(project_id), {"type": "grid_changed"})
     return await ordered_tracks(db, project_id, target_dashboard)

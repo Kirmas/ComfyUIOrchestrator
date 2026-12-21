@@ -39,6 +39,7 @@ from app.core.asset_types import SUBGRAPH_NODE_TYPE, resolve_asset_node
 from app.core.subgraph_copy import copy_dashboard_contents
 from app.core.storage import build_asset_url, get_storage
 from app.core.track_order import ordered_tracks
+from app.core.ws_manager import ws_manager
 from app.api.routes.assets import asset_download_name, clean_name, to_asset_read
 from app.db.models import Asset, Dashboard, Node, NodeKind, NodeStatus, Track
 from app.schemas.schemas import (
@@ -235,6 +236,13 @@ async def _claim_pointer_cell(db: AsyncSession, node_id) -> tuple[Node, Track]:
     return node, track
 
 
+async def _broadcast_grid_changed(project_id, dashboard_id=None) -> None:
+    payload: dict[str, str] = {"type": "grid_changed"}
+    if dashboard_id is not None:
+        payload["dashboard_id"] = str(dashboard_id)
+    await ws_manager.broadcast(str(project_id), payload)
+
+
 @router.post("/dashboards", response_model=DashboardRead, status_code=201)
 async def create_dashboard(payload: DashboardCreate, db: AsyncSession = Depends(get_db)):
     """Turn an existing asset cell into a smart pointer on a brand-new,
@@ -258,6 +266,7 @@ async def create_dashboard(payload: DashboardCreate, db: AsyncSession = Depends(
     dashboard.owner_node_id = node.id
     await db.commit()
     await db.refresh(dashboard)
+    await _broadcast_grid_changed(dashboard.project_id, dashboard.id)
     return await _read(db, dashboard, 0, 1)
 
 
@@ -285,6 +294,7 @@ async def add_pointer(dashboard_id: uuid.UUID, payload: PointerCreate, db: Async
     node.subgraph_dashboard_id = dashboard.id
     await db.commit()
     await db.refresh(dashboard)
+    await _broadcast_grid_changed(dashboard.project_id, dashboard.id)
     return await _read(db, dashboard, await _live_node_count(db, dashboard.id), len(await _pointers_to(db, dashboard.id)))
 
 
@@ -338,6 +348,7 @@ async def copy_dashboard(dashboard_id: uuid.UUID, payload: DashboardCreate, db: 
 
     await db.commit()
     await db.refresh(dashboard)
+    await _broadcast_grid_changed(dashboard.project_id, dashboard.id)
     return await _read(db, dashboard, await _live_node_count(db, dashboard.id), 1)
 
 
@@ -469,6 +480,7 @@ async def rename_dashboard(dashboard_id: uuid.UUID, payload: DashboardRename, db
         dashboard.asset_only_view = payload.asset_only_view
     await db.commit()
     await db.refresh(dashboard)
+    await _broadcast_grid_changed(dashboard.project_id, dashboard.id)
     return await _read(db, dashboard, await _live_node_count(db, dashboard.id), len(await _pointers_to(db, dashboard.id)))
 
 
@@ -500,6 +512,7 @@ async def set_dashboard_result(dashboard_id: uuid.UUID, payload: SetDashboardRes
 
     await db.commit()
     await db.refresh(dashboard)
+    await _broadcast_grid_changed(dashboard.project_id, dashboard.id)
     return await _read(db, dashboard, await _live_node_count(db, dashboard.id), len(await _pointers_to(db, dashboard.id)))
 
 
@@ -532,6 +545,7 @@ async def transfer_ownership(dashboard_id: uuid.UUID, payload: TransferOwnership
     dashboard.owner_node_id = new_owner.id
     await db.commit()
     await db.refresh(dashboard)
+    await _broadcast_grid_changed(dashboard.project_id, dashboard.id)
     return await _read(db, dashboard, await _live_node_count(db, dashboard.id), len(await _pointers_to(db, dashboard.id)))
 
 

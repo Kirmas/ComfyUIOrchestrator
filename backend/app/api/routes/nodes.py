@@ -395,6 +395,7 @@ async def recompute_span(node_id: uuid.UUID, db: AsyncSession = Depends(get_db))
     node.visible_slot_count = new_count
     await db.commit()
     await db.refresh(node)
+    await _broadcast(db, node.track_id, {"type": "grid_changed"})
     return node
 
 
@@ -863,6 +864,7 @@ async def update_node(node_id: uuid.UUID, payload: NodeUpdate, db: AsyncSession 
             await ensure_span_rows(db, node)
     await db.commit()
     await db.refresh(node)
+    await _broadcast(db, node.track_id, {"type": "grid_changed"})
     return node
 
 

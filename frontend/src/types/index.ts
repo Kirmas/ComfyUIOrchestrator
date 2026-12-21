@@ -455,7 +455,11 @@ export type ProgressEvent =
     }
   // Something in the project's comment threads changed -- possibly an agent
   // writing through MCP, which this tab would otherwise never hear about.
-  | { type: "annotations" };
+  | { type: "annotations" }
+  // Something in the project's grid/container structure changed (dashboard
+  // renamed/created/result changed, track created/deleted/moved, node updated
+  // or moved) -- triggers a debounced reload without pressing F5.
+  | { type: "grid_changed"; dashboard_id?: string | null };
 
 // ---------- Template creation wizard ----------
 export interface WorkflowNodeInfo {
