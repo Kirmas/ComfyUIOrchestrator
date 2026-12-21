@@ -66,3 +66,36 @@ export function formatBytes(n: number): string {
   }
   return `${v.toFixed(1)} ${units[i]}`;
 }
+
+/** Resolve a possibly same-origin-relative URL (e.g. "/api/assets/<id>/file?token=...")
+ * into a full http(s)://... URL suitable for sharing outside the browser. */
+export function toAbsoluteUrl(url: string): string {
+  try {
+    return new URL(url, window.location.origin).href;
+  } catch {
+    return url;
+  }
+}
+
+/** Copy plain text to the OS clipboard, with a textarea fallback for plain-HTTP
+ * LAN origins where navigator.clipboard is unavailable. */
+export async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.readOnly = true;
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.append(field);
+    const focused = document.activeElement;
+    try {
+      field.select();
+      if (!document.execCommand("copy")) throw new Error("Clipboard copy failed");
+    } finally {
+      field.remove();
+      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+    }
+  }
+}

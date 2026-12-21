@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ElementType, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { BufferAttribute, LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
+import { CopyLinkButton } from "./CopyLinkButton";
 import { MeshUvLayout } from "./MeshUvLayout";
 import { assetsApi } from "../api/endpoints";
 import { assetDownloadUrl, resolveAssetUrl } from "../api/client";
@@ -297,6 +298,7 @@ export function MeshThumb({
         >
           ⬇
         </a>
+        <CopyLinkButton url={resolveAssetUrl(asset.url)} variant="overlay" />
         <button
           type="button"
           className="zoom-button refresh-button"

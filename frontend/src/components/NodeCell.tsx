@@ -18,6 +18,7 @@ import { backendColors, cx, formatDuration } from "../utils";
 import { capabilityUsesMultiAngleLora } from "../multiAngleLora";
 import { capabilityUsesIdeogram4 } from "../ideogram4";
 import { CaptionBoxEditor, type CaptionBgOption } from "./CaptionBoxEditor";
+import { CopyLinkButton } from "./CopyLinkButton";
 import { MeshProjectionEditor, BakeInputs, mapLabel, type Projection, type MapSettings } from "./MeshProjectionEditor";
 import { CropPreview, type CropBox } from "./CropPreview";
 import { MaskPreview } from "./MaskPreview";
@@ -353,6 +354,7 @@ function CandidatesGrid({
               >
                 ⬇
               </a>
+              <CopyLinkButton url={resolveAssetUrl(asset.url)} variant="overlay" />
               <AssetMetaTag channel={mapLabel(asset)}
                 dims={assetDims(asset, dimsById[asset.id])}
                 backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
@@ -451,6 +453,7 @@ function AssetFaceView({
             >
               ⬇
             </a>
+            <CopyLinkButton url={url} variant="overlay" />
             <AssetMetaTag channel={mapLabel(asset)}
               dims={undefined}
               backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
@@ -524,6 +527,7 @@ function AssetFaceView({
             >
               ⬇
             </a>
+            <CopyLinkButton url={url} variant="overlay" />
             <AssetMetaTag channel={mapLabel(asset)}
               dims={assetDims(asset, dims)}
               backendName={typeof asset.meta.backend_name === "string" ? asset.meta.backend_name : undefined}
@@ -599,6 +603,7 @@ export function FullSizeModal({
       }}
     >
       <div ref={contentRef} className="image-modal-content image-modal-fullscreen">
+        <CopyLinkButton url={url} variant="modal" />
         <button type="button" className="image-modal-close" onClick={onClose} title={t("cell.closeFullSize")}>
           ×
         </button>
@@ -1116,14 +1121,17 @@ function BaseAssetNodeView({
       />
       <div className="node-actions" onClick={(e) => e.stopPropagation()}>
         {outputs.length === 1 && !isCandidatesGrid && (
-          <a
-            className="primary"
-            style={{ textDecoration: "none", padding: "4px 8px" }}
-            href={assetDownloadUrl(outputs[0])}
-            download
-          >
-            {t("cell.download")}
-          </a>
+          <>
+            <a
+              className="primary"
+              style={{ textDecoration: "none", padding: "4px 8px" }}
+              href={assetDownloadUrl(outputs[0])}
+              download
+            >
+              {t("cell.download")}
+            </a>
+            <CopyLinkButton url={resolveAssetUrl(outputs[0].url)} />
+          </>
         )}
         {outputs.length === 0 && !isCandidatesGrid && (
           <button className="primary" onClick={() => fileInputRef.current?.click()} title={t("cell.uploadTitle")}>
