@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.agent_task import INPUT_SLOTS, AgentTaskBackend
+from app.core.agent_task import AGENT_PROVIDERS, INPUT_SLOTS, AgentTaskBackend
 from app.core.projection_nodes import BakeMeshMaps, RenderMeshMaps, IMAGE_SLOTS
 from app.core.native_backend import (
     DEFAULT_TRANSPLANT_FEATHER,
@@ -346,7 +346,7 @@ NATIVE_NODE_TYPES["agent_task"] = NativeNodeType(
         "fields": [
             {"name": "instruction", "type": "text", "label": "What should the agent do?"},
             *[{"name": name, "type": "file", "label": f"Input {i}", "required": False} for i, name in enumerate(INPUT_SLOTS, 1)],
-            {"name": "provider", "type": "enum", "label": "Agent", "options": ["claude", "codex", "agy"], "default": "claude"},
+            {"name": "provider", "type": "enum", "label": "Agent", "options": list(AGENT_PROVIDERS), "default": "claude"},
             {"name": "model", "type": "text", "label": "Model (empty = the agent's own default)", "optional": True, "multiline": False},
         ]
     },

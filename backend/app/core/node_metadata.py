@@ -9,12 +9,22 @@ from typing import Any
 
 KEY = "node_metadata"
 PROJECTION = "mesh_projection"
+# A flag about the JOB itself, kept in Job.input_metadata next to the inherited
+# namespaces: the task is done by the chat that claimed it (agent_task.py). It
+# is not a tag, so merge() skips it and no output asset inherits it.
+SELF_RUN = "agent_self_run"
+
+
+def is_self_run(input_metadata: dict | None) -> bool:
+    return bool((input_metadata or {}).get(SELF_RUN))
 
 
 def merge(groups) -> dict[str, list[dict]]:
     result: dict[str, list[dict]] = {}
     for group in groups:
         for key, entries in (group or {}).items():
+            if key == SELF_RUN:
+                continue
             for entry in entries:
                 values = result.setdefault(key, [])
                 same = next(

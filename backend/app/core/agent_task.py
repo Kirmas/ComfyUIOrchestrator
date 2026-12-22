@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import node_metadata
 from app.core.blender import find_blender_binary
 from app.core.job_backend import AssetInput, AssetRef, CapacityInfo, JobStatus
 from app.core.storage import get_storage
@@ -45,6 +46,7 @@ from app.mcp.client import get_client, raise_for_api_error
 logger = logging.getLogger(__name__)
 
 INPUT_SLOTS = [f"input_{i}" for i in range(1, 7)]
+AGENT_PROVIDERS = ("claude", "codex", "agy")
 POLL_S = 3
 # One nudge, then give up: an agent that stops twice without finishing is not
 # going to; more prompting would only spend more tokens.
@@ -165,6 +167,13 @@ async def _chat_meta(chat_id: str) -> dict | None:
     except Exception as exc:  # the runner being briefly unreachable is not the end of a task
         logger.warning("agent task %s: cannot read chat: %s", chat_id, exc)
         return None
+
+
+async def chat_provider(chat_id: str) -> str | None:
+    """The provider id of an existing agent chat, if valid."""
+    meta = await _chat_meta(chat_id)
+    provider = (meta.get("provider") or "").strip() if meta else ""
+    return provider if provider in AGENT_PROVIDERS else None
 
 
 def _waiting_for_quota(meta: dict) -> bool:
@@ -465,16 +474,88 @@ def _complete_running_state(state: TaskState, deduped: list[str], clean_message:
     return {"task_id": state.task_id, "status": state.status, "accepted_assets": len(state.asset_ids)}
 
 
+async def claim_task_for_chat(node_id: str, chat_id: str) -> dict:
+    """Attach a native.agent_task node to the caller's already-open chat instead
+    of spawning a child chat. No prompt is sent and no idle watcher runs; the
+    agent does the work in its current turn and calls finish_task(task_id=node_id, ...)."""
+    import re
+    from sqlalchemy import delete
+    from app.core.node_types import resolve_effective_template
+    from app.core.ws_manager import ws_manager
+    from app.db.models import Track
+    from app.worker.tasks import resolve_node_inputs
+
+    if not re.fullmatch(r"[0-9a-f]{12}|[0-9a-fA-F-]{36}", chat_id or ""):
+        raise TaskError("A valid current chat_id is required when in_current_chat=True.")
+    try:
+        node_uuid = uuid.UUID(node_id)
+    except ValueError as exc:
+        raise TaskError(f"{node_id!r} is not a valid node id") from exc
+
+    async with async_session_maker() as db:
+        node = await db.get(Node, node_uuid)
+        if node is None or node.status == NodeStatus.discarded:
+            raise TaskError("Node not found.", 404)
+        if node.node_type != "native.agent_task":
+            raise TaskError("in_current_chat is only supported for native.agent_task nodes.", 400)
+        if node.status in (NodeStatus.queued, NodeStatus.running):
+            raise TaskError("Node is already running.", 409)
+        track = await db.get(Track, node.track_id)
+        if track is None:
+            raise TaskError("Track not found.", 404)
+        project_id = str(track.project_id)
+
+        effective = await resolve_effective_template(db, node)
+        slot_metadata: dict = {}
+        await resolve_node_inputs(
+            db, node, effective.param_schema, effective.defaults,
+            by_reference=True, slot_metadata=slot_metadata,
+        )
+        meta = node_metadata.merge(list(slot_metadata.values())) or {}
+        meta[node_metadata.SELF_RUN] = True
+
+        await db.execute(delete(Job).where(Job.node_id == node.id))
+        job = Job(
+            node_id=node.id,
+            status=JobStatusEnum.running,
+            external_job_id=chat_id,
+            progress=0,
+            input_metadata=meta,
+        )
+        db.add(job)
+        node.status = NodeStatus.running
+        node.error = None
+        await db.commit()
+        await db.refresh(job)
+
+    await ws_manager.broadcast(project_id, {"type": "node", "node_id": str(node_uuid), "status": "running"})
+    await ws_manager.broadcast(
+        project_id,
+        {"type": "job", "job_id": str(job.id), "node_id": str(node_uuid), "status": "running", "progress": 0},
+    )
+    logger.info("agent task node %s claimed by current chat %s", node_uuid, chat_id)
+    return {
+        "blocked": False,
+        "node_id": str(node_uuid),
+        "task_id": str(node_uuid),
+        "agent_chat_id": chat_id,
+        "status": "running",
+        "in_current_chat": True,
+        "hint": f'Do the work in this chat, then call finish_task(task_id="{node_uuid}", asset_ids=[...], message="...").',
+    }
+
+
 async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
     """What the agent's finish_task call does. Raises TaskError for the agent to read.
 
-    Works in two situations:
+    Works in three situations:
       1. The task is currently running in memory (normal completion, or resumed
          after a server restart).
       2. The task previously ended in error (e.g. server restart, interrupted
-         turn, watcher gave up) and the agent now hands in real result asset_ids
-         (by task_id or by the native.agent_task node's own id): clears the
-         error and materializes the result into the node.
+         turn, watcher gave up) or was claimed for the current chat, and the
+         agent now hands in real result asset_ids (by task_id or node_id).
+      3. The task is already done and the agent hands in new non-empty
+         asset_ids to replace its output (e.g. after a user follow-up).
     """
     clean_message = (message or "").strip()
     state = TASKS.get(task_id)
@@ -482,13 +563,15 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
         deduped = await _validate_assets(asset_ids)
         await _check_pending_update(task_id)
         return _complete_running_state(state, deduped, clean_message)
-    if state is not None and state.status in ("done", "cancelled"):
-        raise TaskError(f"this task is already {state.status}", 409)
+    if state is not None and state.status == "cancelled":
+        raise TaskError("this task was cancelled", 409)
+    if state is not None and state.status == "done" and not asset_ids:
+        raise TaskError("this task is already done", 409)
     if state is not None and state.status == "error" and not asset_ids:
         raise TaskError("this task is already error", 409)
 
-    # Late delivery / error-override path (serialized so two rapid calls can't
-    # materialize the same errored job twice).
+    # Late delivery / error-override / self-run / replace-done path (serialized
+    # so two rapid calls can't materialize the same job twice).
     async with _LATE_LOCK:
         found = await _lookup_task_job(task_id)
         if found is None:
@@ -497,47 +580,63 @@ async def finish_task(task_id: str, asset_ids: list[str], message: str) -> dict:
             )
         job, node = found
         resolved_task_id = job.external_job_id or task_id
+        is_self_run = node_metadata.is_self_run(job.input_metadata)
 
-        # Caller may have passed node_id for a task that IS currently running.
-        live = TASKS.get(resolved_task_id)
-        if live is not None and live.status == "running":
-            deduped = await _validate_assets(asset_ids)
-            await _check_pending_update(resolved_task_id)
-            return _complete_running_state(live, deduped, clean_message)
+        # Caller may have passed node_id for a task that IS currently running
+        # in memory (not applicable to self-run tasks, which share chat_id).
+        if not is_self_run:
+            live = TASKS.get(resolved_task_id)
+            if live is not None and live.status == "running":
+                deduped = await _validate_assets(asset_ids)
+                await _check_pending_update(resolved_task_id)
+                return _complete_running_state(live, deduped, clean_message)
 
-        if job.status == JobStatusEnum.done:
-            raise TaskError("this task is already done", 409)
         if job.status == JobStatusEnum.cancelled:
             raise TaskError("this task was cancelled", 409)
 
+        was_done = job.status == JobStatusEnum.done
         deduped = await _validate_assets(asset_ids)
         if not deduped:
+            if was_done:
+                raise TaskError(
+                    "this task is already done; pass non-empty asset_ids to replace its result", 409
+                )
             raise TaskError(
                 "this task already failed; pass non-empty asset_ids to replace the error with a result", 409
             )
-        await _check_pending_update(resolved_task_id)
+        if not is_self_run:
+            await _check_pending_update(resolved_task_id)
 
         from app.worker.tasks import materialize_late_agent_result
 
         try:
-            await materialize_late_agent_result(str(job.id), resolved_task_id, deduped, clean_message)
+            await materialize_late_agent_result(
+                str(job.id), resolved_task_id, deduped, clean_message, allow_replace=was_done
+            )
         except LookupError as exc:
             raise TaskError(str(exc), 404) from exc
         except RuntimeError as exc:
             raise TaskError(str(exc), 409) from exc
 
-        TASKS.pop(resolved_task_id, None)
+        if not is_self_run:
+            TASKS.pop(resolved_task_id, None)
         logger.info(
-            "agent task %s (node %s) recovered from error with %d asset(s)",
-            resolved_task_id, node.id, len(deduped),
+            "agent task %s (node %s) %s with %d asset(s)",
+            resolved_task_id, node.id,
+            "replaced done result" if was_done else ("finished self-run" if is_self_run else "recovered from error"),
+            len(deduped),
         )
-        return {
+        out = {
             "task_id": resolved_task_id,
             "node_id": str(node.id),
             "status": "done",
             "accepted_assets": len(deduped),
-            "recovered_from_error": True,
         }
+        if was_done:
+            out["replaced_existing"] = True
+        elif not is_self_run:
+            out["recovered_from_error"] = True
+        return out
 
 
 async def _check_pending_update(chat_id: str) -> None:

@@ -1274,11 +1274,14 @@ async def _reconnect_job_backend(db, job: Job, node: Node, effective, project_id
     return instance
 
 
-async def materialize_late_agent_result(job_id: str, task_id: str, asset_ids: list[str], message: str) -> None:
+async def materialize_late_agent_result(
+    job_id: str, task_id: str, asset_ids: list[str], message: str, *, allow_replace: bool = False
+) -> None:
     """Delivers an agent_task result to a job that is no longer being polled by
     run_variant_job / _resume_orphaned_job (e.g. it previously failed with an
-    error after a restart or interrupted turn). Reuses _materialize_job_result
-    and _finalize_node_if_done so output binding, temporary-export cleanup, WS
+    error after a restart or interrupted turn, was claimed in_current_chat, or
+    is already done and being replaced). Reuses _materialize_job_result and
+    _finalize_node_if_done so output binding, temporary-export cleanup, WS
     broadcasts, push, and node_watch all behave identically to a normal run."""
     deadline = asyncio.get_running_loop().time() + 5.0
     while job_id in _running_job_tasks and asyncio.get_running_loop().time() < deadline:
@@ -1288,7 +1291,7 @@ async def materialize_late_agent_result(job_id: str, task_id: str, asset_ids: li
         job = await db.get(Job, job_id)
         if job is None:
             raise LookupError("job no longer exists")
-        if job.status == JobStatusEnum.done:
+        if job.status == JobStatusEnum.done and not allow_replace:
             raise RuntimeError("this task is already done")
         if job.status == JobStatusEnum.cancelled:
             raise RuntimeError("this task was cancelled")
@@ -1402,6 +1405,10 @@ async def recover_orphaned_jobs() -> None:
             track = await db.get(Track, node.track_id) if node else None
             project_id = str(track.project_id) if track else None
 
+            if node_metadata.is_self_run(job.input_metadata):
+                # Claimed by an interactive chat: the chat owns it and will call
+                # finish_task(task_id=node_id, ...) when ready. Leave it running.
+                continue
             recoverable = (
                 job.status == JobStatusEnum.running
                 and job.external_job_id is not None
@@ -1489,11 +1496,12 @@ async def cancel_job(job_id: str) -> None:
                     await ComfyUIBackend(base_url=backend.base_url).cancel(job.external_job_id)
                 except Exception:
                     logger.warning("cancel failed for job %s on backend %s", job_id, backend.id, exc_info=True)
-        elif job.external_job_id:
+        elif job.external_job_id and not node_metadata.is_self_run(job.input_metadata):
             # No backend row: a native node. Most finish inside submit() and have
             # nothing to stop, but one with work in flight (an agent task, whose
             # agent would otherwise keep running -- and spending -- after the node
-            # reads "cancelled") has to be told.
+            # reads "cancelled") has to be told. Self-run tasks share the person's
+            # interactive chat, so cancelling the node must not stop the chat.
             effective = await resolve_effective_template(db, node)
             if effective is not None and effective.is_native:
                 try:

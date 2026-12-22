@@ -58,7 +58,13 @@ def new_state(task_id="chat1", *, recovered=False):
 
 
 async def run_watch(api, *, recovered=False):
-    at._api = api
+    async def chat_meta(chat_id):  # the real one reads the chat past _api, and turns a failure into None
+        try:
+            return await api("GET", f"/api/agent-chats/{chat_id}")
+        except RuntimeError:
+            return None
+
+    at._api, at._chat_meta = api, chat_meta
     state = new_state(recovered=recovered)
     await at.AgentTaskBackend()._watch(state)
     return state

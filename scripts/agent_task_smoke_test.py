@@ -1,14 +1,17 @@
 """End to end: a native.agent_task node, the worker, a (fake) agent over real MCP,
 live Blender scenes, and the result landing in the grid.
 
-    backend/.venv/bin/python scripts/agent_task_smoke_test.py
+    backend/.venv/bin/python scripts/agent_task_smoke_test.py [--self-run]
 
+--self-run checks only the in_current_chat path (no Blender, a few seconds).
 Starts its own throwaway dev server (port 8013) pointed at scripts/fake_agent_runner.py
 (port 8766), so it needs nothing running beforehand -- but stop any other dev server
 first: two API processes over one scenes directory fight over it (CLAUDE.md).
 Builds its own meshes; removes the project and assets it made.
 """
+import asyncio
 import io
+import json
 import os
 import signal
 import subprocess
@@ -18,6 +21,8 @@ from pathlib import Path
 
 import httpx
 import numpy as np
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,8 +119,8 @@ def png() -> bytes:
     return buf.getvalue()
 
 
-def run_task(instruction: str, wait_s: float = 120, extra_params: dict | None = None, cancel_after: float | None = None, restart_after: float | None = None):
-    """Build mesh + mask cells and an agent_task node over them; run it; return (node, last)."""
+def make_task(instruction: str, extra_params: dict | None = None):
+    """Build mesh + mask cells and an agent_task node over them, without running it."""
     project = ok(client.post("/api/projects", json={"name": "agent task smoke"}))
     made_projects.append(project["id"])
     track = ok(client.post("/api/tracks", json={"project_id": project["id"]}))
@@ -126,6 +131,25 @@ def run_task(instruction: str, wait_s: float = 120, extra_params: dict | None = 
         "track_id": track["id"], "step_index": 1, "kind": "workflow", "node_type": "native.agent_task",
         "params": {"instruction": instruction, "provider": "claude", **(extra_params or {})},
         "inputs": [{"type": "explicit", "output_id": mesh["id"]}, {"type": "explicit", "output_id": mask["id"]}]}))
+    return node, mesh, mask, track
+
+
+def mcp_call(tool: str, **args) -> dict:
+    """One tool call over the real MCP transport, as a chat agent makes it."""
+    async def go():
+        async with streamablehttp_client(f"{API}/mcp/", headers={"Authorization": f"Bearer {TOKEN}"}) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return await session.call_tool(tool, args)
+
+    result = asyncio.run(go())
+    text = result.content[0].text if result.content else ""
+    return {"tool_error": text} if result.isError else json.loads(text)
+
+
+def run_task(instruction: str, wait_s: float = 120, extra_params: dict | None = None, cancel_after: float | None = None, restart_after: float | None = None):
+    """make_task + run it; return (node, last, ...)."""
+    node, mesh, mask, track = make_task(instruction, extra_params)
     ok(client.post(f"/api/nodes/{node['id']}/generate", json={}))
     started = time.time()
     last = node
@@ -155,9 +179,42 @@ def library_temporaries() -> int:
     return db.execute("select count(*) from assets where node_id is null and meta like '%blender_scene%'").fetchone()[0]
 
 
+def self_run():
+    print("[self-run] run_node(in_current_chat=True): the calling chat does the task itself")
+    before, own_chat = len(runner_log()), "0123456789ab"
+    node, mesh, mask, track = make_task("Do it in this chat")
+    claim = mcp_call("run_node", node_id=node["id"], chat_id=own_chat, in_current_chat=True)
+    check(claim.get("task_id") == node["id"] and claim.get("status") == "running", f"node claimed: {claim}")
+    restart_api()
+    check(ok(client.get(f"/api/nodes/{node['id']}"))["status"] == "running", "the claim survives an API restart")
+    done = mcp_call("finish_task", task_id=node["id"], asset_ids=[mesh["id"]], message="self-run result")
+    check(done.get("status") == "done", f"finish_task accepted: {done}")
+    check(ok(client.get(f"/api/nodes/{node['id']}"))["status"] == "done", "node is done")
+    out_nodes = ok(client.get(f"/api/projects/{track['project_id']}/recipe"))["steps"][2]["nodes"]
+    outputs = ok(client.get(f"/api/nodes/{out_nodes[0]['node_id']}/outputs"))
+    check(len(outputs) == 1 and (outputs[0].get("meta") or {}).get("agent_note") == "self-run result", "result landed as the node's own output")
+    check(client.get(f"/api/assets/{mesh['id']}/file").status_code == 200, "the handed-in asset still exists")
+    again = mcp_call("finish_task", task_id=node["id"], asset_ids=[mask["id"]], message="revised")
+    check(again.get("replaced_existing") is True, f"a second finish_task replaces the result: {again}")
+    node, *_ = make_task("Claim then cancel")
+    claim = mcp_call("run_node", node_id=node["id"], chat_id=own_chat, in_current_chat=True)
+    check(claim.get("status") == "running", f"second node claimed: {claim}")
+    ok(client.post(f"/api/nodes/{node['id']}/cancel"))
+    for _ in range(20):  # cancelling goes through the job queue
+        status = ok(client.get(f"/api/nodes/{node['id']}"))["status"]
+        if status != "running":
+            break
+        time.sleep(0.25)
+    check(status == "discarded", f"a claimed node can be cancelled: {status}")
+    check(len(runner_log()) == before, "no child chat was ever opened")
+
+
 def main():
-    start()
     try:
+        start()
+        self_run()
+        if "--self-run" in sys.argv:
+            return
         print("[ok] the agent makes a result")
         temps_before = library_temporaries()
         node, last, mesh, mask, track = run_task("Make the sphere 50% wider [ok]")
@@ -236,10 +293,10 @@ def main():
         check(slow_chat["stops"] >= 1, f"the chat was stopped ({slow_chat['stops']}x)")
     finally:
         for pid in made_projects:
-            httpx.delete(f"{API}/api/projects/{pid}", headers={"Authorization": f"Bearer {TOKEN}"})
+            httpx.delete(f"{API}/api/projects/{pid}", headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60)
         stop()
-    print("ALL CHECKS PASSED" if not failures else f"{failures} FAILED")
-    sys.exit(1 if failures else 0)
 
 
 main()
+print("ALL CHECKS PASSED" if not failures else f"{failures} FAILED")
+sys.exit(1 if failures else 0)

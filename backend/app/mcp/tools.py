@@ -255,10 +255,22 @@ async def create_node(
     exists in this cell, this call will fail with 409. Use delete_node or
     set_node_params if you need to replace or update an existing node.
 
+    For native.agent_task, omitting params.provider automatically uses the
+    calling chat's own provider (change it later with set_node_params).
+
     Column kind (asset vs workflow) alternates project-wide and is dictated by
     step_index, not by `kind` -- only the very first node in a project uses it
     to fix the pattern.
     """
+    node_params = dict(params or {})
+    if node_type == "native.agent_task" and not (node_params.get("provider") or "").strip():
+        caller_chat = _tripo_chat()
+        if caller_chat:
+            from app.core.agent_task import chat_provider
+
+            provider = await chat_provider(caller_chat)
+            if provider:
+                node_params["provider"] = provider
     return await _post(
         "/api/nodes",
         {
@@ -266,7 +278,7 @@ async def create_node(
             "step_index": step_index,
             "kind": kind,
             "node_type": node_type,
-            "params": params or {},
+            "params": node_params,
             "inputs": _positional_inputs_only(inputs),
         },
     )
@@ -705,7 +717,7 @@ async def transfer_ownership(dashboard_id: str, node_id: str) -> dict:
 # ---------- running ----------
 @mcp_server.tool()
 async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", session_mode: str = "interactive",
-                   chat_id: str = "") -> dict:
+                   chat_id: str = "", in_current_chat: bool = False) -> dict:
     """Start generating. Returns immediately -- node_id is the handle.
 
     ALWAYS pass chat_id (the current Agent chat_id from your session
@@ -714,8 +726,11 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
     your turn (or do other work) and wait for that message. Without chat_id
     nothing wakes you and you would have to poll.
 
-    An agent-task node reuses its existing chat. A repeated call with the
-    same task follows its result without sending the task again.
+    For a native.agent_task node:
+    - default (in_current_chat=False) spawns/reuses a separate task chat;
+    - in_current_chat=True binds the node to YOUR current chat without spawning
+      a child chat or sending a prompt, so you can execute the work yourself and
+      call finish_task(task_id=node_id, asset_ids=[...], message="...").
 
     backend "comfy" is the local GPU (free), "api" is a paid provider. In
     session_mode "auto" (unattended/overnight) a paid run is refused outright
@@ -726,6 +741,12 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
     node = await _get(f"/api/nodes/{node_id}")
     if (node.get("node_type") or "").startswith(studio.tripo_nodes.PREFIX):
         return await studio.start_workflow(uuid.UUID(node_id), chat_id, str(uuid.uuid4()), _tripo_chat())
+    if in_current_chat:
+        if node.get("node_type") != "native.agent_task":
+            raise ValueError("in_current_chat is only supported for native.agent_task nodes")
+        target_chat = chat_id or _tripo_chat() or ""
+        _check_chat_id(target_chat)
+        return await _post("/api/agent-tasks/claim", {"node_id": node_id, "chat_id": target_chat})
     use_api = backend == "api" or (node.get("node_type") or "").startswith("native.google_")
     if use_api and session_mode == "auto":
         node = await _get(f"/api/nodes/{node_id}")
@@ -1469,15 +1490,16 @@ async def describe_mesh(asset_id: str) -> dict:
 @mcp_server.tool()
 async def finish_task(task_id: str, asset_ids: list[str], message: str = "") -> dict:
     """Hand in the result of a TASK you were given (your first message names the
-    task_id). The assets you pass become the task node's output -- one asset per
-    distinct result; several means the person chooses between them. With
-    asset_ids=[] it reports that you could not complete the task: put the reason
-    in `message`.
+    task_id, or pass the native.agent_task node's own node_id). The assets you
+    pass become the task node's output -- one asset per distinct result; several
+    means the person chooses between them. With asset_ids=[] it reports that you
+    could not complete the task: put the reason in `message`.
 
-    This also works if the task node already failed with an error (e.g. after a
-    server restart or an interrupted turn): call finish_task with the original
-    task_id (or the native.agent_task node's own node_id) and your result
-    asset_ids to clear the error and place the result into the node."""
+    Also works when:
+    - the task was claimed with run_node(..., in_current_chat=True);
+    - the task node already failed with an error (clears the error);
+    - the task node is already done and the person asked for revisions (pass
+      non-empty asset_ids to replace the node's output without restarting it)."""
     return await _post(f"/api/agent-tasks/{task_id}/result", {"asset_ids": asset_ids, "message": message})
 
 
