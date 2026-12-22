@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.routes.annotations import LOAD_THREAD, annotation_read
 from app.core.grid_layout import compute_layout
 from app.core.grid_scope import scope_start_kind
-from app.core.node_types import resolve_effective_template
+from app.core.node_types import drop_baked_params, resolve_effective_template
 from app.core.storage import build_preview_url
 from app.core.track_order import ordered_tracks
 from app.db.base import get_db
@@ -245,7 +245,7 @@ async def project_recipe(project_id: uuid.UUID, dashboard_id: uuid.UUID | None =
                 # also hold leftovers from a previous type assignment.
                 "params": {
                     k: (bool(v) if k in bulky else v)
-                    for k, v in (node.params or {}).items()
+                    for k, v in drop_baked_params(effective.param_schema if effective else None, node.params).items()
                     if k in declared
                 },
                 "slot_count": len([f for f in schema_fields if f.get("type") in ("image", "file")]),

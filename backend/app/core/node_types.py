@@ -240,6 +240,18 @@ def is_slot_field(field: dict[str, Any]) -> bool:
     return field.get("type") in ("image", "file", "video", "audio") and not field.get("fixed")
 
 
+def drop_baked_params(schema: dict[str, Any] | None, params: dict[str, Any] | None) -> dict[str, Any]:
+    """`params` without the "fixed" image/file fields. Their bytes live on the
+    node type and a run always takes them from there, so a copy on a node is
+    dead weight -- megabytes of base64 in every read of it."""
+    baked = {
+        f.get("name")
+        for f in (schema or {}).get("fields", [])
+        if f.get("type") in ("image", "file", "video", "audio") and f.get("fixed")
+    }
+    return {k: v for k, v in (params or {}).items() if k not in baked}
+
+
 def slot_fields(schema: dict[str, Any] | None) -> list[dict[str, Any]]:
     return [f for f in (schema or {}).get("fields", []) if is_slot_field(f)]
 
