@@ -24,7 +24,7 @@ from io import BytesIO
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from app.core.job_backend import AssetRef, CapacityInfo, JobStatus
 
@@ -149,6 +149,85 @@ class CropBackend(NativeBackend):
         cropped.save(buf, format="PNG")
         return [AssetRef(data=buf.getvalue(), mime_type="image/png", kind="image",
                          crop_frame=(x/image.width, y/image.height, width/image.width, height/image.height))]
+
+
+# How ResizeBackend reads its single "size" number.
+RESIZE_MODES = ("long side (px)", "short side (px)", "width (px)", "height (px)", "scale (%)", "megapixels")
+DEFAULT_RESIZE_SHARPEN = 40.0
+_RESIZE_MAX_PIXELS = 100_000_000
+
+
+def resize_target(width: int, height: int, mode: str, size: float) -> tuple[int, int]:
+    """The output size for `mode`/`size`, aspect ratio always kept."""
+    if size <= 0:
+        raise ValueError("Size must be greater than 0")
+    scales = {
+        "long side (px)": lambda: size / max(width, height),
+        "short side (px)": lambda: size / min(width, height),
+        "width (px)": lambda: size / width,
+        "height (px)": lambda: size / height,
+        "scale (%)": lambda: size / 100.0,
+        "megapixels": lambda: math.sqrt(size * 1_000_000 / (width * height)),
+    }
+    if mode not in scales:
+        raise ValueError(f"Unknown resize mode: {mode!r}")
+    scale = scales[mode]()
+    target = max(1, round(width * scale)), max(1, round(height * scale))
+    if target[0] * target[1] > _RESIZE_MAX_PIXELS:
+        raise ValueError(f"Result would be {target[0]}x{target[1]}, over the {_RESIZE_MAX_PIXELS // 1_000_000} MP limit")
+    return target
+
+
+def resize_image(image: Image.Image, target: tuple[int, int], sharpen: float = 0.0) -> Image.Image:
+    """Lanczos (Pillow widens its support when shrinking, so it antialiases),
+    plus a small-radius unsharp mask after a downscale to win back the
+    crispness of fine detail. `sharpen` is that mask's percent, 0 = off.
+
+    With alpha, edges come from Pillow's premultiplied resize (no fringes), but
+    fully transparent pixels keep their colour: here transparency is also how a
+    painted mask is stored (native.mask), and premultiplying alone blacks out
+    what is under it.
+    """
+    if target == image.size:
+        return image
+    shrinking = target[0] * target[1] < image.width * image.height
+
+    def scale(img: Image.Image) -> Image.Image:
+        out = img.resize(target, Image.LANCZOS)
+        if shrinking and sharpen > 0:
+            out = out.filter(ImageFilter.UnsharpMask(radius=0.6, percent=round(sharpen), threshold=0))
+        return out
+
+    if "A" not in image.getbands():
+        return scale(image)
+    color_mode = image.mode[:-1]
+    alpha = image.getchannel("A").resize(target, Image.LANCZOS)
+    premultiplied = image.resize(target, Image.LANCZOS).convert(color_mode)
+    straight = image.convert(color_mode).resize(target, Image.LANCZOS)
+    color = Image.composite(premultiplied, straight, alpha.point(lambda a: 255 if a else 0))
+    if shrinking and sharpen > 0:
+        color = color.filter(ImageFilter.UnsharpMask(radius=0.6, percent=round(sharpen), threshold=0))
+    color.putalpha(alpha)
+    return color
+
+
+class ResizeBackend(NativeBackend):
+    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+        source = Image.open(BytesIO(inputs["image"]))
+        icc_profile = source.info.get("icc_profile")
+        image = ImageOps.exif_transpose(source)
+        if image.mode not in ("RGB", "RGBA", "L", "LA"):
+            has_alpha = "A" in image.getbands() or "transparency" in image.info
+            image = image.convert("RGBA" if has_alpha else "RGB")
+            icc_profile = None  # described the colour space we just left
+
+        target = resize_target(image.width, image.height,
+                               inputs.get("mode", RESIZE_MODES[0]), float(inputs.get("size", 1024)))
+        result = resize_image(image, target, float(inputs.get("sharpen", DEFAULT_RESIZE_SHARPEN)))
+
+        buf = BytesIO()
+        result.save(buf, format="PNG", icc_profile=icc_profile)
+        return [AssetRef(data=buf.getvalue(), mime_type="image/png", kind="image")]
 
 
 # Smallest margin kept around the painted region when windowing the work

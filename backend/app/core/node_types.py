@@ -26,13 +26,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_task import AGENT_PROVIDERS, INPUT_SLOTS, AgentTaskBackend
 from app.core.projection_nodes import BakeMeshMaps, RenderMeshMaps, IMAGE_SLOTS
 from app.core.native_backend import (
+    DEFAULT_RESIZE_SHARPEN,
     DEFAULT_TRANSPLANT_FEATHER,
+    RESIZE_MODES,
     CharacterChartBackend,
     ConvertMeshBackend,
     CropBackend,
     MaskBackend,
     MergeMaskBackend,
     NativeBackend,
+    ResizeBackend,
     ScaleMaskBackend,
     TransplantBackend,
     VideoExtractFrameBackend,
@@ -109,6 +112,20 @@ NATIVE_NODE_TYPES: dict[str, NativeNodeType] = {
         },
         defaults={"crop_x": 0, "crop_y": 0, "crop_width": 512, "crop_height": 512},
         backend_cls=CropBackend,
+    ),
+    "resize": NativeNodeType(
+        slug="resize",
+        name="Resize Image",
+        param_schema={
+            "fields": [
+                {"name": "image", "type": "image", "label": "Image", "required": True},
+                {"name": "mode", "type": "enum", "label": "Resize by", "options": list(RESIZE_MODES), "default": RESIZE_MODES[0]},
+                {"name": "size", "type": "float", "label": "Size (in the units above)", "default": 1024},
+                {"name": "sharpen", "type": "float", "label": "Sharpen after downscale (%)", "default": DEFAULT_RESIZE_SHARPEN, "min": 0, "max": 150},
+            ]
+        },
+        defaults={"mode": RESIZE_MODES[0], "size": 1024, "sharpen": DEFAULT_RESIZE_SHARPEN},
+        backend_cls=ResizeBackend,
     ),
     "transplant": NativeNodeType(
         slug="transplant",
