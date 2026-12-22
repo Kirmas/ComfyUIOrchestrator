@@ -14,7 +14,7 @@ from app.core.asset_types import (
     explicit_ref_asset,
     resolve_asset_node,
 )
-from app.core.node_types import resolve_effective_template, slot_count, slot_fields
+from app.core.node_types import resolve_effective_template, slot_count, slot_fields, unknown_param_keys
 from app.api.routes.dashboards import _owner_chain_reaches_root, enforce_pointer_deletion
 from app.core.grid_scope import scope_start_kind, set_scope_start_kind
 from app.core.proxmox_power import power_manager
@@ -711,6 +711,19 @@ async def _unmark_referenced_source(db: AsyncSession, ref: Node) -> None:
             source.is_agent_created = False
 
 
+async def _reject_unknown_params(db: AsyncSession, node: Node, params: dict, existing: dict | None = None) -> None:
+    """Agent calls only: an agent guesses field names, and an ignored guess ran
+    with the defaults and reported "done". The page writes what its own forms
+    declare, so it isn't held to this (old nodes may carry leftovers)."""
+    effective = await resolve_effective_template(db, node)
+    if effective is None:
+        return
+    unknown = unknown_param_keys(effective, params, existing)
+    if unknown:
+        fields = ", ".join(f"{f['name']} ({f.get('type')})" for f in effective.param_schema.get("fields", []))
+        raise HTTPException(422, f"Unknown params for {node.node_type}: {', '.join(unknown)}. Its fields are: {fields or 'none'}.")
+
+
 @router.post("", response_model=NodeRead, status_code=201)
 async def create_node(payload: NodeCreate, request: Request, db: AsyncSession = Depends(get_db)):
     """Column kind (asset/workflow) is a per-scope pattern, not a free choice
@@ -740,6 +753,8 @@ async def create_node(payload: NodeCreate, request: Request, db: AsyncSession = 
     by_agent = request.headers.get(AGENT_ACTOR_HEADER) == "agent"
     data["is_agent_created"] = by_agent
     node = Node(**data)
+    if by_agent and node.params:
+        await _reject_unknown_params(db, node, node.params)
     if not by_agent and node.node_type == "asset.refasset":
         await _unmark_referenced_source(db, node)
     if node.created_by_node_id is not None:
@@ -816,7 +831,7 @@ async def get_node(node_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 
 
 @router.patch("/{node_id}", response_model=NodeRead)
-async def update_node(node_id: uuid.UUID, payload: NodeUpdate, db: AsyncSession = Depends(get_db)):
+async def update_node(node_id: uuid.UUID, payload: NodeUpdate, request: Request, db: AsyncSession = Depends(get_db)):
     node = await db.get(Node, node_id)
     if not node:
         raise HTTPException(404, "Node not found")
@@ -843,8 +858,13 @@ async def update_node(node_id: uuid.UUID, payload: NodeUpdate, db: AsyncSession 
             has_assets = (await db.execute(select(Asset.id).where(Asset.node_id == node.id).limit(1))).first()
             if has_assets:
                 raise HTTPException(409, "This cell already owns generated assets -- can't convert it into a reference.")
+    previous_params = dict(node.params or {})
+    previous_type = node.node_type
     for field, value in data.items():
         setattr(node, field, value)
+    if data.get("params") and (request.headers.get(AGENT_ACTOR_HEADER) or "").lower() == "agent":
+        # Leftover keys are only excused while the node keeps its type.
+        await _reject_unknown_params(db, node, data["params"], previous_params if node.node_type == previous_type else None)
     if data.get("is_agent_created") is False and node.kind == NodeKind.workflow:
         # Adopting a workflow adopts what it generated -- otherwise the agent
         # stays unable to delete the workflow over an output nobody can tell

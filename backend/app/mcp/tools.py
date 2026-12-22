@@ -23,6 +23,7 @@ from typing import Literal
 from PIL import Image as PILImage
 from sqlalchemy import select
 
+from app.core.node_types import slot_fields
 from app.core import tripo_jobs as studio
 from app.core import node_watch
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
@@ -160,36 +161,50 @@ async def create_track(
 # ---------- nodes ----------
 @mcp_server.tool()
 async def list_node_types() -> list[dict]:
-    """Available node types (both DB-backed template.* and built-in native.*),
-    with the param_schema whose image/file fields decide a node's row span.
+    """Which node types exist (DB-backed template.* and built-in native.*): a
+    short index only. `inputs` names the image/file slots -- their number is how
+    many rows the node spans. Before setting params, read the type's exact
+    fields with get_node_type_description(node_type)."""
+    out = []
+    for t in await _get("/api/node-templates"):
+        text = " ".join((t.get("description") or "").split())
+        out.append({
+            "node_type": t["node_type"],
+            "name": t["name"],
+            "category": t.get("category") or "",
+            "description": text if len(text) <= 160 else text[:159] + "…",
+            "inputs": [f["name"] for f in slot_fields(t.get("param_schema"))],
+        })
+    return out
 
-    Doesn't include each type's `defaults` -- a "fixed" image/file field can
-    bake megabytes of base64 in there, which used to ride along on every
-    single call here regardless of relevance. Call get_node_type_defaults for
-    one specific type's defaults if something actually needs them."""
-    return await _get("/api/node-templates")
+
+def _slug(node_type: str) -> str:
+    """Accept both the bare slug and a node's "native.x" / "template.x" type."""
+    prefix, _, key = node_type.partition(".")
+    return key if key and prefix in ("native", "template") else node_type
 
 
 @mcp_server.tool()
 async def get_node_type_description(node_type_slug: str) -> dict:
-    """What a node type does, its prompt writing instructions/guide (prompt_instruction)
-    if defined, plus the facts it was derived from (model, LoRAs, image inputs, prompt)
+    """A node type's param `fields` (the exact names set_node_params/create_node
+    take -- unknown ones are refused), what it does, its prompt writing
+    instructions/guide (prompt_instruction) if defined, plus the facts it was derived from (model, LoRAs, image inputs, prompt)
     -- shown per backend where they differ."""
-    return await _get(f"/api/node-templates/by-slug/{node_type_slug}/description")
+    return await _get(f"/api/node-templates/by-slug/{_slug(node_type_slug)}/description")
 
 
 @mcp_server.tool()
 async def get_node_type_prompt_instruction(node_type_slug: str) -> dict:
     """Prompt writing instructions and guidelines for a node type (e.g. required
     prompt format, sections, syntax, role labels like <Picture 1>, <Subject 1>)."""
-    return await _get(f"/api/node-templates/by-slug/{node_type_slug}/prompt-instruction")
+    return await _get(f"/api/node-templates/by-slug/{_slug(node_type_slug)}/prompt-instruction")
 
 
 @mcp_server.tool()
 async def set_node_type_prompt_instruction(node_type_slug: str, prompt_instruction: str | None) -> dict:
     """Update or set the prompt writing instructions/guide for a node type."""
     return await _patch(
-        f"/api/node-templates/by-slug/{node_type_slug}/prompt-instruction",
+        f"/api/node-templates/by-slug/{_slug(node_type_slug)}/prompt-instruction",
         {"prompt_instruction": prompt_instruction},
     )
 
@@ -199,7 +214,7 @@ async def get_node_type_defaults(node_type_slug: str) -> dict:
     """One node type's baked defaults -- deliberately not part of
     list_node_types (see its own docstring): a "fixed" image/file field's
     value lives here as base64 and can be megabytes."""
-    return await _get(f"/api/node-templates/by-slug/{node_type_slug}/defaults")
+    return await _get(f"/api/node-templates/by-slug/{_slug(node_type_slug)}/defaults")
 
 
 @mcp_server.tool()
@@ -213,7 +228,7 @@ async def write_agent_description(node_type_slug: str, description: str, source_
     description is never overwritten.
     """
     return await _post(
-        f"/api/node-templates/by-slug/{node_type_slug}/agent-description",
+        f"/api/node-templates/by-slug/{_slug(node_type_slug)}/agent-description",
         {"description": description, "source_length": source_length},
     )
 
@@ -293,7 +308,8 @@ async def get_node(node_id: str) -> dict:
 @mcp_server.tool()
 async def set_node_params(node_id: str, params: dict) -> dict:
     """Replace a node's params (prompts exposed as grid-editable fields,
-    sampler settings, etc.). For a workflow's *baked* prompt use set_prompt."""
+    sampler settings, etc.). For a workflow's *baked* prompt use set_prompt.
+    Field names come from get_node_type_description(node_type)["fields"]."""
     return await _patch(f"/api/nodes/{node_id}", {"params": params})
 
 

@@ -204,6 +204,31 @@ NATIVE_NODE_TYPES: dict[str, NativeNodeType] = {
 }
 
 
+# Keys Node.params may carry beyond the type's own fields: the worker's pinned
+# seed, plus the "__" namespace (e.g. the cell's cosmetic "__label").
+RESERVED_PARAM_KEYS = {"fixed_seed"}
+
+
+def unknown_param_keys(effective: "EffectiveTemplate", params: dict[str, Any], existing: dict[str, Any] | None = None) -> list[str]:
+    """Keys that nothing would ever read -- a run silently ignores them and uses
+    the defaults instead. Keys already on the node are tolerated, so resending
+    what get_node returned never fails over a leftover."""
+    known = {f["name"] for f in (effective.param_schema or {}).get("fields", [])}
+    known |= RESERVED_PARAM_KEYS | set(effective.defaults or {}) | set(existing or {})
+    return sorted(k for k in params if k not in known and not k.startswith("__"))
+
+
+def public_fields(schema: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The fields for a reader, without baked bytes: a "fixed" image/file/mask
+    default can be megabytes of base64."""
+    keep = ("name", "type", "label", "required", "optional", "default", "options", "min", "max")
+    heavy = {"image", "file", "video", "audio", "mask", "layer_mask"}
+    return [
+        {k: f[k] for k in keep if k in f and not (k == "default" and f.get("type") in heavy)}
+        for f in (schema or {}).get("fields", [])
+    ]
+
+
 def is_slot_field(field: dict[str, Any]) -> bool:
     """True for an image/file/video/audio field that draws its value from a grid cell each
     run (positionally, via Node.inputs -- see resolve_node_inputs in

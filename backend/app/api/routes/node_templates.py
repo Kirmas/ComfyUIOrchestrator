@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.comfyui_backend import ComfyUIBackend
 from app.core.node_descriptions import resolve_descriptions, upsert_description
-from app.core.node_types import NATIVE_NODE_TYPES
+from app.core.node_types import NATIVE_NODE_TYPES, public_fields
 from app.core.workflow_analyzer import analyze_workflow, apply_combo_options
 from app.db.base import get_db
 from app.db.models import Backend, BackendKind, NodeTemplate
@@ -226,6 +226,7 @@ async def get_description(slug: str, db: AsyncSession = Depends(get_db)):
         "fingerprint": entry.fingerprint,
         "config_hash": entry.config_hash,
         "prompt_instruction": prompt_instruction,
+        "fields": public_fields(template.param_schema if template else (native.param_schema if native else None)),
     }
 
 
