@@ -38,3 +38,7 @@ av==19.0.2
 # live Blender scenes). Only dependency is numpy (already pinned); 0 advisories
 # on OSV as of 2026-11-20.
 fast-simplification==0.2.0
+# Unpacks EXT_meshopt_compression GLBs (Tripo's) for our own mesh readers
+# (app/core/glb_meshopt.py). zeux's own binding; sdist only, so pip compiles it
+# (needs g++). Only dependency is numpy; 0 advisories on OSV as of 2026-12-22.
+meshoptimizer==0.2.30a0

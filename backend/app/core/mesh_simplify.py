@@ -21,6 +21,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from app.core import glb_meshopt
+
 _COMPONENT = {5121: np.uint8, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
 _NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 _JSON, _BIN = 0x4E4F534A, 0x004E4942
@@ -60,7 +62,12 @@ def _accessor(doc: dict, blob: memoryview, index: int) -> np.ndarray:
     dtype = np.dtype(_COMPONENT[acc["componentType"]])
     width = _NCOMP[acc["type"]]
     count = acc["count"]
-    start = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+    start = acc.get("byteOffset", 0)
+    packed = view.get("extensions", {}).get(glb_meshopt.EXTENSION)
+    if packed:
+        blob = glb_meshopt.decode_buffer_view(packed, blob)  # the view's own bytes
+    else:
+        start += view.get("byteOffset", 0)
     stride = view.get("byteStride")
     if stride and stride != dtype.itemsize * width:
         raise ValueError("interleaved accessor")
