@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { ComfyTrouble } from "./ComfyLog";
 import { createPortal } from "react-dom";
 import { api, assetDownloadUrl, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
 import { agentChatsApi, assetsApi, dashboardsApi, nodesApi, nodeTemplatesApi } from "../api/endpoints";
@@ -2340,6 +2341,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
               </div>
             );
           })}
+          <ComfyTrouble backendIds={jobs.filter((j) => j.status === "running" && j.backend_id).map((j) => j.backend_id!)} />
         </div>
       )}
 

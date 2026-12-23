@@ -24,6 +24,40 @@ export interface Backend {
   created_at: string;
 }
 
+export interface ComfyProgress {
+  percent: number;
+  step: number;
+  max: number;
+  elapsed: string;
+  remaining: string | null;
+  rate: string | null;
+}
+
+/** What core/comfy_log.py makes of one ComfyUI. "silent" = it answers and has
+ * work, but its log hasn't moved for a while -- suspicious, not proof of a hang. */
+export interface ComfyStatus {
+  id: string;
+  name: string;
+  state: "unknown" | "down" | "idle" | "working" | "silent";
+  queue: number;
+  /** Takes connections but answers nothing: running, stuck in something. */
+  blocked: boolean;
+  silent_s: number;
+  vram_total: number;
+  vram_free: number;
+  vram_moved_s: number | null;
+  progress: ComfyProgress | null;
+  last_line: string | null;
+  log_available: boolean;
+}
+
+export interface ComfyLogLine {
+  t: string;
+  text: string;
+  level: "info" | "warning" | "error";
+  progress: ComfyProgress | null;
+}
+
 /** One model file installed on a ComfyUI, with what the backend read off its name. */
 export interface ModelFileInfo {
   name: string;
@@ -588,7 +622,7 @@ export interface UnownedAssetScanResult {
 // restarting. Statuses: idle | running | awaiting_approval | stopped | error |
 // interrupted. "project" chats are bound to one project and only have its MCP
 // tools; "dev" chats work on the codebase itself (cwd = the dev copy).
-export type AgentChatKind = "project" | "dev";
+export type AgentChatKind = "project" | "dev" | "pc";
 
 export interface AgentChat {
   id: string;
@@ -597,6 +631,10 @@ export interface AgentChat {
   project_id?: string;
   project_name?: string;
   repo?: string;
+  /** "pc" chats: which computer and folder Claude works in there. */
+  pc?: { device_id: string; name: string; folder: string; inbox: string };
+  /** A code task another agent gave to this PC chat (scripts/pc_task.py). */
+  pc_task?: { from_chat: string | null; name: string; returned: number };
   // Night mode: a dev chat started by another agent's bug report (report_bug)
   // rather than by the person, and where it is in the pipeline.
   origin?: "agent";
@@ -620,6 +658,8 @@ export interface AgentChat {
   // Dev chats: how tool calls get approved -- auto (classifier), default
   // (ask for everything not allowlisted) or acceptEdits.
   permission_mode?: string;
+  /** The modes this chat may use; absent where there is no choice. */
+  permission_modes?: string[];
   // Whether a message may carry pictures from the person's machine.
   accepts_images?: boolean;
   accepts_files?: boolean;
@@ -822,6 +862,20 @@ export interface AgentCliUpdateResult {
   after: string | null;
   output: string;
 }
+export interface AgentLogin {
+  provider: AgentProviderId;
+  logged_in: boolean | null; // null = couldn't ask the CLI
+  expires_at?: string | null;
+  session: {
+    state: "running" | "done" | "failed";
+    url: string | null;
+    device_code: string | null; // shown to the person (Codex)
+    takes_code: boolean; // the person pastes one back (Claude, Antigravity)
+    code_sent: boolean;
+    expires_at: number;
+    output: string;
+  } | null;
+}
 export interface AgentCliVersion {
   provider: AgentProviderId;
   installed: string | null;
@@ -906,20 +960,29 @@ export interface SceneInputInfo {
 }
 
 /** An Unreal/Blender editor connected over the bridge (routes/bridge.py). */
+export type BridgeApp = "unreal" | "blender" | "pc";
+
 export interface BridgeClient {
   id: string;
   device_id: string;
-  app: "unreal" | "blender";
+  app: BridgeApp;
   name: string;
   version: string;
+  /** "view": stills of it can be asked for; "live": a live viewport too; "agent": runs PC chats. */
+  features: string[];
   connected_at: string;
+  /** The computer's address, for Unreal's own Pixel Streaming page. */
+  host: string | null;
   busy: number;
+  /** app "pc": the folders Claude may work in, and why it can't yet (empty = ready). */
+  folders?: string[];
+  problem?: string;
 }
 
 /** An app the person approved (routes/bridge.py BridgeDevice). */
 export interface BridgeDevice {
   id: string;
-  app: "unreal" | "blender";
+  app: BridgeApp;
   name: string;
   created_at: string | null;
   expires_at: string;
@@ -930,7 +993,7 @@ export interface BridgeDevice {
 /** A plugin asking to pair; `code` is also shown in the app itself. */
 export interface BridgePairRequest {
   id: string;
-  app: "unreal" | "blender";
+  app: BridgeApp;
   name: string;
   code: string;
   remote: string;

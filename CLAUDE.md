@@ -268,6 +268,28 @@ Unreal -> orchestrator meshes go as GLB with explicit glTF options (source model
 Unreal plugin: **C++, UE 5.8, cannot be compiled on this box** -- the person
 builds it; compile errors come back by hand. Server: `scripts/bridge_smoke_test.py`.
 
+### Showing the PC to an agent from the phone (`LiveView.tsx`, `live_view.py`, 2026-12-22)
+
+The 🖥 button in a chat's composer. The purpose is telling an agent what to fix without walking to the PC, so everything ends the same way: a still, drawn on (`ImageMarkup.tsx`, also "Draw" on any chat picture), plus a folded note for the agent (`withPictureNotes`) with the selection and camera.
+- **Blender: a live viewport from the ordinary add-on**, not a separate Blender and not geometry sent to the phone (both rejected by the person: the PC's GPU is the point). `GPUOffScreen.draw_view3d` works while the window is covered and draws every mode's overlays; JPEG frames over the bridge WebSocket, relayed by `WS /api/bridge/view/{client}/ws`, the page asks for the next frame only when one has arrived. JPEG and not video because the site is plain HTTP on the LAN, where browsers have no WebCodecs. A Cycles viewport can't be captured. Picking and lasso select in Blender for real. Test: `scripts/bridge_live_view_test.py` (needs a window, Xvfb is enough).
+- **Unreal** (kept separate from Blender on purpose): stills of the level viewport or any editor window + selected actors/assets (`OrchestratorView.cpp`, never compiled here); a live picture is Epic's own Pixel Streaming player in an iframe at the PC's address.
+- **"PC screen"**: the companion below takes stills of any window (`win_capture.py`, Windows only, never run here).
+
+## Claude on the person's PC (`agent_runner/pc_link.py`, `app/bridge_plugins/pc/OrchestratorPC/`)
+
+Chat kind `pc`: an ordinary runner chat whose `claude` runs on the person's Windows PC under a small stdlib companion (`start.cmd`; fetches Python and `claude.exe` into its own folder, own login via `CLAUDE_CONFIG_DIR`). It is a bridge app `pc` with a device key, served at `/api/bridge/plugins/pc.zip`.
+- `RemoteProc` mimics a subprocess, so transcript / Allow-Deny / Stop / mid-turn messages are the same code. **The PC pulls everything over HTTP** (`/api/bridge/device/agent/*`: long-polled input, posted output, both numbered); the WebSocket only nudges. That is what makes an API restart mid-turn harmless: **any 5xx must mean "retry"** (a server shutting down answers open requests with 500), only 4xx ends a turn. A PC silent for 10 min loses its turn; a runner restart ends it as for any chat.
+- The runner sends a launch *description*, never a command line. The companion builds argv, checks the folder against the ones named on the PC, and refuses permission modes other than `default`/`acceptEdits`/`auto` (auto by the person's wish: they can't judge raw commands. A task takes auto if their latest PC chat uses it). An approval card leads with the command's `description`, which the prompts tell agents to write plainly in the person's language. The PC gets the chat-scoped MCP token, never `API_TOKEN`.
+- **"The same experience as Claude on the PC"** (the person's wish) is one question in the companion's window (`ask_claude`, Enter = yes; never settable from the page). `share_claude` drops `CLAUDE_CONFIG_DIR` and `--strict-mcp-config`, so `~/.claude` applies whole: memory, CLAUDE.md, skills, login, connectors, its MCP servers, and also its permission rules and hooks. Claude Desktop's servers and installed extensions, which the CLI doesn't read, are added by `mcp_servers.py` (re-read per turn, keys never leave the PC). Answering no = a separate clean Claude. Test: `scripts/pc_mcp_servers_test.py`.
+- **It updates itself** (`updater.py`): on every connect (a deploy drops the socket, so that is when) and after every turn it fetches `/device/agent/program`, compares *files* (no version number to bump), tries the new one with `--version`, swaps them in only while no turn runs, and exits 75 for `start.cmd` to run it again. `start.cmd` is never replaced (cmd reads it while running; keep it CRLF and rarely changed). So whoever can deploy here runs code on the person's PC -- by their request.
+- `pc_tools.py` (stdio MCP): `send_file` (shown in the chat), `get_asset`, `screenshot` (asks each time), `return_code`.
+- **Code tasks** (`scripts/pc_task.py --dir ... --brief ...`): **no repository on the PC, by the person's choice** -- one folder is sent, the agent there edits, builds and checks it, and only changed files come back, as a message in the asking chat with the folder they were saved to and any conflict with changes made here meanwhile. Never applied automatically. Use this to get the Unreal plugin compiled. The task's folder on the PC is kept per name (build cache); build output dirs are never sent.
+- Test: `scripts/pc_companion_test.py` (own servers, scripted claude; `--claude PATH` for a real one).
+
+## ComfyUI's log on the page (`core/comfy_log.py`, Logs > ComfyUI)
+
+Polls each ComfyUI's `/internal/logs/raw` (a 300-entry ring, kept longer here) and says working / silent / down / free; the grid cell shows only trouble (`ComfyTrouble`). **A read timeout is not "down"**: ComfyUI blocks its whole process while loading a model; only a failed connection is down. Test: `scripts/comfy_log_unit_test.py`.
+
 ## Agent task node (`native.agent_task`, `backend/app/core/agent_task.py`)
 
 A node that hands its job to an agent instead of running a model -- "an

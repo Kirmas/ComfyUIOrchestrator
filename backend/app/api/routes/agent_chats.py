@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core import google_nodes
+from app.core.bridge import hub
 from app.api.routes.assets import resolve_download_name
 from app.api.routes.nodes import upload_asset_to_node
 from app.db.base import get_db
@@ -55,6 +56,23 @@ class AgentChatCreate(BaseModel):
     fast_mode: bool | None = None
     orchestrator_mode: bool | None = None
     auto_resume_on_reset: bool | None = None
+    # PC chats only: a connected companion (GET /api/bridge/clients) and one of
+    # the folders it offers.
+    pc_client_id: str | None = None
+    folder: str | None = None
+
+
+class PcTaskCreate(BaseModel):
+    """scripts/pc_task.py: a folder and a brief for Claude on the person's PC."""
+    pc_client_id: str | None = None  # None = the only one connected
+    chat_id: str | None = None  # the next round of an earlier task
+    from_chat: str | None = None  # gets the result as a message
+    name: str = Field(default="", max_length=80)
+    root: str
+    brief: str = Field(min_length=1, max_length=50000)
+    zip: str  # base64
+    model: str | None = None
+    effort: str | None = None
 
 
 class AgentChatUpdate(BaseModel):
@@ -341,6 +359,27 @@ async def update_cli(provider: str):
     return await _call("POST", f"/cli-versions/{provider}/update", timeout=httpx.Timeout(660.0))
 
 
+@router.get("/logins")
+async def list_logins():
+    """Each CLI's sign-in state (agent_runner/cli_login.py)."""
+    return await _call("GET", "/logins", timeout=httpx.Timeout(60.0))
+
+
+class LoginStep(BaseModel):
+    code: str = Field(default="", max_length=4000)
+
+
+@router.post("/logins/{provider}")
+async def login_step(provider: str, body: LoginStep):
+    """Start a sign-in, or hand it the code the person got."""
+    return await _call("POST", f"/logins/{provider}", json=body.model_dump(), timeout=httpx.Timeout(60.0))
+
+
+@router.delete("/logins/{provider}")
+async def cancel_login(provider: str):
+    return await _call("DELETE", f"/logins/{provider}", timeout=httpx.Timeout(60.0))
+
+
 @router.get("/handoff-rules")
 async def get_handoff_rules():
     return await _call("GET", "/handoff/rules")
@@ -390,9 +429,31 @@ async def create_chat(payload: AgentChatCreate, db: AsyncSession = Depends(get_d
             "mcp_url": settings.agent_mcp_url,
             "mcp_token": settings.api_token,
         }
+    if payload.kind == "pc":
+        from app.api.routes.bridge import pc_for_chat  # bridge.py imports this module
+
+        body["pc"] = pc_for_chat(payload.pc_client_id, payload.folder)
     # Any other kind goes through as-is: the runner owns the list of kinds
     # and refuses what it doesn't offer (e.g. "dev" when not enabled there).
     return await _call("POST", "/chats", json=body)
+
+
+@router.post("/pc-tasks", status_code=201)
+async def create_pc_task(payload: PcTaskCreate):
+    from app.api.routes.bridge import pc_for_chat  # bridge.py imports this module
+
+    body = payload.model_dump(exclude={"pc_client_id"}) | _self_check()
+    if not payload.chat_id:
+        client_id = payload.pc_client_id
+        if client_id is None:
+            pcs = [c for c in hub.clients() if c.app == "pc"]
+            if len(pcs) > 1:
+                raise HTTPException(400, "Several PCs are connected, name one: " + ", ".join(f"{c.id} ({c.name})" for c in pcs))
+            client_id = pcs[0].id if pcs else None
+        # The PC keeps one folder per task name, so the next round of the same
+        # plugin still has its build cache.
+        body["pc"] = pc_for_chat(client_id, None, task=re.sub(r"[^A-Za-z0-9_-]+", "-", payload.name).strip("-")[:60] or "task")
+    return await _call("POST", "/pc-tasks", json=body, timeout=120.0)
 
 
 @router.get("/{chat_id}")

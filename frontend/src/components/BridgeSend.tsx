@@ -3,7 +3,7 @@ import { bridgeApi } from "../api/endpoints";
 import { useT } from "../i18n";
 import type { Asset, BridgeClient, BridgeDevice, BridgePairRequest } from "../types";
 
-const APP_LABEL: Record<BridgeClient["app"], string> = { unreal: "Unreal", blender: "Blender" };
+const APP_LABEL: Record<BridgeClient["app"], string> = { unreal: "Unreal", blender: "Blender", pc: "PC" };
 
 function clientLabel(c: BridgeClient): string {
   return `${APP_LABEL[c.app] ?? c.app} — ${c.name}`;
@@ -30,7 +30,8 @@ export function BridgeSendButton({ asset }: { asset: Asset }) {
     setClients(null);
     bridgeApi
       .clients()
-      .then(setClients)
+      // The PC companion takes files through its chats, not as an import.
+      .then((list) => setClients(list.filter((c) => c.app !== "pc")))
       .catch((e) => {
         setClients([]);
         setStatus({ text: e instanceof Error ? e.message : String(e), error: true });
@@ -121,6 +122,9 @@ export function BridgeSection() {
         </a>
         <a className="button-link" href={bridgeApi.pluginUrl("unreal")} download>
           ⬇ {t("bridge.downloadUnreal")}
+        </a>
+        <a className="button-link" href={bridgeApi.pluginUrl("pc")} download>
+          ⬇ {t("bridge.downloadPc")}
         </a>
       </div>
 

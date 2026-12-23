@@ -1,6 +1,13 @@
-from fastapi import APIRouter, Query
+import uuid
 
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import comfy_log
 from app.core.logging_setup import log_file_path
+from app.db.base import get_db
+from app.db.models import Backend, BackendKind
 
 router = APIRouter(prefix="/api/logs", tags=["logs"])
 
@@ -24,3 +31,21 @@ async def clear_logs():
     path = log_file_path()
     if path.exists():
         path.write_text("")
+
+
+@router.get("/comfy")
+async def comfy_status(db: AsyncSession = Depends(get_db)):
+    """Every ComfyUI and whether it is working, silent, idle or down."""
+    comfy_log.watch()
+    rows = (await db.execute(
+        select(Backend).where(Backend.kind == BackendKind.comfyui, Backend.is_active.is_(True)).order_by(Backend.created_at)
+    )).scalars().all()
+    return [{"id": str(b.id), "name": b.name, **comfy_log.get_log(b.id).status()} for b in rows]
+
+
+@router.get("/comfy/{backend_id}")
+async def comfy_lines(backend_id: uuid.UUID, lines: int = Query(500, ge=1, le=3000), db: AsyncSession = Depends(get_db)):
+    if not await db.get(Backend, backend_id):
+        raise HTTPException(404, "Backend not found")
+    comfy_log.watch()
+    return {"lines": list(comfy_log.get_log(backend_id).lines)[-lines:]}

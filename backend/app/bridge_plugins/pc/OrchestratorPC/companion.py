@@ -1,0 +1,565 @@
+"""Orchestrator PC: runs Claude Code on this computer for the orchestrator's
+Agent tab. Standard library only.
+
+The program dials out to the orchestrator and opens no port. The server sends
+descriptions of what to run, never commands: this program builds the command
+line itself, starts only its own copy of `claude`, only in folders named here
+on the PC, and never in a mode that skips the permission questions -- those go
+to the person as Allow / Deny. It replaces itself with the version the paired
+orchestrator serves (updater.py). Close the window and all of it stops.
+
+The other half is agent_runner/pc_link.py in the orchestrator.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import platform
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+from urllib.parse import quote
+from urllib.request import urlopen
+
+# Python's embeddable build does not put the script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mcp_servers  # noqa: E402
+import updater  # noqa: E402
+from common import HERE, Config, ServerError, call  # noqa: E402
+from wsclient import WSClient, WSClosed  # noqa: E402
+
+VERSION = "1.3.0"
+WINDOWS = os.name == "nt"
+MODES = ("default", "acceptEdits", "auto")  # auto: Claude's own safety check decides, and may still ask
+RELEASES = "https://downloads.claude.ai/claude-code-releases"
+AGENT = "/api/bridge/device/agent"
+BATCH_BYTES = 2 * 1024 * 1024
+
+
+def log(text: str) -> None:
+    print(time.strftime("%H:%M:%S"), text, flush=True)
+
+
+# --- Claude itself ---------------------------------------------------------
+
+
+def claude_path(cfg: Config) -> Path:
+    return Path(cfg.values["claude"]) if cfg.values.get("claude") else cfg.data / "bin" / "claude.exe"
+
+
+def claude_env(cfg: Config) -> dict:
+    """The person's own Claude Code folder (memory, CLAUDE.md, skills, login)
+    unless they said no here; then a separate one next to this program."""
+    if cfg.values.get("share_claude"):
+        return dict(os.environ)
+    return {**os.environ, "CLAUDE_CONFIG_DIR": str(cfg.data / "claude")}
+
+
+def install_claude(cfg: Config) -> None:
+    target = claude_path(cfg)
+    if target.is_file():
+        return
+    if not WINDOWS:
+        sys.exit("No claude found; name one with --claude")
+    with urlopen(f"{RELEASES}/latest", timeout=30) as r:
+        version = r.read().decode().strip()
+    if not version.replace(".", "").replace("-", "").isalnum():
+        sys.exit("Unexpected answer from the Claude download site")
+    with urlopen(f"{RELEASES}/{version}/manifest.json", timeout=30) as r:
+        checksum = json.load(r)["platforms"]["win32-x64"]["checksum"]
+    log(f"Downloading Claude {version} (once)...")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp, digest, done = target.with_suffix(".part"), hashlib.sha256(), 0
+    with urlopen(f"{RELEASES}/{version}/win32-x64/claude.exe", timeout=60) as r, tmp.open("wb") as f:
+        while chunk := r.read(1 << 20):
+            f.write(chunk)
+            digest.update(chunk)
+            done += len(chunk)
+            print(f"\r  {done >> 20} MB", end="", flush=True)
+    print()
+    if digest.hexdigest() != checksum:
+        tmp.unlink()
+        sys.exit("The downloaded Claude is damaged (wrong checksum). Run start.cmd again.")
+    tmp.replace(target)
+
+
+def logged_in(cfg: Config) -> bool:
+    res = subprocess.run([str(claude_path(cfg)), "auth", "status"], env=claude_env(cfg), capture_output=True, stdin=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+# --- One turn --------------------------------------------------------------
+
+
+class Turn:
+    def __init__(self, cfg: Config, spec: dict):
+        self.cfg, self.spec = cfg, spec
+        self.path = f"{AGENT}/runs/{spec['run_id']}"
+        self.out: queue.Queue = queue.Queue()
+        self.proc: subprocess.Popen | None = None
+        self.killed = False
+
+    def run(self) -> None:
+        try:
+            self.proc = self._start()
+        except Exception as exc:  # noqa: BLE001 -- the person must see why, on the page
+            self._post(1, {"stderr": f"{exc}\n", "exit": 1})
+            return
+        readers = [threading.Thread(target=self._read, args=(name,), daemon=True) for name in ("stdout", "stderr")]
+        for r in readers:
+            r.start()
+        threading.Thread(target=self._feed, daemon=True).start()
+        threading.Thread(target=self._finish, args=(readers,), daemon=True).start()
+        self._send_output()
+
+    def _start(self) -> subprocess.Popen:
+        cfg, spec = self.cfg, self.spec
+        task = spec.get("task")
+        folder = Path(spec["folder"])
+        if task:
+            if folder.resolve().parent != cfg.tasks.resolve():
+                raise ValueError("The task's folder is not in this program's tasks folder.")
+            self._unpack_task(folder, task)
+        elif not cfg.allowed(folder):
+            raise ValueError(f"{folder} is not among the folders allowed on this PC (start.cmd --setup).")
+        if not folder.is_dir():
+            raise ValueError(f"{folder} does not exist on this PC.")
+        if spec["permission_mode"] not in MODES:
+            raise ValueError(f"Permission mode {spec['permission_mode']!r} is not allowed on this PC.")
+        inbox = cfg.inbox / spec["chat_id"]
+        inbox.mkdir(parents=True, exist_ok=True)
+        for ref in spec.get("files") or []:
+            self._fetch(ref, inbox)
+        return subprocess.Popen(
+            self._command(inbox), cwd=folder, env=claude_env(cfg),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}),
+        )
+
+    def _command(self, inbox: Path) -> list[str]:
+        cfg, spec = self.cfg, self.spec
+        chat = spec["chat_id"]
+        run_dir = cfg.data / "run"
+        run_dir.mkdir(exist_ok=True)
+        mcp = run_dir / f"{chat}.json"
+        shared = cfg.values.get("share_claude")
+        # Claude Code finds its own servers and connectors; Claude Desktop's it doesn't know.
+        servers = mcp_servers.usable() if shared else {}
+        mcp.write_text(json.dumps({"mcpServers": {
+            **servers,
+            # The token is this one chat's, not the site's.
+            "orchestrator": {"type": "http", "url": f"{cfg.server}/mcp/", "headers": {"Authorization": f"Bearer {spec['mcp_token']}"}},
+            "pc": {"command": sys.executable, "args": ["-X", "utf8", str(HERE / "pc_tools.py"), str(cfg.data), chat, spec["folder"]]},
+        }}), "utf-8")
+        if not WINDOWS:
+            mcp.chmod(0o600)
+        args = [
+            str(claude_path(cfg)), "-p",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--model", spec["model"],
+            "--permission-mode", spec["permission_mode"], "--permission-prompt-tool", "stdio",
+            *([] if shared else ["--strict-mcp-config"]), "--mcp-config", str(mcp),
+            # Not the screenshot tool: it shows whatever is on the screen, so it asks.
+            "--allowedTools", "mcp__orchestrator", "mcp__pc__send_file", "mcp__pc__get_asset", "mcp__pc__return_code",
+            "--add-dir", str(inbox),
+            "--append-system-prompt", spec["system_prompt"],
+            "--resume" if spec["resume"] else "--session-id", spec["session_id"],
+        ]
+        if spec.get("effort"):
+            args += ["--effort", spec["effort"]]
+        if spec.get("fast"):
+            args += ["--settings", json.dumps({"fastMode": True})]
+        return args
+
+    def _fetch(self, ref: str, inbox: Path) -> None:
+        folder, name = ref.split("/", 1)
+        target = inbox / folder / name
+        if target.exists() or target.resolve().parent.parent != inbox.resolve():
+            return
+        data, _ = call(self.cfg, "GET", f"{AGENT}/chats/{self.spec['chat_id']}/files/{folder}/{quote(name, safe='')}", raw=True, timeout=600)
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(data)
+
+    def _unpack_task(self, folder: Path, task: dict) -> None:
+        """Put the sent source into <task>/src. What a build left there stays;
+        a file from the previous round that is gone from this one is removed."""
+        note = folder / "sent.json"
+        before = json.loads(note.read_text("utf-8")) if note.is_file() else {}
+        if before.get("sent") == task["sent"]:
+            return
+        data, _ = call(self.cfg, "GET", f"{AGENT}/chats/{self.spec['chat_id']}/task", raw=True, timeout=600)
+        src = folder / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        hashes = {}
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for info in zf.infolist():
+                target = src / info.filename
+                if info.is_dir() or src.resolve() not in target.resolve().parents:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                content = zf.read(info)
+                hashes[info.filename] = hashlib.sha256(content).hexdigest()
+                if not target.is_file() or target.read_bytes() != content:  # an untouched date keeps the build cache valid
+                    target.write_bytes(content)
+        for gone in set(before.get("files", {})) - set(hashes):
+            (src / gone).unlink(missing_ok=True)
+        note.write_text(json.dumps({"sent": task["sent"], "files": hashes}), "utf-8")
+
+    # Input: long-polled, applied once each, in order.
+    def _feed(self) -> None:
+        after = 0
+        while self.proc.poll() is None:
+            try:
+                items = call(self.cfg, "GET", f"{self.path}/input?after={after}")
+            except ServerError:  # the turn is over there, or this PC was revoked
+                self.kill()
+                return
+            except OSError:
+                time.sleep(2)
+                continue
+            for item in items:
+                after = item["seq"]
+                try:
+                    if item["type"] == "stdin":
+                        self._stdin(item["data"])
+                    elif item["type"] == "eof":
+                        self.proc.stdin.close()
+                    elif item["type"] == "kill":
+                        self.kill()
+                except (OSError, ValueError):  # it ended meanwhile
+                    pass
+
+    def _stdin(self, data: str) -> None:
+        for line in data.splitlines():
+            request = json.loads(line).get("request") or {}
+            if request.get("subtype") == "set_permission_mode" and request.get("mode") not in MODES:
+                log("Refused a permission mode that is not allowed here.")
+                return
+        self.proc.stdin.write(data.encode())
+        self.proc.stdin.flush()
+
+    def kill(self) -> None:
+        if self.killed or self.proc is None or self.proc.poll() is not None:
+            return
+        self.killed = True
+        if WINDOWS:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True)
+        else:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+
+    # Output: whole lines, batched, each batch repeated until the server has it.
+    def _read(self, name: str) -> None:
+        for line in getattr(self.proc, name):
+            self.out.put((name, line.decode("utf-8", "replace")))
+
+    def _finish(self, readers: list[threading.Thread]) -> None:
+        code = self.proc.wait()
+        for r in readers:
+            r.join(10)  # something it left running may still hold the pipe
+        self.out.put(("exit", code))
+
+    def _send_output(self) -> None:
+        seq = 0
+        while True:
+            batch: dict = {}
+            size = 0
+            name, value = self.out.get()
+            while True:
+                if name == "exit":
+                    batch["exit"] = value
+                    break
+                batch[name] = batch.get(name, "") + value
+                size += len(value)
+                if size > BATCH_BYTES:
+                    break
+                try:
+                    name, value = self.out.get(timeout=0.05)
+                except queue.Empty:
+                    break
+            seq += 1
+            if not self._post(seq, batch) or "exit" in batch:
+                return
+
+    def _post(self, seq: int, batch: dict) -> bool:
+        while True:
+            try:
+                call(self.cfg, "POST", f"{self.path}/output", {"seq": seq, **batch})
+                return True
+            except ServerError:
+                self.kill()
+                return False
+            except OSError:
+                time.sleep(2)
+
+
+# --- The connection --------------------------------------------------------
+
+
+class Companion:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.turns: dict[str, Turn] = {}
+        self.lock = threading.Lock()
+        self.problem = ""
+        self.connected = False
+
+    def hello(self) -> dict:
+        cfg = self.cfg
+        return {"type": "hello", "version": VERSION, "features": ["agent", *(["view"] if WINDOWS else [])],
+                "pc": {"folders": cfg.folders, "inbox": str(cfg.inbox), "tasks": str(cfg.tasks), "problem": self.problem}}
+
+    def pick_up(self) -> None:
+        """Ask which turns wait for this PC and start the ones not running yet."""
+        with self.lock:
+            try:
+                specs = call(self.cfg, "GET", f"{AGENT}/runs")
+            except (OSError, ServerError) as exc:
+                log(f"Could not ask for work: {exc}")
+                return
+            for spec in specs:
+                if spec["run_id"] in self.turns:
+                    continue
+                turn = Turn(self.cfg, spec)
+                self.turns[spec["run_id"]] = turn
+                if spec["started"]:
+                    # Ours, from before this program was restarted: Claude went with it.
+                    turn._post(10**9, {"stderr": "The companion program on the PC was restarted during the turn.\n", "exit": 1})
+                    continue
+                threading.Thread(target=self._work, args=(turn,), daemon=True).start()
+
+    def _work(self, turn: Turn) -> None:
+        log(f"Claude started in {turn.spec['folder']}")
+        self._keep_awake(True)
+        try:
+            turn.run()
+        finally:
+            log("Claude finished")
+            turn.spec = {}
+            self._keep_awake(any(t.spec for t in self.turns.values()))
+        self.update()
+
+    def update(self) -> None:
+        """Become the version the orchestrator serves, but never during a turn."""
+        with self.lock:  # no turn can start meanwhile
+            if any(t.spec for t in self.turns.values()):
+                return  # asked again when it ends
+            try:
+                if not updater.update(self.cfg, log):
+                    return
+            except Exception as exc:  # noqa: BLE001 -- the version that runs goes on working
+                log(f"Could not update: {exc}")
+                return
+            if not os.environ.get("ORCHESTRATOR_PC_LOOP"):
+                log("Updated. Close this window and run start.cmd to use the new version.")
+                return
+            log("Updated, starting again...")
+            os._exit(updater.RESTART)  # not the main thread, which waits for the server
+
+    def welcome(self) -> None:
+        self.update()
+        self.pick_up()
+
+    @staticmethod
+    def _keep_awake(on: bool) -> None:
+        """No sleep in the middle of a turn (the screen may turn off)."""
+        if WINDOWS and on:
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)  # until this turn's thread ends
+
+    def stop(self) -> None:
+        for turn in self.turns.values():
+            turn.kill()
+
+    def serve(self) -> None:
+        """Stay connected; returns only when the key no longer works."""
+        delay, told = 2, False
+        while True:
+            self.connected = False
+            try:
+                ws = WSClient(self.cfg.server.replace("http", "ws", 1) + "/api/bridge/device/ws",
+                              {"Authorization": f"Bearer {self.cfg.values['key']}"}, read_timeout=60)
+                self.problem = "" if logged_in(self.cfg) else "Claude is not logged in on this PC (run start.cmd --setup)"
+                ws.send_text(json.dumps(self.hello()))
+                threading.Thread(target=self._ping, args=(ws,), daemon=True).start()
+                self._listen(ws)
+            except WSClosed as exc:
+                if exc.code == 4401:
+                    log(exc.reason or "This PC's key is no longer valid")
+                    return
+            except (OSError, ValueError):
+                pass
+            if self.connected:
+                told, delay = False, 2
+            if not told:
+                log("No connection to the orchestrator, trying again...")
+                told = True
+            time.sleep(delay)
+            delay = min(delay * 1.5, 20)
+
+    def _listen(self, ws: WSClient) -> None:
+        while True:
+            msg = json.loads(ws.recv_text())
+            if msg.get("type") == "welcome":
+                self.connected = True
+                log(f"Connected to {self.cfg.server}. Leave this window open; close it to turn everything off.")
+                if self.problem:
+                    log(self.problem)
+                threading.Thread(target=self.welcome, daemon=True).start()
+            elif msg.get("type") == "agent":
+                threading.Thread(target=self.pick_up, daemon=True).start()
+            elif msg.get("type") == "view":
+                threading.Thread(target=self._view, args=(ws, msg), daemon=True).start()
+
+    @staticmethod
+    def _ping(ws: WSClient) -> None:
+        try:
+            while True:
+                time.sleep(20)
+                ws.send_text('{"type":"ping"}')
+        except OSError:
+            pass
+
+    @staticmethod
+    def _view(ws: WSClient, msg: dict) -> None:
+        """The page's 🖥 button: a picture of the screen or of one window."""
+        import win_capture
+
+        def reply(**body):
+            ws.send_text(json.dumps({"type": "view", **body}))
+
+        try:
+            if msg.get("op") == "start":
+                reply(op="windows", windows=win_capture.window_titles())
+            elif msg.get("op") == "still":
+                title = msg.get("window")
+                png = win_capture.capture(title)
+                reply(op="context", context={"window": title or "whole screen"})
+                ws.send_binary(b"\x01" + png)
+        except Exception as exc:  # noqa: BLE001
+            reply(op="error", message=str(exc))
+
+
+# --- First run -------------------------------------------------------------
+
+
+def ask(question: str) -> str:
+    try:
+        return input(question).strip()
+    except EOFError:
+        return ""
+
+
+def set_server(cfg: Config, server: str) -> None:
+    server = server.rstrip("/")
+    if server and "://" not in server:
+        server = "http://" + server
+    if server and server != cfg.server:
+        cfg.save(server=server, key="")  # a key is for one orchestrator only
+
+
+def pair(cfg: Config, name: str) -> None:
+    cfg.save(key="")
+    asked = call(cfg, "POST", "/api/bridge/device/pair", {"app": "pc", "name": name})
+    print(f"\n  Open the orchestrator's Settings page and approve \"{name}\".\n  The code there must be: {asked['code']}\n", flush=True)
+    while True:
+        time.sleep(2)
+        try:
+            answer = call(cfg, "POST", f"/api/bridge/device/pair/{asked['request_id']}/poll", {"secret": asked["secret"]})
+        except OSError:
+            continue
+        if answer["status"] == "approved":
+            cfg.save(key=answer["key"])
+            log("Approved.")
+            return
+        if answer["status"] != "pending":
+            sys.exit("The request was denied." if answer["status"] == "denied" else "The request expired. Run start.cmd again.")
+
+
+def ask_folders(cfg: Config) -> None:
+    print("\nFolders Claude may work in, one per line (drag a folder into this window). Empty line = done.")
+    if cfg.folders:
+        print("Now allowed: " + "; ".join(cfg.folders) + "\nLeave empty to keep them.")
+    folders = []
+    while line := ask("  folder: ").strip('"'):
+        path = Path(line)
+        if not path.is_dir():
+            print("  There is no such folder.")
+        elif path.resolve() == Path(path.anchor):
+            print("  Not a whole drive, please.")
+        else:
+            folders.append(str(path.resolve()))
+    if folders:
+        cfg.save(folders=folders)
+
+
+def ask_claude(cfg: Config) -> None:
+    """Be the Claude the person already has on this PC, or a separate clean one."""
+    print("\nChats from the page can work just like your own Claude on this PC: the same memory, CLAUDE.md,"
+          "\nskills, connectors, MCP servers and permission rules (what you always allow there won't ask on the page).")
+    same = ask("Do that? [Y/n]: ").lower() not in ("n", "no", "\u043d", "\u043d\u0456")
+    cfg.save(share_claude=same)
+    if not same:
+        return
+    for name, launch in mcp_servers.desktop_servers().items():
+        why = mcp_servers.problem(launch)
+        print(f"  MCP from Claude Desktop: {name}" + (f" -- cannot be used, {why}" if why else ""))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Claude on this PC, driven from the Orchestrator page")
+    p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--setup", action="store_true", help="change the address, the folders or which Claude to be")
+    p.add_argument("--data", type=Path, default=HERE / "data")
+    p.add_argument("--server")
+    p.add_argument("--folder", action="append", help="an allowed folder (instead of being asked)")
+    p.add_argument("--claude", help="use this claude instead of downloading one")
+    p.add_argument("--name", default=platform.node() or "PC")
+    a = p.parse_args()
+    cfg = Config(a.data.resolve())
+    for d in (cfg.data, cfg.inbox, cfg.tasks):
+        d.mkdir(parents=True, exist_ok=True)
+
+    if a.server:
+        set_server(cfg, a.server)
+    elif a.setup or not cfg.server:
+        set_server(cfg, ask(f"Orchestrator address (for example 192.168.0.3:8000) [{cfg.server}]: "))
+    if not cfg.server:
+        sys.exit("The address is needed.")
+    if a.claude:
+        cfg.save(claude=shutil.which(a.claude) or a.claude)
+    install_claude(cfg)
+    if a.folder:
+        cfg.save(folders=[str(Path(f).resolve()) for f in a.folder])
+    elif a.setup or not cfg.folders:
+        ask_folders(cfg)
+    if sys.stdin.isatty() and (a.setup or "share_claude" not in cfg.values):
+        ask_claude(cfg)
+    if not logged_in(cfg) and sys.stdin.isatty():
+        log("Log in to Claude (a browser window opens)...")
+        subprocess.run([str(claude_path(cfg)), "auth", "login"], env=claude_env(cfg))
+
+    companion = Companion(cfg)
+    try:
+        while True:
+            if not cfg.values.get("key"):
+                pair(cfg, a.name)
+            companion.serve()
+            cfg.save(key="")
+    except KeyboardInterrupt:
+        pass
+    except (ServerError, OSError) as exc:
+        sys.exit(f"The orchestrator at {cfg.server} did not accept the request: {exc}")
+    finally:
+        companion.stop()
+
+
+if __name__ == "__main__":
+    main()

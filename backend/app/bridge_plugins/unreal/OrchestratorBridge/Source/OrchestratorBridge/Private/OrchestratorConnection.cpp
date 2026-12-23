@@ -2,11 +2,13 @@
 
 #include "OrchestratorBridgeSettings.h"
 #include "OrchestratorUtils.h"
+#include "OrchestratorView.h"
 
 #include "AssetImportTask.h"
 #include "AssetToolsModule.h"
 #include "IAssetTools.h"
 #include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "HAL/FileManager.h"
 #include "HttpModule.h"
@@ -20,7 +22,7 @@
 #include "WebSocketsModule.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
-static const TCHAR* BridgeVersion = TEXT("1.4.1");
+static const TCHAR* BridgeVersion = TEXT("1.5.0");
 
 FOrchestratorConnection::~FOrchestratorConnection()
 {
@@ -208,8 +210,8 @@ void FOrchestratorConnection::Pair()
 		Self->PairRequestId = Json->GetStringField(TEXT("request_id"));
 		Self->PairSecret = Json->GetStringField(TEXT("secret"));
 		const FString Code = Json->GetStringField(TEXT("code"));
-		Self->Status = FString::Printf(TEXT("code %s -- approve it on the site: Settings > Unreal / Blender bridge"), *Code);
-		FNotificationInfo Info(FText::FromString(TEXT("Orchestrator: approve this editor on the site\nSettings > Unreal / Blender bridge, code ") + Code));
+		Self->Status = FString::Printf(TEXT("code %s -- approve it on the site: Settings > My PC"), *Code);
+		FNotificationInfo Info(FText::FromString(TEXT("Orchestrator: approve this editor on the site\nSettings > My PC, code ") + Code));
 		Info.ExpireDuration = 20.f;
 		FSlateNotificationManager::Get().AddNotification(Info);
 		Self->PairStarted = FPlatformTime::Seconds();
@@ -315,6 +317,9 @@ void FOrchestratorConnection::Connect()
 		TSharedRef<FJsonObject> Hello = MakeShared<FJsonObject>();
 		Hello->SetStringField(TEXT("type"), TEXT("hello"));
 		Hello->SetStringField(TEXT("version"), FString::Printf(TEXT("%s / UE %s"), BridgeVersion, *FEngineVersion::Current().ToString(EVersionComponent::Patch)));
+		TArray<TSharedPtr<FJsonValue>> Features;
+		Features.Add(MakeShared<FJsonValueString>(TEXT("view")));
+		Hello->SetArrayField(TEXT("features"), Features);
 		Self->SendJson(Hello);
 	});
 
@@ -421,6 +426,54 @@ void FOrchestratorConnection::OnMessage(const FString& Text)
 	else if (Type == TEXT("import"))
 	{
 		HandleImport(Msg);
+	}
+	else if (Type == TEXT("view"))
+	{
+		HandleView(Msg);
+	}
+}
+
+void FOrchestratorConnection::HandleView(const TSharedPtr<FJsonObject>& Msg)
+{
+	FString Op;
+	Msg->TryGetStringField(TEXT("op"), Op);
+	TSharedRef<FJsonObject> Reply = MakeShared<FJsonObject>();
+	Reply->SetStringField(TEXT("type"), TEXT("view"));
+	if (Op == TEXT("start"))
+	{
+		TArray<TSharedPtr<FJsonValue>> Titles;
+		for (const FString& Title : OrchestratorView::WindowTitles())
+		{
+			Titles.Add(MakeShared<FJsonValueString>(Title));
+		}
+		Reply->SetStringField(TEXT("op"), TEXT("windows"));
+		Reply->SetArrayField(TEXT("windows"), Titles);
+		SendJson(Reply);
+	}
+	else if (Op == TEXT("still"))
+	{
+		FString Window;
+		Msg->TryGetStringField(TEXT("window"), Window);
+		TArray64<uint8> Png;
+		FString Error;
+		if (!OrchestratorView::Capture(Window, Png, Error))
+		{
+			Reply->SetStringField(TEXT("op"), TEXT("error"));
+			Reply->SetStringField(TEXT("message"), Error);
+			SendJson(Reply);
+			return;
+		}
+		TSharedRef<FJsonObject> Context = OrchestratorView::DescribeSelection();
+		Context->SetStringField(TEXT("window"), Window.IsEmpty() ? TEXT("level viewport") : *Window);
+		Reply->SetStringField(TEXT("op"), TEXT("context"));
+		Reply->SetObjectField(TEXT("context"), Context);
+		SendJson(Reply);
+		if (Socket.IsValid() && Socket->IsConnected())
+		{
+			Png.InsertUninitialized(0);
+			Png[0] = 1;  // 1 = a still (core/bridge.py)
+			Socket->Send(Png.GetData(), Png.Num(), /*bIsBinary=*/true);
+		}
 	}
 }
 

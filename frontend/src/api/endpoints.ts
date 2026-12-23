@@ -1,11 +1,14 @@
-import { api, getApiBaseUrl, getApiToken } from "./client";
+import { api, getApiBaseUrl, getApiToken, getWsBaseUrl } from "./client";
 import type {
+  ComfyLogLine,
+  ComfyStatus,
   MeshViewInfo,
   AgentChat,
   AgentChatKind,
   AgentFileUpload,
   AgentImageUpload,
   AgentLimits,
+  AgentLogin,
   AgentCliUpdateResult,
   AgentCliVersion,
   AgentProviderId,
@@ -17,6 +20,7 @@ import type {
   CapabilityModels,
   Board,
   BoardItem,
+  BridgeApp,
   BridgeClient,
   BridgeDevice,
   BridgePairRequest,
@@ -397,6 +401,8 @@ export const jobsApi = {
 export const logsApi = {
   tail: (lines = 300) => api.get<{ lines: string[] }>(`/api/logs?lines=${lines}`),
   clear: () => api.delete("/api/logs"),
+  comfyStatus: () => api.get<ComfyStatus[]>("/api/logs/comfy"),
+  comfyLines: (id: string, lines = 500) => api.get<{ lines: ComfyLogLine[] }>(`/api/logs/comfy/${id}?lines=${lines}`),
 };
 
 export const systemApi = {
@@ -445,6 +451,10 @@ export const agentChatsApi = {
   kinds: () => api.get<{ kinds: AgentChatKind[] }>("/api/agent-chats/kinds"),
   limits: () => api.get<Record<string, AgentLimits>>("/api/agent-chats/limits"),
   refreshLimits: (provider: AgentProviderId) => api.post<Record<string, AgentLimits>>(`/api/agent-chats/limits/${provider}`),
+  logins: () => api.get<{ providers: AgentLogin[] }>("/api/agent-chats/logins"),
+  // Without a code: start a sign-in. With one: answer the running sign-in.
+  loginStep: (provider: AgentProviderId, code = "") => api.post<AgentLogin>(`/api/agent-chats/logins/${provider}`, { code }),
+  cancelLogin: (provider: AgentProviderId) => api.delete(`/api/agent-chats/logins/${provider}`),
   cliVersions: (refresh = false) =>
     api.get<{ providers: AgentCliVersion[] }>(`/api/agent-chats/cli-versions${refresh ? "?refresh=true" : ""}`),
   restartRunner: () => api.post<{ restarting: boolean }>(`/api/agent-chats/runner/restart`),
@@ -466,6 +476,7 @@ export const agentChatsApi = {
       effort?: string;
       fastMode?: boolean;
       orchestratorMode?: boolean;
+      pc?: { clientId: string; folder: string };
     } = {},
   ) =>
     api.post<AgentChat>("/api/agent-chats", {
@@ -477,6 +488,8 @@ export const agentChatsApi = {
       effort: opts.effort,
       fast_mode: opts.fastMode,
       orchestrator_mode: opts.orchestratorMode,
+      pc_client_id: opts.pc?.clientId,
+      folder: opts.pc?.folder,
     }),
   setPermissionMode: (id: string, mode: string) => api.patch<AgentChat>(`/api/agent-chats/${id}`, { permission_mode: mode }),
   decide: (id: string, requestId: string, decision: PermissionDecision) =>
@@ -540,7 +553,8 @@ export const bridgeApi = {
   deny: (id: string) => api.post<void>(`/api/bridge/pairing/${id}/deny`),
   devices: () => api.get<BridgeDevice[]>("/api/bridge/devices"),
   revoke: (id: string) => api.delete(`/api/bridge/devices/${id}`),
-  pluginUrl: (app: "blender" | "unreal") =>
+  viewUrl: (clientId: string) => `${getWsBaseUrl()}/api/bridge/view/${clientId}/ws?token=${encodeURIComponent(getApiToken())}`,
+  pluginUrl: (app: BridgeApp) =>
     `${getApiBaseUrl()}/api/bridge/plugins/${app}.zip?token=${encodeURIComponent(getApiToken())}`,
 };
 

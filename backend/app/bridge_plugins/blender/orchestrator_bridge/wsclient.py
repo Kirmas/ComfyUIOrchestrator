@@ -20,7 +20,8 @@ class WSClosed(Exception):
 
 
 class WSClient:
-    def __init__(self, url: str, headers: dict | None = None, timeout: float = 10.0):
+    def __init__(self, url: str, headers: dict | None = None, timeout: float = 10.0,
+                 read_timeout: float | None = None):
         parts = urlsplit(url)
         secure = parts.scheme == "wss"
         host = parts.hostname or "localhost"
@@ -51,7 +52,7 @@ class WSClient:
         status = head.split(b"\r\n", 1)[0].decode(errors="replace")
         if " 101 " not in status + " ":
             raise WSClosed(f"handshake failed: {status}")
-        sock.settimeout(None)
+        sock.settimeout(read_timeout)
 
     def _read(self, n: int) -> bytes:
         while len(self._buf) < n:
@@ -72,12 +73,18 @@ class WSClient:
         else:
             header += bytes([0x80 | 127]) + struct.pack(">Q", n)
         mask = os.urandom(4)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        # XOR as one big integer: a video frame byte by byte would take longer
+        # than drawing it.
+        key = (mask * (n // 4 + 1))[:n]
+        masked = (int.from_bytes(payload, "little") ^ int.from_bytes(key, "little")).to_bytes(n, "little")
         with self._send_lock:
             self._sock.sendall(header + mask + masked)
 
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode())
+
+    def send_binary(self, data: bytes) -> None:
+        self._send_frame(0x2, data)
 
     def recv_text(self) -> str:
         """Next complete text message; answers pings on the way."""

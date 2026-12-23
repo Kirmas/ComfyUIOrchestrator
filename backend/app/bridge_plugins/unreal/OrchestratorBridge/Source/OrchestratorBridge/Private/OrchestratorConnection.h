@@ -47,6 +47,7 @@ private:
 	void ScheduleReconnect();
 	void OnMessage(const FString& Text);
 	void HandleImport(const TSharedPtr<FJsonObject>& Msg);
+	void HandleView(const TSharedPtr<FJsonObject>& Msg);
 	void ImportFile(const FString& RequestId, const TSharedPtr<FJsonObject>& Asset, const FString& LocalPath);
 	void SendJson(const TSharedRef<FJsonObject>& Obj);
 	void SendResult(const FString& RequestId, bool bOk, const FString& Message);

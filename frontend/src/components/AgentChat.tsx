@@ -1,6 +1,6 @@
 import { LAST_AGENT_CHAT_KEY } from "../agentNav";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { agentChatsApi, nodesApi } from "../api/endpoints";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { agentChatsApi, bridgeApi, nodesApi } from "../api/endpoints";
 import { useLangStore, useT } from "../i18n";
 import type { TKey } from "../locales/en";
 import { renderMarkdown } from "../markdown";
@@ -8,8 +8,10 @@ import { openPlace, type PlaceKind } from "../nodeNav";
 import { AgentProviderIcon } from "./AgentProviderIcon";
 import { NightPanel } from "./NightPanel";
 import type {
+  BridgeClient,
   AgentChat as Chat,
   AgentCliVersion,
+  AgentLogin,
   AgentLimits,
   AgentLimitWindow,
   AgentModel,
@@ -30,6 +32,8 @@ import { loadChatDraft, saveChatDraft } from "../chatDrafts";
 import type { AgentNodeRef, AgentSceneView } from "../state/agentDock";
 import { copyTextToClipboard, cx, toAbsoluteUrl } from "../utils";
 import { MeshAssetPreview } from "./MeshAssetPreview";
+import { ImageMarkup } from "./ImageMarkup";
+import { LiveViewButton, splitPictureNotes, withPictureNotes } from "./LiveView";
 import { FullSizeModal } from "./NodeCell";
 
 const LAST_CHAT_KEY = LAST_AGENT_CHAT_KEY;
@@ -37,7 +41,23 @@ const LAST_CHAT_KEY = LAST_AGENT_CHAT_KEY;
 // Per provider: a Claude alias means nothing to Codex.
 const lastModelKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentModel:${provider}`;
 // Same for a dev chat's permission mode.
-const lastModeKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentPermissionMode:${provider}`;
+const lastModeKey = (provider: AgentProviderId, kind?: AgentChatKind) =>
+  `comfy-orchestrator:lastAgentPermissionMode:${provider}${kind === "pc" ? ":pc" : ""}`;
+
+/** What an approval card says: the agent's own words first, the raw call folded. */
+function describeRequest(input: string, description?: string): { summary: string; detail: string } {
+  try {
+    const call = JSON.parse(input);
+    const { command, description: said, ...rest } = call;
+    const more = Object.keys(rest).length ? JSON.stringify(rest, null, 2) : "";
+    return {
+      summary: description || said || rest.file_path || rest.url || "",
+      detail: typeof command === "string" ? [command, more].filter(Boolean).join("\n\n") : JSON.stringify(call, null, 2),
+    };
+  } catch {
+    return { summary: description || "", detail: input }; // cut short by the runner
+  }
+}
 const lastEffortKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentEffort:${provider}`;
 const lastFastKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentFast:${provider}`;
 const lastOrchestratorKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentOrchestrator:${provider}`;
@@ -135,6 +155,8 @@ const CLI_VERSIONS_POLL_MS = 10 * 60 * 1000;
 // Family + version of a model, for showing only the newest of each family.
 // Claude aliases carry the exact model they resolve to; a date suffix
 // (claude-haiku-4-5-20251001) is a snapshot, not a version.
+const LOGIN_POLL_MS = 2000;
+
 function modelRank(model: AgentModel) {
   const codex = /^gpt-(\d+(?:\.\d+)*)-(.+)$/.exec(model.id);
   if (codex) return { family: codex[2], version: codex[1] };
@@ -262,7 +284,11 @@ const HANDOFF_RULES_ID = "__handoff_rules__";
 const IMAGE_MAX_SIDE = 1568;
 const IMAGE_MAX_BYTES = 3.5 * 1024 * 1024;
 
-type Attachment = AgentImageUpload & { preview: string };
+type Attachment = AgentImageUpload & {
+  preview: string;
+  /** What the PC said about it (LiveView), sent along for the agent. */
+  note?: string;
+};
 type FileAttachment = AgentFileUpload & { size: number };
 
 const FILE_MAX_BYTES = 500 * 1024 * 1024;
@@ -313,7 +339,12 @@ export function rememberAgentChat(id: string) {
 }
 
 /** A new chat on whatever model/effort/mode was picked last for this provider. */
-export async function createAgentChat(kind: AgentChatKind, projectId: string | null, provider: AgentProviderInfo): Promise<Chat> {
+export async function createAgentChat(
+  kind: AgentChatKind,
+  projectId: string | null,
+  provider: AgentProviderInfo,
+  pc?: { clientId: string; folder: string },
+): Promise<Chat> {
   const lastModel = localStorage.getItem(lastModelKey(provider.id));
   const model = provider.models.some((m) => m.id === lastModel)
     ? lastModel!
@@ -321,8 +352,8 @@ export async function createAgentChat(kind: AgentChatKind, projectId: string | n
   const effectiveModelId = model ?? provider.default;
   const modelInfo = provider.models.find((m) => m.id === effectiveModelId);
   const modelEfforts = modelInfo?.efforts ?? provider.efforts;
-  const lastMode = localStorage.getItem(lastModeKey(provider.id));
-  const permissionMode = kind === "dev" && lastMode && provider.permission_modes.includes(lastMode) ? lastMode : undefined;
+  const lastMode = localStorage.getItem(lastModeKey(provider.id, kind));
+  const permissionMode = kind !== "project" && lastMode && provider.permission_modes.includes(lastMode) ? lastMode : undefined;
   const lastEffort = localStorage.getItem(lastEffortKey(provider.id));
   const effort = lastEffort && modelEfforts.includes(lastEffort) ? lastEffort : undefined;
   const fastMode = provider.fast_models.length > 0 && localStorage.getItem(lastFastKey(provider.id)) === "1";
@@ -336,15 +367,17 @@ export async function createAgentChat(kind: AgentChatKind, projectId: string | n
     effort,
     fastMode,
     orchestratorMode,
+    pc,
   });
 }
 
-/** Agent chats. Two kinds, listed in their own sections:
+/** Agent chats. Three kinds, listed in their own sections:
  * - project: an agent bound to the selected project, working only through the
  *   orchestrator's MCP tools;
  * - dev: Claude Code in the dev copy of this app, able to change the site
  *   itself; tool calls it isn't already allowed to make come here as
- *   Allow / Deny cards. Offered only when the runner has it enabled.
+ *   Allow / Deny cards. Offered only when the runner has it enabled;
+ * - pc: Claude on the person's own PC, in a folder allowed there (PcSection).
  * The chats live in the agent runner (agent_runner/runner.py), so they keep
  * going while this page is closed or the orchestrator restarts -- reopening
  * just replays the transcript. */
@@ -389,9 +422,9 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
     else localStorage.removeItem(LAST_CHAT_KEY);
   };
 
-  const createChat = async (kind: AgentChatKind, provider: AgentProviderInfo) => {
+  const createChat = async (kind: AgentChatKind, provider: AgentProviderInfo, pc?: { clientId: string; folder: string }) => {
     try {
-      const chat = await createAgentChat(kind, projectId, provider);
+      const chat = await createAgentChat(kind, projectId, provider, pc);
       setChats((cs) => [chat, ...cs]);
       select(chat.id);
     } catch (err) {
@@ -424,11 +457,12 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
   const allDevChats = chats.filter((c) => c.kind === "dev");
   // A remembered project chat from another project isn't in any visible list.
   // A done one stays open until you leave it; it's only the list that hides it.
-  const selected = [...allProjectChats, ...allDevChats].find((c) => c.id === selectedId) ?? null;
+  const allPcChats = chats.filter((c) => c.kind === "pc");
+  const selected = [...allProjectChats, ...allDevChats, ...allPcChats].find((c) => c.id === selectedId) ?? null;
   const listed = (c: Chat) => showDone || !c.done;
   const projectChats = allProjectChats.filter(listed);
   const devChats = allDevChats.filter(listed);
-  const doneCount = chats.filter((c) => c.done && (c.kind === "dev" || c.project_id === projectId)).length;
+  const doneCount = chats.filter((c) => c.done && (c.kind !== "project" || c.project_id === projectId)).length;
   const nightSelected = selectedId === NIGHT_ID && kinds.includes("dev");
   const handoffRulesSelected = selectedId === HANDOFF_RULES_ID;
 
@@ -509,7 +543,17 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
             {devChats.length === 0 ? <div className="node-cell-hint">{t("agent.noDevChats")}</div> : devChats.map(renderItem)}
           </>
         )}
+        {kinds.includes("pc") && (
+          <PcSection
+            hasChats={allPcChats.length > 0}
+            claude={providers.find((p) => p.id === "claude")}
+            onCreate={(claude, clientId, folder) => createChat("pc", claude, { clientId, folder })}
+          >
+            {allPcChats.filter(listed).map(renderItem)}
+          </PcSection>
+        )}
         <LimitsPanel providers={providers} />
+        <LoginsPanel providers={providers} />
         <CliVersionsPanel providers={providers} />
         <div className={cx("agent-chat-item", handoffRulesSelected && "active")} onClick={() => select(HANDOFF_RULES_ID)}>
           <span className="agent-chat-title">⚙️ {t("agent.handoff.rules")}</span>
@@ -542,6 +586,80 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
         )}
       </div>
     </div>
+  );
+}
+
+/** The PC chats: which computers are on, and their folders to start one in. */
+function PcSection({
+  hasChats,
+  claude,
+  onCreate,
+  children,
+}: {
+  hasChats: boolean;
+  claude: AgentProviderInfo | undefined;
+  onCreate: (claude: AgentProviderInfo, clientId: string, folder: string) => void;
+  children: ReactNode;
+}) {
+  const t = useT();
+  const [pcs, setPcs] = useState<BridgeClient[]>([]);
+  const [picking, setPicking] = useState(false);
+
+  useEffect(() => {
+    const load = () =>
+      bridgeApi
+        .clients()
+        .then((list) => setPcs(list.filter((c) => c.app === "pc")))
+        .catch(() => undefined);
+    load();
+    const id = setInterval(load, LIST_POLL_MS);
+    return () => clearInterval(id);
+  }, []);
+
+  const places = pcs.filter((c) => !c.problem).flatMap((c) => (c.folders ?? []).map((folder) => ({ c, folder })));
+  const start = () => {
+    if (places.length === 1) onCreate(claude!, places[0].c.id, places[0].folder);
+    else setPicking((p) => !p);
+  };
+
+  return (
+    <>
+      <div className="agent-section-head">
+        <span>{t("agent.section.pc")}</span>
+        {claude && places.length > 0 && (
+          <span className="agent-provider-buttons">
+            <button onClick={start} title={t("agent.newPcChat")}>
+              <AgentProviderIcon provider="claude" />
+            </button>
+          </span>
+        )}
+      </div>
+      {picking &&
+        places.map(({ c, folder }) => (
+          <button
+            key={c.id + folder}
+            className="agent-pc-folder"
+            onClick={() => {
+              setPicking(false);
+              onCreate(claude!, c.id, folder);
+            }}
+          >
+            📁 {folder}
+            {pcs.length > 1 && <small> {c.name}</small>}
+          </button>
+        ))}
+      {pcs.length === 0 ? (
+        <div className="node-cell-hint">{t(hasChats ? "agent.pcOff" : "agent.pcNone")}</div>
+      ) : (
+        pcs.map((c) => (
+          <div key={c.id} className="node-cell-hint">
+            <span className={cx("bridge-dot", !c.problem && "online")} /> {c.name}
+            {c.problem ? `: ${c.problem}` : !c.folders?.length && `: ${t("agent.pcNoFolders")}`}
+          </div>
+        ))
+      )}
+      {children}
+    </>
   );
 }
 
@@ -757,6 +875,114 @@ function LimitsPanel({ providers }: { providers: AgentProviderInfo[] }) {
               </div>
             ))}
             {reading && <div className="node-cell-hint">{t("agent.limits.asOf", { ago: agoText(t, reading.updated_at) })}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Each CLI's sign-in, and signing in again without SSH (agent_runner/cli_login.py):
+ * the CLI prints a link, the person opens it and either pastes the code back
+ * (Claude, Antigravity) or types the shown one there (Codex). */
+function LoginsPanel({ providers }: { providers: AgentProviderInfo[] }) {
+  const t = useT();
+  const [logins, setLogins] = useState<AgentLogin[]>([]);
+  const [codes, setCodes] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const running = logins.some((l) => l.session?.state === "running");
+
+  const load = () => agentChatsApi.logins().then((r) => setLogins(r.providers), () => {});
+
+  useEffect(() => {
+    load();
+    const id = setInterval(load, running ? LOGIN_POLL_MS : CLI_VERSIONS_POLL_MS);
+    return () => clearInterval(id);
+  }, [running]);
+
+  const act = async (provider: AgentLogin["provider"], call: () => Promise<AgentLogin>) => {
+    setBusy(provider);
+    try {
+      const res = await call();
+      setLogins((prev) => prev.map((p) => (p.provider === provider ? res : p)));
+      setCodes((prev) => ({ ...prev, [provider]: "" }));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (!logins.length) return null;
+  return (
+    <div className="agent-limits">
+      <div className="agent-limits-head">
+        <span>{t("agent.login.title")}</span>
+      </div>
+      {logins.map((l) => {
+        const label = providers.find((p) => p.id === l.provider)?.label ?? l.provider;
+        const s = l.session;
+        const expires = l.logged_in && l.expires_at ? new Date(l.expires_at) : null;
+        const expiresSoon = !!expires && expires.getTime() - Date.now() < 3 * 24 * 3600 * 1000;
+        const code = codes[l.provider] ?? "";
+        return (
+          <div key={l.provider} className="agent-cli-row">
+            <AgentProviderIcon provider={l.provider} size={13} />
+            <span className={cx("agent-cli-version", (l.logged_in === false || expiresSoon) && "outdated")} title={label}>
+              {l.logged_in === null ? "?" : l.logged_in ? "✓" : t("agent.login.signedOut")}
+              {expires && ` ${t("agent.login.until", { date: expires.toLocaleDateString() })}`}
+            </span>
+            {s?.state === "running" ? (
+              <button className="agent-cli-update" disabled={busy === l.provider} onClick={() => agentChatsApi.cancelLogin(l.provider).then(load, (err) => alert(String(err)))}>
+                {t("agent.login.cancel")}
+              </button>
+            ) : (
+              <button className="agent-cli-update" disabled={busy === l.provider} onClick={() => act(l.provider, () => agentChatsApi.loginStep(l.provider))}>
+                {busy === l.provider ? "…" : t("agent.login.signIn")}
+              </button>
+            )}
+            {s?.state === "running" && (
+              <div className="agent-login-steps">
+                {s.url ? (
+                  <a href={s.url} target="_blank" rel="noreferrer">
+                    {t("agent.login.open", { provider: label })}
+                  </a>
+                ) : (
+                  <span>…</span>
+                )}
+                {s.device_code && (
+                  <>
+                    <span>{t("agent.login.typeThere")}</span>
+                    <code className="agent-login-code">{s.device_code}</code>
+                  </>
+                )}
+                {s.takes_code && !s.code_sent && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (code.trim()) act(l.provider, () => agentChatsApi.loginStep(l.provider, code.trim()));
+                    }}
+                  >
+                    <input
+                      value={code}
+                      placeholder={t("agent.login.paste")}
+                      autoComplete="off"
+                      onChange={(e) => setCodes((prev) => ({ ...prev, [l.provider]: e.target.value }))}
+                    />
+                    <button type="submit" disabled={!code.trim() || busy === l.provider}>
+                      OK
+                    </button>
+                  </form>
+                )}
+                {s.code_sent && <span>{t("agent.login.checking")}</span>}
+              </div>
+            )}
+            {s?.state === "done" && <span className="agent-login-done">{t("agent.login.done")}</span>}
+            {s?.state === "failed" && (
+              <span className="agent-cli-failed" title={s.output}>
+                {t("agent.login.failed")}: {s.output.trim().split("\n").pop()}
+              </span>
+            )}
           </div>
         );
       })}
@@ -1213,15 +1439,19 @@ function ChatMedia({
   large = false,
   caption = "",
   onQuote,
+  onMarkup,
 }: {
   items: ChatMediaItem[];
   large?: boolean;
   caption?: string;
   onQuote?: (item: ChatMediaItem) => void;
+  /** Takes the picture with the person's drawing on it. */
+  onMarkup?: (file: File) => Promise<void>;
 }) {
   const t = useT();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<ChatMediaItem | null>(null);
+  const [markupItem, setMarkupItem] = useState<ChatMediaItem | null>(null);
 
   const copyLink = async (item: ChatMediaItem) => {
     try {
@@ -1266,6 +1496,11 @@ function ChatMedia({
                   ↓ {t("agent.downloadFile")}{item.name ? ` · ${item.name}` : ""}
                 </a>
               )}
+              {onMarkup && item.mimeType.startsWith("image/") && (
+                <button type="button" className="agent-media-action" onClick={() => setMarkupItem(item)}>
+                  ✏️ {t("markup.draw")}
+                </button>
+              )}
               {onQuote && (
                 <button
                   type="button"
@@ -1290,6 +1525,9 @@ function ChatMedia({
       </div>
       {caption && <div className="agent-media-caption">{caption}</div>}
       {previewItem && <FullSizeModal url={previewItem.url} onClose={() => setPreviewItem(null)} />}
+      {markupItem && onMarkup && (
+        <ImageMarkup url={markupItem.url} name={markupItem.name} onDone={onMarkup} onClose={() => setMarkupItem(null)} />
+      )}
     </>
   );
 }
@@ -1299,16 +1537,20 @@ function ChatImages({
   images,
   generated = false,
   onQuote,
+  onMarkup,
 }: {
   chatId: string;
   images: string[];
   generated?: boolean;
   onQuote?: (item: ChatMediaItem) => void;
+  /** Takes the picture with the person's drawing on it. */
+  onMarkup?: (file: File) => Promise<void>;
 }) {
   return (
     <ChatMedia
       large={generated}
       onQuote={onQuote}
+      onMarkup={onMarkup}
       items={images.map((name) => {
         const url = agentChatsApi.attachmentUrl(chatId, name);
         return {
@@ -1417,6 +1659,7 @@ export function ChatView({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [markupIndex, setMarkupIndex] = useState<number | null>(null);
   const [fileAttachments, setFileAttachments] = useState<FileAttachment[]>([]);
   // 0..1 while a message with files is being uploaded; null otherwise.
   const [uploadFraction, setUploadFraction] = useState<number | null>(null);
@@ -1482,12 +1725,12 @@ export function ChatView({
     );
   };
 
-  const attach = async (files: Iterable<File>) => {
+  const attach = async (files: Iterable<File>, note?: string) => {
     for (const file of files) {
       if (file.type.startsWith("image/") && chat.accepts_images) {
         try {
           const a = await readAttachment(file);
-          setAttachments((list) => [...list, a]);
+          setAttachments((list) => [...list, { ...a, note }]);
         } catch {
           alert(t("agent.imageFailed", { name: file.name || "image" }));
         }
@@ -1508,6 +1751,15 @@ export function ChatView({
       }
     }
   };
+
+  // A chat that can't take pictures gets no Draw button at all.
+  const onMarkup =
+    chat.accepts_images && !isFrozen
+      ? async (file: File) => {
+          await attach([file]);
+          textareaRef.current?.focus();
+        }
+      : undefined;
 
   const quoteMedia = async (item: ChatMediaItem) => {
     if (chat.accepts_images && item.mimeType.startsWith("image/")) {
@@ -1909,6 +2161,7 @@ export function ChatView({
           }
         }
       }
+      body = withPictureNotes(body, attachments.flatMap((a) => a.note ?? []));
       if (fileAttachments.length) setUploadFraction(0);
       await agentChatsApi.send(
         chat.id,
@@ -2019,6 +2272,11 @@ export function ChatView({
             <> · ↻ {formatResetClock(quotaResetAt)}</>
           )}
         </span>
+        {chat.pc && (
+          <span className="node-cell-hint" title={`${chat.pc.name}: ${chat.pc.folder}`}>
+            · {chat.pc.name} 📁 {chat.pc.folder.split(/[\\/]/).pop()}
+          </span>
+        )}
         {!connected && <span className="node-cell-hint">· {t("agent.reconnecting")}</span>}
         {dock && !isFrozen && chat.origin !== "agent" && (
           <label
@@ -2038,19 +2296,19 @@ export function ChatView({
         <span title={provider?.label}>
           <AgentProviderIcon provider={chat.provider} />
         </span>
-        {chat.kind === "dev" && chat.origin !== "agent" && provider && provider.permission_modes.length > 0 && (
+        {chat.permission_modes && chat.origin !== "agent" && provider && (
           <select
             className="agent-model"
             value={chat.permission_mode}
             title={provider.id === "codex" && chat.permission_mode === "auto" ? t("agent.modeHint.codexAuto") : MODE_HINTS[chat.permission_mode ?? ""] ? t(MODE_HINTS[chat.permission_mode ?? ""]) : undefined}
             onChange={async (e) => {
               const mode = e.target.value;
-              localStorage.setItem(lastModeKey(chat.provider ?? "claude"), mode);
+              if (chat.kind !== "project") localStorage.setItem(lastModeKey(chat.provider ?? "claude", chat.kind), mode);
               await agentChatsApi.setPermissionMode(chat.id, mode);
               onChanged();
             }}
           >
-            {provider.permission_modes.map((m) => (
+            {chat.permission_modes.map((m) => (
               <option key={m} value={m}>
                 {provider.id === "codex" && m === "auto" ? t("agent.mode.codexAuto") : MODE_LABELS[m] ? t(MODE_LABELS[m]) : m}
               </option>
@@ -2250,7 +2508,7 @@ export function ChatView({
       >
         {events.map((e) => {
           switch (e.type) {
-            case "user":
+            case "user": {
               if (e.origin === "agent") {
                 return (
                   <div key={e.seq} className="agent-msg agent-msg-report">
@@ -2276,23 +2534,31 @@ export function ChatView({
                   </div>
                 );
               }
+              const { text: own, notes } = splitPictureNotes(e.text);
               return (
                 <div key={e.seq} className="agent-msg agent-msg-user">
                   {e.images && e.images.length > 0 && (
-                    <ChatImages chatId={chat.id} images={e.images} onQuote={quoteMedia} />
+                    <ChatImages chatId={chat.id} images={e.images} onQuote={quoteMedia} onMarkup={onMarkup} />
                   )}
                   {e.files?.map((f, i) => (
                     <div key={i} className="agent-file-chip">📎 {f.name} · {formatSize(f.size)}</div>
                   ))}
-                  {linkNodeIds(e.text, isNodeId) !== e.text ? (
+                  {linkNodeIds(own, isNodeId) !== own ? (
                     // Service messages ("[orchestrator] Node ... finished") carry
                     // a node:<id> link; renderMarkdown escapes before it formats.
-                    <ChatMarkdown text={e.text} isNodeId={isNodeId} />
+                    <ChatMarkdown text={own} isNodeId={isNodeId} />
                   ) : (
-                    e.text
+                    own
                   )}
+                  {notes.map((n, i) => (
+                    <details key={i} className="agent-picture-note">
+                      <summary>🖥 {t("agent.pictureNote")}</summary>
+                      {n}
+                    </details>
+                  ))}
                 </div>
               );
+            }
             case "media":
               return (
                 <div key={e.seq} className="agent-msg agent-msg-assistant">
@@ -2300,6 +2566,7 @@ export function ChatView({
                     large
                     caption={e.caption}
                     onQuote={quoteMedia}
+                    onMarkup={onMarkup}
                     items={[{
                       id: e.asset_id, assetId: e.asset_id, name: e.name, mimeType: e.mime_type,
                       url: agentChatsApi.assetMediaUrl(e.asset_id),
@@ -2312,7 +2579,7 @@ export function ChatView({
             case "image":
               return (
                 <div key={e.seq} className="agent-msg agent-msg-assistant">
-                  <ChatImages chatId={chat.id} images={e.images} generated onQuote={quoteMedia} />
+                  <ChatImages chatId={chat.id} images={e.images} generated onQuote={quoteMedia} onMarkup={onMarkup} />
                 </div>
               );
             case "text":
@@ -2392,13 +2659,15 @@ export function ChatView({
             }
             case "permission_request": {
               const decision = decisions.get(e.request_id);
+              const { summary, detail } = describeRequest(e.input, e.description);
               return (
                 <div key={e.seq} className={cx("agent-permission", !decision && "pending")}>
-                  <div>
-                    <strong>{t("agent.permission.asks", { tool: e.tool })}</strong>
-                    {e.description && <span className="node-cell-hint"> — {e.description}</span>}
-                  </div>
-                  <pre>{e.input}</pre>
+                  <div className="node-cell-hint">{t("agent.permission.asks", { tool: e.tool })}</div>
+                  {summary && <strong>{summary}</strong>}
+                  <details open={!summary}>
+                    <summary>{t("agent.permission.details")}</summary>
+                    <pre>{detail}</pre>
+                  </details>
                   {decision ? (
                     <div className="agent-meta">{DECIDED[decision] ? t(DECIDED[decision]) : decision}</div>
                   ) : (
@@ -2575,7 +2844,7 @@ export function ChatView({
         <div className="agent-images agent-attachments">
           {attachments.map((a, i) => (
             <span key={i} className="agent-attachment">
-              <img src={a.preview} alt="" />
+              <img src={a.preview} alt="" title={t("markup.draw")} onClick={() => setMarkupIndex(i)} />
               <button
                 title={t("agent.removeImage")}
                 onClick={() => setAttachments((list) => list.filter((_, j) => j !== i))}
@@ -2585,6 +2854,16 @@ export function ChatView({
             </span>
           ))}
         </div>
+      )}
+      {markupIndex !== null && attachments[markupIndex] && (
+        <ImageMarkup
+          url={attachments[markupIndex].preview}
+          onDone={async (file) => {
+            const drawn = await readAttachment(file);
+            setAttachments((list) => list.map((a, i) => (i === markupIndex ? { ...drawn, note: a.note } : a)));
+          }}
+          onClose={() => setMarkupIndex(null)}
+        />
       )}
       {(uploadFraction !== null || readingFiles > 0) && (
         <div className="agent-upload">
@@ -2719,6 +2998,15 @@ export function ChatView({
               }}
             />
           </>
+        )}
+        {chat.accepts_images && (
+          <LiveViewButton
+            disabled={isFrozen || sending}
+            onAttach={async (file, note) => {
+              await attach([file], note);
+              textareaRef.current?.focus();
+            }}
+          />
         )}
         {dock && (
           <button className="agent-attach" title={t("agentDock.pickTitle")} disabled={isFrozen || sending} onClick={dock.onPick}>

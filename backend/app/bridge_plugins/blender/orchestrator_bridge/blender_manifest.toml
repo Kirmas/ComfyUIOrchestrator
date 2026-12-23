@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "orchestrator_bridge"
-version = "1.3.1"
+version = "1.4.0"
 name = "ComfyUI Orchestrator Bridge"
 tagline = "Send assets between ComfyUI Orchestrator and Blender"
 maintainer = "ComfyUI Orchestrator"

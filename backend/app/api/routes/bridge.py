@@ -11,6 +11,7 @@ API_TOKEN is never accepted or needed here:
 - `GET  /device/targets`          projects + their graphs, for the plugin's picker
 - `POST /device/upload`           a file from the app -> project library (+ optional ref cell)
 - `GET  /device/assets/{id}/file` download an asset that was sent to this device
+- `*    /device/agent/...`        the PC companion only: its turns, files and tasks
 
 Page-facing (API_TOKEN, like the rest of /api): pairing approvals, the device
 list (revoke), who is connected, send an asset, plugin downloads.
@@ -19,21 +20,24 @@ import asyncio
 import io
 import json
 import logging
+import re
 import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.assets import get_asset_file, resolve_download_name, to_asset_read, upload_name
+from app.api.routes.agent_chats import AgentMediaAttach, _call, attach_media
+from app.api.routes.assets import get_asset_file, resolve_download_name, to_asset_read, upload_asset, upload_name
 from app.api.routes.boards import create_library_asset
 from app.core import asset_response
 from app.core.abc_convert import ABC_MIME
-from app.core.auth import _extract_token
+from app.core.auth import _extract_token, check_ws_auth
 from app.core.bridge import APPS, DEVICE_KEY_LIFETIME, BridgeError, PairingError, hash_key, hub, new_device_key, pairing
 from app.core.glb_dedup import deduplicate_glb_vertices
 from app.core.glb_patch import add_material_textures
@@ -162,6 +166,13 @@ async def revoke_device(device_id: uuid.UUID, db: AsyncSession = Depends(get_db)
 
 
 # ------------------------------------------------------------ connection ----
+def _pc_info(hello: dict) -> dict:
+    pc = hello.get("pc") if isinstance(hello.get("pc"), dict) else {}
+    return {"folders": [str(f)[:500] for f in (pc.get("folders") or [])[:50]],
+            "inbox": str(pc.get("inbox") or "")[:500], "tasks": str(pc.get("tasks") or "")[:500],
+            "problem": str(pc.get("problem") or "")[:300]}
+
+
 @router.websocket("/device/ws")
 async def bridge_ws(websocket: WebSocket):
     # The http middleware never sees a websocket scope. Accept first, then
@@ -182,22 +193,75 @@ async def bridge_ws(websocket: WebSocket):
         if hello.get("type") != "hello":
             await websocket.close(code=4400, reason="expected hello")
             return
-        client = hub.register(device_id, app, name, str(hello.get("version") or "")[:40], websocket)
+        features = [str(f)[:20] for f in (hello.get("features") or [])[:10]]
+        client = hub.register(device_id, app, name, str(hello.get("version") or "")[:40], websocket, features,
+                              _pc_info(hello) if app == "pc" else None)
         await websocket.send_text(json.dumps({"type": "welcome", "client_id": client.id}))
         while True:
+            frame = await websocket.receive()
+            if frame["type"] == "websocket.disconnect":
+                break
+            if frame.get("bytes") is not None:
+                await hub.to_viewer(client, frame["bytes"])
+                continue
             try:
-                msg = json.loads(await websocket.receive_text())
+                msg = json.loads(frame.get("text") or "")
             except ValueError:
                 continue
             if msg.get("type") == "ping":
                 await websocket.send_text('{"type":"pong"}')
+            elif msg.get("type") == "view":
+                await hub.to_viewer(client, frame["text"])
             else:
                 hub.handle_message(client, msg)
     except (WebSocketDisconnect, RuntimeError, ValueError):
         pass
     finally:
         if client is not None:
+            viewer = hub.viewers.pop(client.id, None)
             hub.unregister(client)
+            if viewer is not None:
+                try:
+                    await viewer.close(code=4410, reason="the app disconnected")
+                except RuntimeError:  # the page closed first
+                    pass
+
+
+@router.websocket("/view/{client_id}/ws")
+async def view_ws(websocket: WebSocket, client_id: str):
+    """The page's side of a live view: relays between it and one connected app."""
+    await websocket.accept()
+    if not await check_ws_auth(websocket):
+        await websocket.close(code=4401, reason="invalid API token")
+        return
+    client = hub.get(client_id)
+    if client is None or "view" not in client.features:
+        await websocket.close(code=4404, reason="that app is not connected or can't show its viewport")
+        return
+    previous = hub.viewers.get(client_id)
+    hub.viewers[client_id] = websocket
+    if previous is not None:
+        try:
+            await previous.close(code=4409, reason="opened on another screen")
+        except RuntimeError:
+            pass
+    try:
+        while True:
+            try:
+                msg = json.loads(await websocket.receive_text())
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                await hub.view_command(client, msg)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        if hub.viewers.get(client_id) is websocket:
+            del hub.viewers[client_id]
+            try:
+                await hub.view_command(client, {"op": "stop"})
+            except Exception:  # the app is gone too
+                pass
 
 
 @router.get("/device/me")
@@ -251,7 +315,7 @@ async def _asset_project(db: AsyncSession, asset: Asset) -> Project | None:
 @router.post("/send")
 async def send_to_app(payload: BridgeSend, db: AsyncSession = Depends(get_db)):
     client = hub.get(payload.client_id)
-    if client is None:
+    if client is None or client.app == "pc":
         raise HTTPException(409, "That app is not connected any more -- open it (with the Orchestrator plugin) and try again")
     asset = await db.get(Asset, payload.asset_id)
     if asset is None:
@@ -494,7 +558,112 @@ async def upload_from_app(
     return {"asset": to_asset_read(asset).model_dump(mode="json"), "placed": placed}
 
 
+# ----------------------------------------------------- the PC companion ----
+# Claude on the person's PC. The runner holds the chats and turns; these routes
+# only check the device key and pass its own id along, so one PC can never read
+# or answer another's turn.
+
+
+async def _pc_device(device: BridgeDevice = Depends(_device)) -> str:
+    if device.app != "pc":
+        raise HTTPException(403, "only the PC companion runs agents")
+    return str(device.id)
+
+
+@router.get("/device/agent/runs")
+async def agent_runs(device_id: str = Depends(_pc_device)):
+    return await _call("GET", f"/pc/{device_id}/runs")
+
+
+@router.get("/device/agent/runs/{run_id}/input")
+async def agent_input(run_id: uuid.UUID, after: int = 0, device_id: str = Depends(_pc_device)):
+    return await _call("GET", f"/pc/{device_id}/runs/{run_id.hex}/input", params={"after": after}, timeout=60.0)
+
+
+@router.post("/device/agent/runs/{run_id}/output")
+async def agent_output(run_id: uuid.UUID, request: Request, device_id: str = Depends(_pc_device)):
+    return await _call("POST", f"/pc/{device_id}/runs/{run_id.hex}/output", content=await request.body(),
+                       headers={"Content-Type": "application/json"})
+
+
+async def _pc_chat(chat_id: str, device_id: str = Depends(_pc_device)) -> str:
+    """The runner's path for a chat, once it is known to run on this PC."""
+    if not re.fullmatch(r"[0-9a-f]{12}", chat_id):
+        raise HTTPException(400, "Invalid chat id")
+    path = f"/pc/{device_id}/chats/{chat_id}"
+    res = await _call("GET", path)
+    if res.status_code != 200:
+        raise HTTPException(404, "That chat does not run on this PC")
+    return path
+
+
+@router.get("/device/agent/chats/{chat_id}/files/{file_id}/{name}")
+async def agent_file(file_id: str, name: str, chat: str = Depends(_pc_chat)):
+    if not re.fullmatch(r"[0-9a-f]{8}", file_id):
+        raise HTTPException(404, "Not found")
+    return await _call("GET", f"{chat}/files/{file_id}/{quote(name, safe='')}")
+
+
+@router.get("/device/agent/chats/{chat_id}/task")
+async def agent_task(chat: str = Depends(_pc_chat)):
+    return await _call("GET", f"{chat}/task")
+
+
+@router.post("/device/agent/chats/{chat_id}/result")
+async def agent_task_result(request: Request, chat: str = Depends(_pc_chat)):
+    return await _call("POST", f"{chat}/result", content=await request.body(), headers={"Content-Type": "application/json"},
+                       timeout=120.0)
+
+
+@router.get("/device/agent/chats/{chat_id}/assets/{asset_id}")
+async def agent_asset(asset_id: uuid.UUID, request: Request, _: str = Depends(_pc_chat), db: AsyncSession = Depends(get_db)):
+    """Any asset, unlike a plugin's own downloads: the agent in this chat works
+    with the whole library through MCP anyway."""
+    return await get_asset_file(request, asset_id, db, download=True)
+
+
+@router.post("/device/agent/chats/{chat_id}/send", status_code=201)
+async def agent_send_file(chat_id: str, file: UploadFile, caption: str = Form("", max_length=1000), _: str = Depends(_pc_chat),
+                          db: AsyncSession = Depends(get_db)):
+    """A file from the PC -> an asset, shown in the chat."""
+    asset = await upload_asset(file, db)
+    shown = await attach_media(chat_id, AgentMediaAttach(asset_id=asset.id, caption=caption), db)
+    return {"asset_id": str(asset.id), "shown": shown.status_code == 200}
+
+
+def pc_for_chat(client_id: str | None, folder: str | None, task: str | None = None) -> dict:
+    """Which PC and folder a new chat gets, taken from what that PC itself
+    offers right now -- never a path typed on the page."""
+    client = hub.get(client_id or "")
+    if client is None or client.app != "pc":
+        raise HTTPException(409, "That PC is not connected. Start the companion program on it.")
+    if client.pc["problem"]:
+        raise HTTPException(409, f"{client.name}: {client.pc['problem']}")
+    if task is not None:
+        folder = client.pc["tasks"] + ("\\" if "\\" in client.pc["tasks"] else "/") + task
+    elif folder not in client.pc["folders"]:
+        raise HTTPException(400, "That folder is not allowed on the PC (the companion's settings there decide)")
+    return {"device_id": client.device_id, "name": client.name, "folder": folder, "inbox": client.pc["inbox"]}
+
+
+class AgentWake(BaseModel):
+    device_id: str
+
+
+@router.post("/agent/wake", status_code=204)
+async def wake_agent(payload: AgentWake):
+    """The runner has a turn for this PC."""
+    if not await hub.wake_agent(payload.device_id):
+        raise HTTPException(409, "That PC is not connected")
+
+
 PLUGINS_DIR = Path(__file__).resolve().parents[2] / "bridge_plugins"
+
+
+@router.get("/device/agent/program", dependencies=[Depends(_pc_device)])
+async def agent_program():
+    """The companion itself, for its own update."""
+    return await download_plugin("pc")
 
 
 @router.get("/plugins/{app}.zip")
@@ -504,7 +673,8 @@ async def download_plugin(app: str):
     (an extension, Blender 4.2+: Install from Disk). Unreal: the
     OrchestratorBridge folder, to drop into a project's Plugins/."""
     roots = {"blender": (PLUGINS_DIR / "blender" / "orchestrator_bridge", False),
-             "unreal": (PLUGINS_DIR / "unreal" / "OrchestratorBridge", True)}
+             "unreal": (PLUGINS_DIR / "unreal" / "OrchestratorBridge", True),
+             "pc": (PLUGINS_DIR / "pc" / "OrchestratorPC", True)}
     if app not in roots:
         raise HTTPException(404, "Unknown plugin")
     root, keep_folder = roots[app]
@@ -518,6 +688,8 @@ async def download_plugin(app: str):
         if app == "blender":
             # one copy of the groom pre-check for the scenes and the add-on (see its header)
             zf.write(PLUGINS_DIR.parent / "blender_addons" / "groom_precheck.py", "groom_precheck.py")
-    name = "orchestrator_bridge_blender.zip" if app == "blender" else "OrchestratorBridge_unreal.zip"
+        if app == "pc":
+            zf.write(PLUGINS_DIR / "blender" / "orchestrator_bridge" / "wsclient.py", "OrchestratorPC/wsclient.py")
+    name = {"blender": "orchestrator_bridge_blender.zip", "unreal": "OrchestratorBridge_unreal.zip", "pc": "OrchestratorPC.zip"}[app]
     return Response(buf.getvalue(), media_type="application/zip",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})

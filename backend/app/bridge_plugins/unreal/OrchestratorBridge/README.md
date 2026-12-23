@@ -10,7 +10,7 @@ Pairing (no token to copy anywhere):
 1. Project Settings > Plugins > Orchestrator Bridge: set Server Url
    (e.g. `http://192.168.0.3:8000`).
 2. Tools > Orchestrator Bridge > Connect / Pair. A notification shows a code.
-3. On the site: Settings > Unreal / Blender bridge -- the request appears with
+3. On the site: Settings > My PC -- the request appears with
    the same code. Approve it. The editor gets its own device key, valid for a
    month (stored in Saved/Config, per user); after that, pair again.
    Revoking it on the site disconnects the editor at once.

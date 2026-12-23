@@ -167,6 +167,37 @@ class Provider:
     update_args: list[str] = ["update"]
     latest_version_url: str | None = None
 
+    # Sign-in from the page (cli_login.py): the headless login command, and
+    # whether the person pastes a code back (False = the CLI shows one).
+    login_args: list[str] = []
+    login_status_args: list[str] = []
+    login_takes_code = True
+
+    def login_env(self, staging: Path) -> dict[str, str]:
+        return {}
+
+    def login_credential(self, staging: Path) -> tuple[Path, Path] | None:
+        """(where a staged login writes its token, where the CLI reads it), or
+        None for a CLI that only replaces its token on success by itself."""
+        return None
+
+    async def _command(self, *args: str) -> tuple[int, str]:
+        proc = await asyncio.create_subprocess_exec(
+            self.binary, *args,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise
+        return proc.returncode, out.decode(errors="replace")
+
+    async def login_status(self) -> dict:
+        """{"logged_in": bool, "expires_at"?: ISO time}"""
+        code, _ = await self._command(*self.login_status_args)
+        return {"logged_in": code == 0}
+
     def update_env(self) -> dict[str, str] | None:
         return None
 
@@ -400,6 +431,7 @@ class ClaudeProvider(Provider):
     id = "claude"
     label = "Claude"
     binary_env = "CLAUDE_BIN"
+    login_args = ["auth", "login", "--claudeai"]
     binary_name = "claude"
 
     @property
@@ -809,6 +841,11 @@ class ClaudeProvider(Provider):
             break
         return windows
 
+    async def login_status(self) -> dict:
+        _, out = await self._command("auth", "status", "--json")
+        data = json.loads(out)
+        return {"logged_in": bool(data.get("loggedIn")), "expires_at": data.get("loginExpiresAt")}
+
     async def renew_login(self) -> None:
         """Let the CLI renew its own expired login: `claude auth status`
         refreshes the OAuth token as a side effect (verified on 2.1.304), with
@@ -868,6 +905,17 @@ class CodexProvider(Provider):
     binary_env = "CODEX_BIN"
     binary_name = "codex"
     # What the CLI itself checks (cached in ~/.codex/version.json); tags are "rust-v0.170.0".
+    login_args = ["login", "--device-auth"]
+    login_status_args = ["login", "status"]
+    login_takes_code = False
+
+    def login_env(self, staging):
+        return {"CODEX_HOME": str(staging)}
+
+    def login_credential(self, staging):
+        home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        return staging / "auth.json", home / "auth.json"
+
     latest_version_url = "https://api.github.com/repos/openai/codex/releases/latest"
 
     def update_env(self) -> dict[str, str] | None:
@@ -1473,6 +1521,16 @@ class AgyProvider(Provider):
     binary_env = "AGY_BIN"
     binary_name = "agy"
     # The manifest agy's own auto-updater reads (URL from the binary itself).
+    login_args = ["login", "--no-browser"]
+    login_status_args = ["login", "--status"]
+
+    def login_env(self, staging):
+        return {"HOME": str(staging)}
+
+    def login_credential(self, staging):
+        token = Path(".gemini/antigravity-cli/antigravity-oauth-token")
+        return staging / token, Path.home() / token
+
     latest_version_url = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
     models = [
         {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash", "efforts": ["low", "medium", "high"], "group": "Gemini Models"},

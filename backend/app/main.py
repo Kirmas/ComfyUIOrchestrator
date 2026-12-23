@@ -14,6 +14,7 @@ from app.api.routes import agent_chats, agent_skills, agent_tasks, annotations, 
 from app.config import get_settings
 from app.core.auth import auth_middleware
 from app.core.blender_scene import scene_manager, scene_sweeper_loop
+from app.core.comfy_log import comfy_log_loop
 from app.core.heartbeat import heartbeat_loop
 from app.core.logging_setup import configure_logging
 from app.core.proxmox_power import power_manager
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
     studio_watch = asyncio.create_task(watch())
     delivery_task = asyncio.create_task(tripo_worker())
     heartbeat_task = asyncio.create_task(heartbeat_loop())
+    comfy_log_task = asyncio.create_task(comfy_log_loop())
     # Live Blender scenes: a restart leaves their directories but not their
     # processes, so mark them closed, then keep an eye on idle/memory/TTL.
     await scene_manager.recover()
@@ -75,6 +77,7 @@ async def lifespan(app: FastAPI):
     delivery_task.cancel()
     await asyncio.gather(studio_watch, delivery_task, return_exceptions=True)
     heartbeat_task.cancel()
+    comfy_log_task.cancel()
     scene_task.cancel()
     power_task.cancel()
     await scene_manager.shutdown()

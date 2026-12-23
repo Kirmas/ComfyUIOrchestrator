@@ -25,6 +25,14 @@ Protocol (JSON text frames):
   server -> plugin  {"type":"import","request_id":..,"asset":{...}}
   plugin -> server  {"type":"result","request_id":..,"ok":bool,"message":..}
   either way        {"type":"ping"} / {"type":"pong"}
+
+Live view (`features` has "view"): the page opens its own socket for one client
+and the hub joins the two -- commands and state as {"type":"view","op":..},
+pictures as binary frames. One page per client; a newer one takes over.
+
+The "pc" app is the companion program: Claude on the person's PC, driven from
+the Agent tab (agent_runner/pc_link.py). It takes no imports; `pc` in its hello
+says which folders it offers, {"type":"agent"} tells it to ask for work.
 """
 from __future__ import annotations
 
@@ -41,7 +49,7 @@ from fastapi import WebSocket
 
 log = logging.getLogger(__name__)
 
-APPS = ("unreal", "blender")
+APPS = ("unreal", "blender", "pc")
 DEVICE_KEY_LIFETIME = timedelta(days=30)
 PAIR_REQUEST_TTL = timedelta(minutes=10)
 MAX_PENDING_PAIRS = 5
@@ -63,6 +71,8 @@ class BridgeClient:
     name: str
     version: str
     ws: WebSocket
+    features: list[str] = field(default_factory=list)
+    pc: dict = field(default_factory=dict)  # the companion's folders and paths
     connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     pending: dict[str, asyncio.Future] = field(default_factory=dict)
 
@@ -73,6 +83,9 @@ class BridgeClient:
             "app": self.app,
             "name": self.name,
             "version": self.version,
+            "features": self.features,
+            "host": self.ws.client.host if self.ws.client else None,
+            **({"folders": self.pc["folders"], "problem": self.pc["problem"]} if self.pc else {}),
             "connected_at": self.connected_at.isoformat(),
             "busy": len(self.pending),
         }
@@ -87,9 +100,13 @@ class BridgeHub:
         self._clients: dict[str, BridgeClient] = {}
         # device_id -> asset ids sent to it: the only files its key may download.
         self.offered: dict[str, set[str]] = {}
+        # client id -> the page looking at its live view
+        self.viewers: dict[str, WebSocket] = {}
 
-    def register(self, device_id: str, app: str, name: str, version: str, ws: WebSocket) -> BridgeClient:
-        client = BridgeClient(id=uuid.uuid4().hex[:12], device_id=device_id, app=app, name=name, version=version, ws=ws)
+    def register(self, device_id: str, app: str, name: str, version: str, ws: WebSocket,
+                 features: list[str] | None = None, pc: dict | None = None) -> BridgeClient:
+        client = BridgeClient(id=uuid.uuid4().hex[:12], device_id=device_id, app=app, name=name, version=version, ws=ws,
+                              features=features or [], pc=pc or {})
         self._clients[client.id] = client
         log.info("bridge: %s '%s' connected (%s)", app, name, client.id)
         return client
@@ -119,6 +136,30 @@ class BridgeHub:
 
     def get(self, client_id: str) -> BridgeClient | None:
         return self._clients.get(client_id)
+
+    async def wake_agent(self, device_id: str) -> bool:
+        """Tell the companion there is a turn to pick up. False = not connected."""
+        woken = False
+        for c in self.of_device(device_id):
+            if c.app == "pc":
+                try:
+                    await c.ws.send_text('{"type":"agent"}')
+                    woken = True
+                except Exception:  # died between listing and sending
+                    pass
+        return woken
+
+    async def view_command(self, client: BridgeClient, msg: dict) -> None:
+        await client.ws.send_text(json.dumps({**msg, "type": "view"}))
+
+    async def to_viewer(self, client: BridgeClient, data: str | bytes) -> None:
+        viewer = self.viewers.get(client.id)
+        if viewer is None:
+            return
+        try:
+            await (viewer.send_bytes(data) if isinstance(data, bytes) else viewer.send_text(data))
+        except Exception:  # the page closed; its own route cleans up
+            self.viewers.pop(client.id, None)
 
     def handle_message(self, client: BridgeClient, msg: dict) -> None:
         if msg.get("type") == "result":

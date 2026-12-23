@@ -3,8 +3,9 @@ import { logsApi } from "../api/endpoints";
 import { clearClientLog, getClientLog, subscribeClientLog, type ClientLogEntry } from "../clientLog";
 import { useT } from "../i18n";
 import { cx } from "../utils";
+import { ComfyLog } from "./ComfyLog";
 
-type Source = "server" | "browser";
+type Source = "server" | "comfy" | "browser";
 
 export function Logs() {
   const t = useT();
@@ -18,12 +19,15 @@ export function Logs() {
             <button className={cx(source === "server" && "active")} onClick={() => setSource("server")}>
               {t("logs.server")}
             </button>
+            <button className={cx(source === "comfy" && "active")} onClick={() => setSource("comfy")}>
+              ComfyUI
+            </button>
             <button className={cx(source === "browser" && "active")} onClick={() => setSource("browser")}>
               {t("logs.browser")}
             </button>
           </div>
         </div>
-        {source === "server" ? <ServerLog /> : <BrowserLog />}
+        {source === "server" ? <ServerLog /> : source === "comfy" ? <ComfyLog /> : <BrowserLog />}
       </div>
     </div>
   );

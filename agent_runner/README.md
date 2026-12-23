@@ -14,6 +14,14 @@ The orchestrator (`backend/app/api/routes/agent_chats.py`) only proxies to it.
   reconnects through the proxy with `Last-Event-ID` and continues from the
   runner's per-chat event sequence.
 
+## Chats on the person's PC (`pc_link.py`)
+
+Kind `pc`: the CLI runs on a Windows PC under a companion program; here it is a
+`RemoteProc` with a subprocess's interface (`Profile.spawn` decides which kind of
+process a turn gets). The PC asks for its work through the orchestrator:
+`/pc/{device}/runs`, `.../input` (long poll), `.../output`, files and code tasks
+under `/pc/{device}/chats/{chat}/...`. The why is in CLAUDE.md.
+
 ## Providers (`providers.py`)
 
 One `Provider` class per CLI -- the runner owns what is the same (transcript,
@@ -417,3 +425,13 @@ Integration checks (temporary files and in-process HTTP, no production DB):
 Covers MCP publishing for all three provider ids, missing files/invalid ids,
 full-size downloads byte-for-byte, generated previews versus originals, and
 range requests for audio/video/other assets.
+
+## Signing a CLI in again from the page (`cli_login.py`)
+
+Agent tab > "Accounts": each CLI's state and a sign-in button, no SSH. The CLI
+runs its own headless login (`claude auth login`, `codex login --device-auth`,
+`agy login --no-browser`) and stores its own token; the page only gets the link
+(and Codex's one-time code) and sends back the pasted code. `codex login`
+deletes the current login as soon as it starts, so Codex and Antigravity sign in
+inside a throwaway home and only a successful token replaces the real one.
+Codex may need device-code sign-in enabled once in ChatGPT's security settings.

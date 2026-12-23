@@ -20,7 +20,7 @@ preferences). Server-side counterpart: backend/app/api/routes/bridge.py.
 bl_info = {
     "name": "ComfyUI Orchestrator Bridge",
     "author": "ComfyUI Orchestrator",
-    "version": (1, 3, 1),
+    "version": (1, 4, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > Orchestrator; Image Editor > Image menu",
     "description": "Send assets between ComfyUI Orchestrator and Blender",
@@ -43,6 +43,7 @@ import uuid
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
 
+from . import live_view
 from .wsclient import WSClient, WSClosed
 
 try:  # the zip from the orchestrator carries a copy of its blender_addons/groom_precheck.py
@@ -50,7 +51,7 @@ try:  # the zip from the orchestrator carries a copy of its blender_addons/groom
 except ImportError:
     groom_precheck = None
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 PROP = "orch_asset_id"
 
 
@@ -247,7 +248,7 @@ def _pair(name, stop, status):
                               json.dumps({"app": "blender", "name": name}).encode(),
                               {"Content-Type": "application/json"}, timeout=30))
     S.pair_code = ask["code"]
-    status(f"code {ask['code']} -- approve it on the site: Settings > Unreal / Blender bridge")
+    status(f"code {ask['code']} -- approve it on the site: Settings > My PC")
     poll = json.dumps({"secret": ask["secret"]}).encode()
     while not stop.wait(2):
         res = json.loads(_request("POST", f"/api/bridge/device/pair/{ask['request_id']}/poll", poll,
@@ -290,7 +291,8 @@ def _loop(name, stop):
         try:
             status("connecting...")
             ws = WSClient(_ws_url(), {"Authorization": f"Bearer {S.token}"})
-            ws.send_text(json.dumps({"type": "hello", "version": f"{VERSION} / Blender {bpy.app.version_string}"}))
+            ws.send_text(json.dumps({"type": "hello", "version": f"{VERSION} / Blender {bpy.app.version_string}",
+                                     "features": [] if bpy.app.background else ["view", "live"]}))
             welcome = json.loads(ws.recv_text())
             if welcome.get("type") != "welcome":
                 raise WSClosed(f"unexpected reply {welcome}")
@@ -303,6 +305,8 @@ def _loop(name, stop):
                 msg = json.loads(ws.recv_text())
                 if msg.get("type") == "import":
                     threading.Thread(target=_download, args=(msg,), daemon=True).start()
+                elif msg.get("type") == "view":
+                    S.main.put(lambda m=msg: live_view.handle(m, _send_view, _send_view_bytes))
         except WSClosed as exc:
             if stop.is_set():
                 break
@@ -322,6 +326,21 @@ def _loop(name, stop):
                     S.ws = None
                 ws.close()
         stop.wait(5)
+
+
+def _send_view(data):
+    ws = S.ws
+    if ws is not None:
+        try:
+            ws.send_text(json.dumps({"type": "view", **data}))
+        except OSError:
+            pass
+
+
+def _send_view_bytes(data):
+    ws = S.ws
+    if ws is not None:
+        ws.send_binary(data)
 
 
 def connect():
@@ -1617,7 +1636,7 @@ class ORCH_PT_panel(bpy.types.Panel):
         if S.pair_code and S.thread is not None and not S.token:
             box = col.box()
             box.label(text="Approve on the site:", icon="KEY_HLT")
-            box.label(text="Settings > Unreal / Blender bridge")
+            box.label(text="Settings > My PC")
             box.label(text=f"code  {S.pair_code}")
         else:
             col.label(text=S.status, icon="LINKED" if connected else "UNLINKED")
@@ -1630,6 +1649,8 @@ class ORCH_PT_panel(bpy.types.Panel):
         col.separator()
         _draw_target(col, ctx)
         col.operator("orchestrator.send_selected", text=_send_label(ctx), icon="EXPORT")
+        if live_view.active():
+            col.label(text="This viewport is open on the site", icon="HIDE_OFF")
         if S.last:
             col.separator()
             col.label(text=S.last)
@@ -1669,7 +1690,7 @@ class ORCH_Preferences(bpy.types.AddonPreferences):
         row.operator("orchestrator.connect", text="Connect / pair")
         row.operator("orchestrator.forget")
         col.label(text="No token needed: Connect asks the site, you approve it there "
-                       "(Settings > Unreal / Blender bridge). The key lasts a month.")
+                       "(Settings > My PC). The key lasts a month.")
 
 
 def _object_menu(self, _ctx):
@@ -1692,7 +1713,8 @@ def _pump():
             fn()
         except Exception as exc:  # noqa: BLE001
             print(f"[orchestrator] {exc}")
-    return 0.25
+    # A finger on the phone's screen can't wait a quarter of a second.
+    return 0.01 if live_view.active() else 0.25
 
 
 def _autostart():
@@ -1750,6 +1772,7 @@ def register():
 
 
 def unregister():
+    live_view.stop()
     disconnect()
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)

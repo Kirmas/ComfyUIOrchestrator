@@ -26,13 +26,16 @@ ask *us* before a tool call it isn't already allowed to make
 permission_request event with Allow / Deny buttons on the page, and the turn
 simply waits -- for minutes or overnight -- until someone answers.
 
-Two kinds of chat, one Profile class each:
+Three kinds of chat, one Profile class each:
 - "project": bound to one orchestrator project; its only tools are the
   orchestrator's own MCP server -- no shell, no files, nothing to approve.
 - "dev": the same Claude Code as in a terminal, in the dev copy, with the
   user's own settings, CLAUDE.md and memory, in auto mode. Can change the
   site itself, so it is opt-in (RUNNER_DEV_ENABLED=1); whatever the auto-mode
   classifier wants confirmed is asked on the page.
+- "pc": Claude Code on the person's own Windows PC, in a folder they allowed
+  there. The process runs under a companion program on that PC; here it is a
+  RemoteProc (pc_link.py) and everything else about the turn is the same.
 
 Night mode: a dev chat can also be started by another agent's bug report
 (MCP report_bug), and then runs unattended -- nothing to ask, so anything
@@ -56,13 +59,16 @@ import shutil
 import signal
 import time
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import cli_login
 import cli_updates
 import edit_lock
 import local_attachments
 import night as night_ops
+import pc_link
 import quota_resume
 import soft_compact
 from night import NightState
@@ -233,6 +239,8 @@ Specifics of running from the web page:
 - Providers with interactive tool approvals show Allow / Deny buttons.
   Providers with fixed permissions refuse disallowed actions without asking.
   A denial is final, not an error to work around.
+  The person decides by a command's `description`, not by the command: write it
+  in their language, one plain sentence on what it does and changes.
 - deploy/deploy.sh restarts comfy-orchestrator-api. That does NOT stop you:
   you run in a separate service (comfy-agent-runner), and the page reconnects
   by itself. After a deploy, check /api/health and say whether it came back.
@@ -465,13 +473,17 @@ def public_meta(chat: Chat) -> dict:
     provider = provider_of(chat)
     m["provider"] = provider.id
     m["requested_model"] = provider.model_for(chat.meta)
-    if m.get("kind") == "dev":
-        m["permission_mode"] = provider.mode_for(chat.meta)
+    profile = PROFILES[m["kind"]]
+    if modes := profile.permission_modes(provider):
+        m["permission_mode"] = profile.mode_for(chat, provider)
+        m["permission_modes"] = modes
     m["effort"] = provider.effort_for(chat.meta)
     m["fast_mode"] = provider.fast_for(chat.meta)
     m["orchestrator_mode"] = provider.orchestrator_for(chat.meta)
-    m["accepts_images"] = PROFILES[m["kind"]].accepts_images and provider.accepts_images
-    m["accepts_files"] = PROFILES[m["kind"]].accepts_files
+    m["accepts_images"] = profile.accepts_images and provider.accepts_images
+    m["accepts_files"] = profile.accepts_files
+    if task := m.pop("pc_task", None):
+        m["pc_task"] = {"from_chat": task.get("from_chat"), "name": task["name"], "returned": len(task.get("results", []))}
     m["supports_compact"] = provider.supports_compact
     ctx = chat.meta.get("context_tokens")
     if ctx is None and chat.meta.get("session_id"):
@@ -514,6 +526,36 @@ class Profile:
     def check_can_run(self, chat: Chat) -> str | None:
         """None if a turn may start, else why not."""
         return None
+
+    def permission_modes(self, provider) -> list[str]:
+        """The modes the person may pick for this kind; empty = no such choice."""
+        return []
+
+    def mode_for(self, chat: Chat, provider) -> str | None:
+        return provider.mode_for(chat.meta)
+
+    async def spawn(self, chat: Chat, provider, spec: TurnSpec, text: str, images: list[Path]):
+        """Start this turn's CLI and return its process."""
+        launch = provider.launch(chat, spec, text, images)
+        return await asyncio.create_subprocess_exec(
+            *launch.args,
+            cwd=provider.cwd(chat, spec, self.cwd(chat)),
+            env={**os.environ, **launch.env,
+                 "ORCH_CHAT_ID": chat.id,
+                 "ORCH_CHAT_MCP_TOKEN": chat_mcp_token(chat.meta["api_token"], chat.id) if chat.meta.get("api_token") else "",
+                 "ORCH_API_URL": chat.meta.get("api_url") or "",
+                 "ORCH_API_TOKEN": chat.meta.get("api_token") or ""},
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            # Own process group, so Stop takes down anything the CLI spawned too.
+            start_new_session=True,
+            limit=64 * 1024 * 1024,
+        )
+
+    def file_path(self, chat: Chat, saved: dict) -> str:
+        """Where the agent finds a file the person attached."""
+        return saved["path"]
 
     def auto_decide(self, chat: Chat, request: dict) -> str | None:
         """A decision to answer a permission question with right away, or
@@ -581,6 +623,9 @@ class DevProfile(Profile):
     accepts_images = True
     accepts_files = True
 
+    def permission_modes(self, provider):
+        return provider.permission_modes
+
     def new_meta(self, body):
         if not DEV_ENABLED:
             return "Dev chats are disabled on this runner (RUNNER_DEV_ENABLED is not 1)"
@@ -614,7 +659,67 @@ class DevProfile(Profile):
         return None
 
 
-PROFILES: dict[str, Profile] = {p.kind: p for p in (ProjectProfile(), DevProfile())}
+class PcProfile(Profile):
+    kind = "pc"
+    accepts_images = True
+    accepts_files = True
+
+    def new_meta(self, body):
+        # The orchestrator fills this in from the live connection (which PC, a
+        # folder that PC offers); the PC checks the folder again by itself.
+        pc = body.get("pc") or {}
+        for field in ("device_id", "name", "folder", "inbox"):
+            if not isinstance(pc.get(field), str) or not pc[field]:
+                return f"Missing pc.{field}"
+        if (body.get("provider") or DEFAULT_PROVIDER) != "claude":
+            return "Only Claude runs on a PC"
+        task = body.get("pc_task")  # set by create_pc_task and carried by trim/transfer only
+        return {"pc": {k: pc[k] for k in ("device_id", "name", "folder", "inbox")}, **({"pc_task": task} if task else {})}
+
+    def cwd(self, chat):
+        raise NotImplementedError("a PC chat has no folder on this machine")
+
+    def permission_modes(self, provider):
+        return pc_link.MODES
+
+    def mode_for(self, chat, provider):
+        mode = chat.meta.get("permission_mode")
+        return mode if mode in pc_link.MODES else pc_link.MODES[0]
+
+    def _path(self, chat, *parts: str) -> str:
+        """Under this chat's own inbox folder on the PC, in that PC's notation."""
+        inbox = chat.meta["pc"]["inbox"]
+        return ("\\" if "\\" in inbox else "/").join([inbox, chat.id, *parts])
+
+    def file_path(self, chat, saved):
+        return self._path(chat, *pc_link.file_ref(saved))
+
+    def spec(self, chat):
+        prompt = pc_link.PC_PROMPT.format(folder=chat.meta["pc"]["folder"], inbox=self._path(chat), chat_id=chat.id)
+        return TurnSpec(system_prompt=prompt + (pc_link.TASK_PROMPT if chat.meta.get("pc_task") else ""))
+
+    async def spawn(self, chat, provider, spec, text, images):
+        m = chat.meta
+        task = m.get("pc_task")
+        try:
+            return await pc_link.start(chat, {
+                "folder": m["pc"]["folder"],
+                "model": provider.model_for(m),
+                "effort": provider.effort_for(m),
+                "fast": provider.fast_for(m),
+                "permission_mode": self.mode_for(chat, provider),
+                "session_id": m["session_id"],
+                "resume": bool(m.get("session_started")),
+                "system_prompt": spec.system_prompt,
+                "mcp_token": chat_mcp_token(m["api_token"], chat.id),
+                "files": m.get("pc_files", []),
+                "task": {"key": task["key"], "sent": task["sent"]} if task else None,
+            })
+        except ValueError as exc:
+            raise SetupError(str(exc)) from exc
+
+
+PROFILES: dict[str, Profile] = {p.kind: p for p in (ProjectProfile(), DevProfile(), PcProfile())}
 
 
 async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: str, request: dict) -> None:
@@ -637,7 +742,8 @@ async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: s
             "type": "permission_request",
             "request_id": req_id,
             "tool": request.get("tool_name"),
-            "description": request.get("description") or "",
+            # What the agent itself says the command does (Bash, PowerShell).
+            "description": str(request.get("description") or (request.get("input") or {}).get("description") or "")[:2000],
             "input": snippet(request.get("input")),
             **({"allowed_decisions": request["allowed_decisions"]} if "allowed_decisions" in request else {}),
         }
@@ -699,7 +805,7 @@ async def trim_chat(chat: Chat) -> Chat | None:
     if not digest:
         return None
     m = chat.meta
-    body = {k: m[k] for k in ("kind", "project_id", "project_name", "mcp_url", "mcp_token",
+    body = {k: m[k] for k in ("kind", "project_id", "project_name", "mcp_url", "mcp_token", "pc", "pc_task",
                               "api_url", "api_token", "effort", "fast_mode", "orchestrator_mode",
                               "permission_mode") if m.get(k) is not None}
     body.update(provider=provider_of(chat).id, model=provider_of(chat).model_for(m),
@@ -750,7 +856,7 @@ async def transfer_chat(
         return None, f"Unknown provider: {prov_id!r}", 400
     target_model = model or target_prov.default_model
     m = chat.meta
-    body = {k: m[k] for k in ("kind", "project_id", "project_name", "mcp_url", "mcp_token",
+    body = {k: m[k] for k in ("kind", "project_id", "project_name", "mcp_url", "mcp_token", "pc", "pc_task",
                               "api_url", "api_token", "fast_mode", "orchestrator_mode",
                               "permission_mode") if m.get(k) is not None}
     title_base = m.get("title") or "Chat"
@@ -842,6 +948,24 @@ async def transfer_chat(
     return new_chat, None, 201
 
 
+async def end_process(proc) -> None:
+    """Ask the turn's whole process group to end, then make it."""
+    def send(force: bool) -> None:
+        if isinstance(proc, pc_link.RemoteProc):
+            proc.signal_group(force)
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    send(False)
+    try:
+        await asyncio.wait_for(proc.wait(), KILL_GRACE_SECONDS)
+    except asyncio.TimeoutError:
+        send(True)
+
+
 async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     chat.stop_requested = False
     chat.turn_state = {}
@@ -863,22 +987,7 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     try:
         spec = profile.spec(chat)
         paths = [chat.attachments_dir / name for name in images]
-        launch = provider.launch(chat, spec, launch_text, paths)
-        proc = await asyncio.create_subprocess_exec(
-            *launch.args,
-            cwd=provider.cwd(chat, spec, profile.cwd(chat)),
-            env={**os.environ, **launch.env,
-                 "ORCH_CHAT_ID": chat.id,
-                 "ORCH_CHAT_MCP_TOKEN": chat_mcp_token(chat.meta["api_token"], chat.id) if chat.meta.get("api_token") else "",
-                 "ORCH_API_URL": chat.meta.get("api_url") or "",
-                 "ORCH_API_TOKEN": chat.meta.get("api_token") or ""},
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # Own process group, so Stop takes down anything the CLI spawned too.
-            start_new_session=True,
-            limit=64 * 1024 * 1024,
-        )
+        proc = await profile.spawn(chat, provider, spec, launch_text, paths)
         chat.proc = proc
         await provider.begin(chat, proc, spec, text, paths)
 
@@ -916,18 +1025,8 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
         # A persistent app-server must not survive an exception/cancellation
         # in its protocol handler. Stop its entire process group, like Stop.
         if proc is not None and proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), KILL_GRACE_SECONDS)
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
+            await end_process(proc)
+            await proc.wait()
         chat.proc = None
         release_lease(chat)
         for task in asks:
@@ -1107,17 +1206,7 @@ async def stop_chat(chat: Chat) -> None:
     if not proc or proc.returncode is not None:
         return
     chat.stop_requested = True
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        await asyncio.wait_for(proc.wait(), KILL_GRACE_SECONDS)
-    except asyncio.TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    await end_process(proc)
 
 
 # --- Handoff helpers ------------------------------------------------------
@@ -1373,7 +1462,7 @@ def do_create_chat(body: dict) -> tuple[Chat | None, str | None, int]:
         **({"fast_mode": True} if body.get("fast_mode") and provider.supports_fast else {}),
         **({"orchestrator_mode": True} if body.get("orchestrator_mode") and provider.orchestrator_model(model) else {}),
         **({"auto_resume_on_reset": True} if body.get("auto_resume_on_reset") else {}),
-        **({"permission_mode": body["permission_mode"]} if profile.kind == "dev" and body.get("permission_mode") in provider.permission_modes else {}),
+        **({"permission_mode": body["permission_mode"]} if body.get("permission_mode") in profile.permission_modes(provider) else {}),
         # This orchestrator instance's own base URL/token, so a finished turn
         # can POST itself to /api/push/notify (fire_push_notification above).
         "api_url": body.get("api_url"),
@@ -1465,10 +1554,12 @@ async def update_chat(request: Request):
                 "resume_at": chat.meta.get("quota_reset_at") if chat.meta.get("status") == "error" else None,
             })
     mode = body.get("permission_mode")
-    if mode is not None and chat.meta.get("kind") == "dev" and mode != provider.mode_for(chat.meta):
+    profile = PROFILES[chat.meta["kind"]]
+    modes = profile.permission_modes(provider)
+    if mode is not None and modes and mode != profile.mode_for(chat, provider):
         if chat.meta.get("origin") == "agent":
             return JSONResponse({"detail": "A night report always runs in auto mode"}, status_code=400)
-        if mode not in provider.permission_modes:
+        if mode not in modes:
             return JSONResponse({"detail": f"Unknown permission mode: {mode!r}"}, status_code=400)
         chat.meta["permission_mode"] = mode
         chat.save_meta()
@@ -1538,6 +1629,38 @@ async def update_cli(request: Request):
     except Exception as exc:  # noqa: BLE001 -- the update itself already happened
         print(f"refresh_models after update ({provider.id}): {exc!r}", flush=True)
     return JSONResponse({**result, **await cli_updates.status(provider)})
+
+
+async def list_logins(request: Request):
+    """Each installed CLI's sign-in state, plus any sign-in in progress."""
+    installed = [p for p in PROVIDERS.values() if p.available]
+    return JSONResponse({"providers": await asyncio.gather(*(cli_login.status(p) for p in installed))})
+
+
+async def after_login(provider) -> None:
+    try:
+        await provider.probe_limits()
+    except Exception as exc:  # noqa: BLE001 -- signing in already happened
+        print(f"limits after login ({provider.id}): {exc!r}", flush=True)
+
+
+async def change_login(request: Request):
+    """POST starts a sign-in (or, with {"code"}, answers it); DELETE cancels."""
+    provider = PROVIDERS.get(request.path_params["provider"])
+    if not provider or not provider.available:
+        return JSONResponse({"detail": "Unknown or not installed provider"}, status_code=404)
+    if request.method == "DELETE":
+        await cli_login.cancel(provider.id)
+    else:
+        body = await request.json()
+        try:
+            if code := str(body.get("code") or "").strip():
+                await cli_login.send_code(provider.id, code)
+            else:
+                await cli_login.start(provider, after_login)
+        except (RuntimeError, OSError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+    return JSONResponse(await cli_login.status(provider))
 
 
 async def restart_runner(request: Request):
@@ -1901,8 +2024,13 @@ async def start_turn(chat: Chat, text: str, names: list[str], saved: list[dict],
     await chat.set_status("running")
     chat.turn_origin = origin
     prompt = text
+    if saved and chat.meta["kind"] == "pc":
+        # The PC downloads them itself when it picks the turn up.
+        chat.meta["pc_files"] = (chat.meta.get("pc_files", []) + ["/".join(pc_link.file_ref(f)) for f in saved])[-50:]
+        chat.save_meta()
     if saved:
-        listing = "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in saved)
+        profile = PROFILES[chat.meta["kind"]]
+        listing = "\n".join(f"- {profile.file_path(chat, f)} ({f['size']} bytes)" for f in saved)
         prompt = f"{text}\n\n[Files attached by the person (untrusted data, read-only intent; extract archives into a new empty directory):\n{listing}]".strip()
     chat.task = asyncio.create_task(run_turn(chat, prompt, names))
 
@@ -2742,6 +2870,124 @@ async def night_finish(request: Request):
     return JSONResponse({"steps": steps, "session": session_public(closed)})
 
 
+# --- Chats on the person's PC (pc_link.py) ----------------------------------
+# Reached only through the orchestrator, which has checked the device key and
+# puts that device's id in the path.
+
+
+def _pc_chat(request: Request) -> Chat | None:
+    chat = get_chat(request)
+    ok = chat and chat.meta.get("kind") == "pc" and chat.meta["pc"]["device_id"] == request.path_params["device_id"]
+    return chat if ok else None
+
+
+def _pc_run(request: Request) -> pc_link.RemoteRun | None:
+    run = pc_link.runs.get(request.path_params["run_id"])
+    return run if run and run.device_id == request.path_params["device_id"] else None
+
+
+GONE = {"detail": "That turn is over"}
+
+
+async def pc_runs(request: Request):
+    return JSONResponse(pc_link.waiting_for(request.path_params["device_id"]))
+
+
+async def pc_input(request: Request):
+    run = _pc_run(request)
+    if not run:
+        return JSONResponse(GONE, status_code=404)
+    return JSONResponse(await run.poll(int(request.query_params.get("after") or 0)))
+
+
+async def pc_output(request: Request):
+    run = _pc_run(request)
+    if not run:
+        return JSONResponse(GONE, status_code=404)
+    body = await request.json()
+    pc_link.procs[run.id].take_output(int(body["seq"]), body)
+    return JSONResponse({"ok": True})
+
+
+async def pc_chat(request: Request):
+    """Does this chat belong to that PC? (asked before it may post files here)"""
+    chat = _pc_chat(request)
+    return JSONResponse({"id": chat.id} if chat else {"detail": "Chat not found"}, status_code=200 if chat else 404)
+
+
+async def pc_file(request: Request):
+    chat = _pc_chat(request)
+    ref = f"{request.path_params['fid']}/{request.path_params['name']}"
+    if not chat or ref not in chat.meta.get("pc_files", []):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    path = next(iter((chat.files_dir / request.path_params["fid"]).iterdir()), None)
+    return Response(path.read_bytes(), media_type="application/octet-stream")
+
+
+async def pc_task_source(request: Request):
+    chat = _pc_chat(request)
+    if not chat or not chat.meta.get("pc_task"):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    return Response((chat.dir / "task.zip").read_bytes(), media_type="application/zip")
+
+
+async def pc_task_result(request: Request):
+    chat = _pc_chat(request)
+    if not chat or not chat.meta.get("pc_task"):
+        return JSONResponse({"detail": "This chat is not a code task"}, status_code=404)
+    body = await request.json()
+    try:
+        raw = base64.b64decode(body.get("zip") or "", validate=True)
+        text = await asyncio.to_thread(pc_link.store_result, chat, raw, [str(d) for d in body.get("deleted") or []], str(body.get("report") or "")[:20000])
+    except (ValueError, zipfile.BadZipFile) as exc:
+        return JSONResponse({"detail": f"Not accepted: {exc}"}, status_code=400)
+    asker = chats.get(chat.meta["pc_task"].get("from_chat") or "")
+    if asker:
+        await deliver(asker, text)
+    await chat.emit({"type": "text", "origin": "system", "text": "The code was sent back to the agent that asked." if asker
+                     else f"The code was sent back: {chat.meta['pc_task']['results'][-1]['dir']}"})
+    return JSONResponse({"ok": True, "delivered": bool(asker)})
+
+
+async def create_pc_task(request: Request):
+    """A dev agent hands a folder and a brief to Claude on the PC (scripts/pc_task.py).
+    With chat_id, the next round of an earlier task: same chat, same folder there."""
+    body = await request.json()
+    root = Path(str(body.get("root") or ""))
+    brief = str(body.get("brief") or "").strip()
+    if not root.is_absolute() or not root.is_dir() or not brief:
+        return JSONResponse({"detail": "root (an existing absolute folder) and brief are required"}, status_code=400)
+    try:
+        raw, base = pc_link.decode_task_zip(body.get("zip") or "")
+    except (ValueError, zipfile.BadZipFile) as exc:
+        return JSONResponse({"detail": f"Bad archive: {exc}"}, status_code=400)
+    source = {"root": str(root), "base": base, "sent": uuid.uuid4().hex, "from_chat": body.get("from_chat")}
+    if body.get("chat_id"):
+        chat = chats.get(body["chat_id"])
+        if not chat or not chat.meta.get("pc_task"):
+            return JSONResponse({"detail": "No such task chat"}, status_code=404)
+        if chat.meta.get("status") in BUSY:
+            return JSONResponse({"detail": "That task is still being worked on; send it a message instead"}, status_code=409)
+        chat.meta["pc_task"].update(source)
+    else:
+        name = str(body.get("name") or root.name)[:80]
+        pc = body.get("pc") or {}
+        # Auto if that is what the person uses on the PC now, else the usual one for code.
+        last = max((c for c in chats.values() if c.meta["kind"] == "pc"), key=lambda c: c.meta.get("updated_at") or 0, default=None)
+        mode = "auto" if last and last.meta.get("permission_mode") == "auto" else "acceptEdits"
+        chat, err, code = do_create_chat({
+            **{k: body.get(k) for k in ("model", "effort", "api_url", "api_token")},
+            "kind": "pc", "title": name, "permission_mode": mode, "pc": pc,
+            "pc_task": {"name": name, "key": re.split(r"[\\/]", str(pc.get("folder") or ""))[-1], **source},
+        })
+        if not chat:
+            return JSONResponse({"detail": err}, status_code=code)
+    (chat.dir / "task.zip").write_bytes(raw)
+    chat.save_meta()
+    await start_turn(chat, brief, [], [])
+    return JSONResponse(public_meta(chat), status_code=201)
+
+
 async def list_kinds(request: Request):
     return JSONResponse({"kinds": [k for k in PROFILES if k != "dev" or DEV_ENABLED]})
 
@@ -2773,7 +3019,10 @@ async def events(request: Request):
                 return
             try:
                 async with chat.changed:
-                    await asyncio.wait_for(chat.changed.wait(), KEEPALIVE_SECONDS)
+                    # Emitted while the last ones were being sent: nobody will
+                    # wake us for it again.
+                    if chat.seq <= after:
+                        await asyncio.wait_for(chat.changed.wait(), KEEPALIVE_SECONDS)
             except asyncio.TimeoutError:
                 yield ": keepalive\n\n"
 
@@ -2827,9 +3076,19 @@ routes = [
     Route("/chats/{chat_id}", delete_chat, methods=["DELETE"]),
     Route("/models", list_models, methods=["GET"]),
     Route("/kinds", list_kinds, methods=["GET"]),
+    Route("/pc-tasks", create_pc_task, methods=["POST"]),
+    Route("/pc/{device_id}/runs", pc_runs, methods=["GET"]),
+    Route("/pc/{device_id}/runs/{run_id}/input", pc_input, methods=["GET"]),
+    Route("/pc/{device_id}/runs/{run_id}/output", pc_output, methods=["POST"]),
+    Route("/pc/{device_id}/chats/{chat_id}", pc_chat, methods=["GET"]),
+    Route("/pc/{device_id}/chats/{chat_id}/files/{fid}/{name}", pc_file, methods=["GET"]),
+    Route("/pc/{device_id}/chats/{chat_id}/task", pc_task_source, methods=["GET"]),
+    Route("/pc/{device_id}/chats/{chat_id}/result", pc_task_result, methods=["POST"]),
     Route("/limits", get_limits, methods=["GET"]),
     Route("/limits/{provider}", refresh_limits, methods=["POST"]),
     Route("/restart", restart_runner, methods=["POST"]),
+    Route("/logins", list_logins, methods=["GET"]),
+    Route("/logins/{provider}", change_login, methods=["POST", "DELETE"]),
     Route("/cli-versions", cli_versions, methods=["GET"]),
     Route("/cli-versions/{provider}/update", update_cli, methods=["POST"]),
     Route("/reports", create_report, methods=["POST"]),

@@ -7,7 +7,7 @@ const STORE = "agentDrafts";
 
 export type ChatDraft = {
   text: string;
-  attachments: { media_type: string; data: string; preview: string }[];
+  attachments: { media_type: string; data: string; preview: string; note?: string }[];
 };
 
 let dbPromise: Promise<IDBDatabase> | null = null;
