@@ -3183,12 +3183,35 @@ th, td {
   overflow-wrap: anywhere;
 }
 
-.agent-pc-folder {
-  display: block;
-  width: 100%;
-  margin: 2px 0;
+.agent-pc-project {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.agent-pc-project button {
+  min-height: 32px;
+}
+
+.agent-pc-project .agent-pc-project-name {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 2px;
+  border: none;
+  background: none;
+  font-weight: 600;
   text-align: left;
   overflow-wrap: anywhere;
+}
+
+.agent-pc-project small {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+.agent-pc-chats {
+  margin-left: 14px;
 }
 
 .agent-chat-item:hover {

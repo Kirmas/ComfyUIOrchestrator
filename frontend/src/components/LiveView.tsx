@@ -4,6 +4,7 @@ import { bridgeApi } from "../api/endpoints";
 import { useT } from "../i18n";
 import type { BridgeClient } from "../types";
 import { cx } from "../utils";
+import { blenderKey, wheelNotches } from "../blenderInput";
 import { ImageMarkup } from "./ImageMarkup";
 
 /** The Blender viewport (or a screenshot of Unreal, or of any window) from the person's own PC, on
@@ -33,6 +34,23 @@ interface ViewState {
   frame_end?: number;
   cycles?: boolean;
   selection?: string;
+  /** The mouse settings of that Blender. */
+  select_mouse?: "LEFT" | "RIGHT";
+  emulate_mmb?: boolean;
+  /** Something is being moved / rotated / scaled and follows the mouse. */
+  transform?: { kind: "G" | "R" | "S"; axis: string; value: string } | null;
+}
+
+/** A mouse button held down, by Blender's own rules. */
+interface MouseDrag {
+  kind: "nav" | "snap" | "select" | "lasso" | "menu" | "none";
+  from: Point;
+  client: Point;
+  last: Point;
+  moved: boolean;
+  shift: boolean;
+  ctrl: boolean;
+  alt: boolean;
 }
 
 type Point = [number, number];
@@ -44,6 +62,9 @@ const DRAG_SIZE = 800;
 const REST_SIZE = 1600;
 const REST_AFTER_MS = 350;
 const TAP_PX = 8;
+const MOUSE_DRAG_PX = 3;
+/** Alt + middle button dragged to a side. */
+const SNAP = { up: "TOP", down: "BOTTOM", right: "RIGHT", left: "LEFT" };
 const STREAM_PORT_KEY = "comfy-orchestrator:pixelStreamingPort";
 
 export function LiveView({
@@ -57,6 +78,10 @@ export function LiveView({
 }) {
   const t = useT();
   const live = client.features.includes("live");
+  const input = client.features.includes("input");
+  const [hasMouse] = useState(() => window.matchMedia("(any-pointer: fine)").matches);
+  // A mouse acts as in Blender itself; a touchpad without a middle button may prefer the buttons below.
+  const [likeBlender, setLikeBlender] = useState(input && hasMouse);
   const [state, setState] = useState<ViewState | null>(null);
   const [status, setStatus] = useState<string | null>(t("liveView.connecting"));
   const [note, setNote] = useState<string | null>(null);
@@ -78,6 +103,14 @@ export function LiveView({
   const moved = useRef(false);
   const multi = useRef(false);
   const rest = useRef<ReturnType<typeof setTimeout>>();
+  const stage = useRef<HTMLDivElement>(null);
+  const mouse = useRef<MouseDrag | null>(null);
+  const cursor = useRef<Point>([0.5, 0.5]);
+  const transforming = useRef(false);
+  const wheel = useRef(0);
+  const ctrlDown = useRef(false);
+  const nav = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  const hover = useRef<{ x: number; y: number; shift: boolean } | null>(null);
   const pending = useRef({ dx: 0, dy: 0, mx: 0, my: 0, zoom: 1, scheduled: false });
 
   const send = (op: string, args: object = {}) => {
@@ -93,11 +126,15 @@ export function LiveView({
     socket.onopen = () => {
       setStatus(null);
       send("start", { size: REST_SIZE });
+      if (live && !input && hasMouse) setNote(t("liveView.updatePlugin"));
     };
     socket.onmessage = (e) => {
       if (typeof e.data === "string") {
         const msg = JSON.parse(e.data);
-        if (msg.op === "state") setState(msg);
+        if (msg.op === "state") {
+          setState(msg);
+          transforming.current = Boolean(msg.transform);
+        } else if (msg.op === "unsupported") setNote(t("liveView.unsupported", { name: msg.name }));
         else if (msg.op === "windows") setWindows(msg.windows ?? []);
         else if (msg.op === "context") context.current = msg.context;
         else if (msg.op === "note") setNote(`✓ ${msg.message}`);
@@ -148,6 +185,9 @@ export function LiveView({
     p.scheduled = false;
     if (p.dx || p.dy) send("orbit", { dx: p.dx, dy: p.dy });
     if (p.mx || p.my || p.zoom !== 1) send("move", { dx: p.mx, dy: p.my, zoom: p.zoom });
+    if (nav.current) send("nav", nav.current);
+    if (hover.current && transforming.current) send("hover", hover.current);
+    nav.current = hover.current = null;
     Object.assign(p, { dx: 0, dy: 0, mx: 0, my: 0, zoom: 1 });
   };
   const schedule = () => {
@@ -164,14 +204,140 @@ export function LiveView({
   };
 
   /** Position inside the picture, 0..1. */
-  const at = (e: React.PointerEvent): Point => {
+  const at = (e: { clientX: number; clientY: number }): Point => {
     const box = imgRef.current!.getBoundingClientRect();
     return [(e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height];
   };
 
+  const mouseDown = (e: React.PointerEvent) => {
+    const from = at(e);
+    const [x, y] = from;
+    const { shiftKey: shift, ctrlKey: ctrl, altKey: alt } = e;
+    const drag: MouseDrag = { kind: "none", from, client: [e.clientX, e.clientY], last: [e.clientX, e.clientY], moved: false, shift, ctrl, alt };
+    mouse.current = drag;
+    if (transforming.current) {
+      flush();
+      if (e.button !== 1) {
+        send(e.button === 0 ? "confirm" : "cancel");
+        transforming.current = false;
+      }
+      return;
+    }
+    const emulated = e.button === 0 && alt && state?.emulate_mmb;
+    if (e.button === 1 || emulated) {
+      if (alt && !emulated) drag.kind = "snap";
+      else {
+        drag.kind = "nav";
+        send("nav_start", { kind: ctrl ? "zoom" : shift ? "pan" : "orbit", x, y });
+      }
+    } else if (e.button === (state?.select_mouse === "RIGHT" ? 2 : 0)) drag.kind = "select";
+    else if (e.button === 0 || shift && !ctrl) send("cursor", { x, y });
+    else if (e.button === 2) drag.kind = ctrl ? "lasso" : "menu";
+  };
+
+  const mouseMove = (e: React.PointerEvent) => {
+    const now = at(e);
+    cursor.current = now;
+    const [x, y] = now;
+    if (transforming.current) {
+      hover.current = { x, y, shift: e.shiftKey };
+      return schedule();
+    }
+    const drag = mouse.current;
+    if (!drag) return;
+    const was = drag.last;
+    drag.last = [e.clientX, e.clientY];
+    const [gx, gy] = [e.clientX - drag.client[0], e.clientY - drag.client[1]];
+    drag.moved ||= Math.hypot(gx, gy) > MOUSE_DRAG_PX;
+    if (drag.kind === "nav") {
+      nav.current = { x, y, px: (nav.current?.px ?? 0) + e.clientX - was[0], py: (nav.current?.py ?? 0) + e.clientY - was[1] };
+      schedule();
+    } else if (drag.kind === "snap" && drag.moved) {
+      drag.kind = "none";
+      send("snap", { axis: Math.abs(gx) > Math.abs(gy) ? (gx > 0 ? SNAP.right : SNAP.left) : gy < 0 ? SNAP.up : SNAP.down });
+    } else if (drag.kind === "select" && drag.moved) setLasso([drag.from, [x, drag.from[1]], now, [drag.from[0], y]]);
+    else if (drag.kind === "lasso") setLasso((l) => [...(l.length ? l : [drag.from]), now]);
+  };
+
+  const mouseUp = (e: React.PointerEvent) => {
+    const drag = mouse.current;
+    mouse.current = null;
+    setLasso([]);
+    if (!drag) return;
+    const [x, y] = at(e);
+    const { shift, ctrl, alt } = drag;
+    if (drag.kind === "nav") {
+      flush();
+      send("nav_end");
+    }
+    if (e.type !== "pointerup") return;
+    if (drag.kind === "select" && drag.moved) send("box", { points: [drag.from, [x, y]], shift, ctrl });
+    else if (drag.kind === "select") send("click", { x, y, shift, ctrl, alt });
+    else if (drag.kind === "lasso" && lasso.length > 5) send("lasso", { points: lasso, how: shift ? "sub" : "add" });
+    else if (drag.kind === "snap") send("center", { x, y });
+    else if (drag.kind === "menu" && !drag.moved) setNote(t("liveView.noMenu"));
+  };
+
+  const byMouse = (e: React.PointerEvent) => input && likeBlender && e.pointerType === "mouse";
+
+  const onWheel = (e: WheelEvent) => {
+    if (!live) return;
+    e.preventDefault();
+    const pinch = e.ctrlKey && !ctrlDown.current; // how a browser reports two fingers on a touchpad
+    if (!input || !imgRef.current || pinch) return send("move", { zoom: Math.exp(-e.deltaY * (pinch ? 0.01 : 0.0015)) });
+    const [notches, left] = wheelNotches(e, wheel.current);
+    wheel.current = left;
+    const [x, y] = at(e);
+    for (let i = 0; i < Math.abs(notches); i++) {
+      send("wheel", { up: notches < 0, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, x, y });
+    }
+  };
+
+  const onKey = (e: KeyboardEvent) => {
+    ctrlDown.current = e.ctrlKey;
+    const target = e.target as HTMLElement;
+    if (target.matches?.("input:not([type=range]), textarea, select")) return;
+    if (e.key === "Alt") e.preventDefault(); // else the browser's own menu takes the keyboard
+    const key = blenderKey(e);
+    if (!key) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.type !== "keydown") return;
+    target.blur?.();
+    const [x, y] = cursor.current;
+    flush();
+    send("key", { key, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, x, y });
+  };
+
+  // The handlers of this very render, for listeners React can't attach itself
+  // (a wheel one that may stop the page's own scrolling, keys of the whole window).
+  const handlers = useRef({ onWheel, onKey });
+  handlers.current = { onWheel, onKey };
+
+  useEffect(() => {
+    const el = stage.current;
+    const turn = (e: WheelEvent) => handlers.current.onWheel(e);
+    el?.addEventListener("wheel", turn, { passive: false });
+    return () => el?.removeEventListener("wheel", turn);
+  }, []);
+
+  const keys = input && !still && !status;
+  useEffect(() => {
+    if (!keys) return;
+    const press = (e: KeyboardEvent) => handlers.current.onKey(e);
+    window.addEventListener("keydown", press, true);
+    window.addEventListener("keyup", press, true);
+    return () => {
+      window.removeEventListener("keydown", press, true);
+      window.removeEventListener("keyup", press, true);
+    };
+  }, [keys]);
+
   const down = (e: React.PointerEvent) => {
     if (!imgRef.current || !live) return;
+    (document.activeElement as HTMLElement | null)?.blur?.();
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (byMouse(e)) return mouseDown(e);
     pointers.current.set(e.pointerId, at(e));
     if (pointers.current.size === 1) {
       start.current = [e.clientX, e.clientY];
@@ -184,6 +350,7 @@ export function LiveView({
   };
 
   const move = (e: React.PointerEvent) => {
+    if (imgRef.current && byMouse(e)) return mouseMove(e);
     const before = pointers.current.get(e.pointerId);
     if (!before) return;
     const now = at(e);
@@ -208,6 +375,7 @@ export function LiveView({
   };
 
   const up = (e: React.PointerEvent) => {
+    if (mouse.current) return mouseUp(e);
     if (!pointers.current.delete(e.pointerId) || pointers.current.size) return;
     if (e.type === "pointerup" && !multi.current) {
       const [x, y] = at(e);
@@ -225,6 +393,11 @@ export function LiveView({
   const attach = async (file: File) => {
     await onAttach(file, still?.text ?? "");
     onClose();
+  };
+
+  const use = (tool: Finger) => {
+    setFinger(tool);
+    setLikeBlender(false);
   };
 
   const mode = state?.mode ?? "OBJECT";
@@ -245,7 +418,7 @@ export function LiveView({
       </div>
       {live && (
         <div className="live-view-bar scroll">
-          <select value={mode} aria-label={t("liveView.mode")} onChange={(e) => send("mode", { value: e.target.value })}>
+          <select value={mode} aria-label={t("liveView.mode")} onChange={(e) => { send("mode", { value: e.target.value }); e.target.blur(); }}>
             {(state?.modes ?? ["OBJECT"]).concat(state?.modes?.includes(mode) === false ? [mode] : []).map((m) => (
               <option key={m} value={m}>
                 {t(`liveView.mode.${m}` as Parameters<typeof t>[0])}
@@ -257,7 +430,7 @@ export function LiveView({
               {toggle(mode === "EDIT" && state?.select_mode?.includes(m), t(`liveView.${m}`), () => send("select_mode", { value: m }))}
             </span>
           ))}
-          <select value={state?.shading ?? "SOLID"} aria-label={t("liveView.shading")} onChange={(e) => send("shading", { value: e.target.value })}>
+          <select value={state?.shading ?? "SOLID"} aria-label={t("liveView.shading")} onChange={(e) => { send("shading", { value: e.target.value }); e.target.blur(); }}>
             {(["WIREFRAME", "SOLID", "MATERIAL", "RENDERED"] as const).map((s) => (
               <option key={s} value={s}>
                 {t(`liveView.shading.${s}`)}
@@ -273,8 +446,8 @@ export function LiveView({
           ))}
         </div>
       )}
-      <div className="live-view-stage" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
-        onWheel={(e) => live && send("move", { zoom: Math.exp(-e.deltaY * 0.0015) })}>
+      <div ref={stage} className="live-view-stage" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
+        onMouseDown={(e) => live && e.button === 1 && e.preventDefault()} onContextMenu={(e) => live && e.preventDefault()}>
         {status && (
           <div className="live-view-message">
             {status}{" "}
@@ -331,16 +504,22 @@ export function LiveView({
             )}
           </div>
         )}
-        {(note || state?.error || state?.cycles || waiting) && (
+        {state?.transform && (
+          <div className="live-view-note">
+            {t(`liveView.transform.${state.transform.kind}`)} {state.transform.axis} {state.transform.value}
+          </div>
+        )}
+        {!state?.transform && (note || state?.error || state?.cycles || waiting) && (
           <div className="live-view-note">{waiting ? t("liveView.waiting") : note ?? state?.error ?? t("liveView.cycles")}</div>
         )}
       </div>
       {live && (
         <>
           <div className="live-view-bar scroll">
-            {toggle(finger === "turn", `🖐 ${t("liveView.turn")}`, () => setFinger("turn"))}
-            {toggle(finger === "pick", `👆 ${t("liveView.pick")}`, () => setFinger("pick"))}
-            {toggle(finger === "lasso", `➰ ${t("liveView.lasso")}`, () => setFinger("lasso"))}
+            {input && hasMouse && toggle(likeBlender, `🖱 ${t("liveView.likeBlender")}`, () => setLikeBlender(true), t("liveView.likeBlenderTitle"))}
+            {toggle(finger === "turn" && !likeBlender, `🖐 ${t("liveView.turn")}`, () => use("turn"))}
+            {toggle(finger === "pick" && !likeBlender, `👆 ${t("liveView.pick")}`, () => use("pick"))}
+            {toggle(finger === "lasso" && !likeBlender, `➰ ${t("liveView.lasso")}`, () => use("lasso"))}
             <span className="live-view-gap" />
             {(["set", "add", "sub"] as const).map((h) => (
               <span key={h}>{toggle(how === h, t(`liveView.how.${h}`), () => setHow(h))}</span>

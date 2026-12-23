@@ -51,7 +51,7 @@ try:  # the zip from the orchestrator carries a copy of its blender_addons/groom
 except ImportError:
     groom_precheck = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 PROP = "orch_asset_id"
 
 
@@ -292,7 +292,7 @@ def _loop(name, stop):
             status("connecting...")
             ws = WSClient(_ws_url(), {"Authorization": f"Bearer {S.token}"})
             ws.send_text(json.dumps({"type": "hello", "version": f"{VERSION} / Blender {bpy.app.version_string}",
-                                     "features": [] if bpy.app.background else ["view", "live"]}))
+                                     "features": [] if bpy.app.background else ["view", "live", "input"]}))
             welcome = json.loads(ws.recv_text())
             if welcome.get("type") != "welcome":
                 raise WSClosed(f"unexpected reply {welcome}")

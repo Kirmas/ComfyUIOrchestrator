@@ -85,7 +85,8 @@ class BridgeClient:
             "version": self.version,
             "features": self.features,
             "host": self.ws.client.host if self.ws.client else None,
-            **({"folders": self.pc["folders"], "problem": self.pc["problem"]} if self.pc else {}),
+            **({"folders": self.pc["folders"], "projects": self.pc.get("projects", []), "problem": self.pc["problem"],
+                "desktop_hidden": self.pc.get("desktop_hidden", 0)} if self.pc else {}),
             "connected_at": self.connected_at.isoformat(),
             "busy": len(self.pending),
         }

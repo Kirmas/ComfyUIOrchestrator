@@ -736,6 +736,7 @@ export type AgentEvent = { seq: number; ts: number } & (
   | { type: "status"; status: string }
   | { type: "model"; model: string }
   | { type: "mode"; mode: string }
+  | { type: "desktop_stale" }
   | { type: "permission_request"; request_id: string; tool: string; description: string; input: string; allowed_decisions?: PermissionDecision[] }
   | { type: "permission_decision"; request_id: string; decision: PermissionDecision | "cancelled" | "deny_unattended" }
   | { type: "ask_user_question"; request_id: string; input: AskUserQuestionInput }
@@ -976,6 +977,10 @@ export interface BridgeClient {
   busy: number;
   /** app "pc": the folders Claude may work in, and why it can't yet (empty = ready). */
   folders?: string[];
+  /** The same folders by project; a chat starts in a project's first one and may use all of them. */
+  projects?: { name: string; folders: string[] }[];
+  /** Open Claude Desktop chats in folders that this PC does not share. */
+  desktop_hidden?: number;
   problem?: string;
 }
 

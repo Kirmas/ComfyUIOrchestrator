@@ -20,7 +20,7 @@ Kind `pc`: the CLI runs on a Windows PC under a companion program; here it is a
 `RemoteProc` with a subprocess's interface (`Profile.spawn` decides which kind of
 process a turn gets). The PC asks for its work through the orchestrator:
 `/pc/{device}/runs`, `.../input` (long poll), `.../output`, files and code tasks
-under `/pc/{device}/chats/{chat}/...`. The why is in CLAUDE.md.
+under `/pc/{device}/chats/{chat}/...`. The why is in docs/agents/pc-agent.md.
 
 ## Providers (`providers.py`)
 
@@ -230,7 +230,8 @@ still only one runs at a time.
 - Each turn is one `claude -p --resume <session>` process with
   `--output-format stream-json`. The CLI's own session file is the durable
   conversation; a runner restart only cuts the turn in flight (marked
-  `interrupted`), the next message resumes with full context.
+  `interrupted`), the next message resumes with full context. A turn on the
+  person's PC isn't cut: it is taken up from `pc_run.jsonl` (`pc_link.restore`).
 - `~/.local/share/comfy-agent-runner/chats/<id>/`: `meta.json` (600, holds the
   MCP token), `events.jsonl` (the normalized transcript the page shows),
   `work/` (the CLI's cwd -- sessions are keyed by cwd, so it must stay put).

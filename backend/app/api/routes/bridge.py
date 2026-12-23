@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.agent_chats import AgentMediaAttach, _call, attach_media
+from app.api.routes.agent_chats import AgentMediaAttach, _call, _self_check, attach_media
 from app.api.routes.assets import get_asset_file, resolve_download_name, to_asset_read, upload_asset, upload_name
 from app.api.routes.boards import create_library_asset
 from app.core import asset_response
@@ -168,7 +168,9 @@ async def revoke_device(device_id: uuid.UUID, db: AsyncSession = Depends(get_db)
 # ------------------------------------------------------------ connection ----
 def _pc_info(hello: dict) -> dict:
     pc = hello.get("pc") if isinstance(hello.get("pc"), dict) else {}
-    return {"folders": [str(f)[:500] for f in (pc.get("folders") or [])[:50]],
+    projects = [{"name": str(p.get("name") or "")[:200], "folders": [str(f)[:500] for f in p.get("folders") or []][:50]}
+                for p in (pc.get("projects") or [])[:50] if isinstance(p, dict) and p.get("folders")]
+    return {"folders": [str(f)[:500] for f in (pc.get("folders") or [])[:50]], "projects": projects,
             "inbox": str(pc.get("inbox") or "")[:500], "tasks": str(pc.get("tasks") or "")[:500],
             "problem": str(pc.get("problem") or "")[:300]}
 
@@ -584,6 +586,27 @@ async def agent_input(run_id: uuid.UUID, after: int = 0, device_id: str = Depend
 async def agent_output(run_id: uuid.UUID, request: Request, device_id: str = Depends(_pc_device)):
     return await _call("POST", f"/pc/{device_id}/runs/{run_id.hex}/output", content=await request.body(),
                        headers={"Content-Type": "application/json"})
+
+
+@router.post("/device/agent/desktop")
+async def agent_desktop(request: Request, device_id: str = Depends(_pc_device)):
+    """The chats open in Claude Desktop on that PC (its desktop_chats.py)."""
+    client = next((c for c in hub.of_device(device_id) if c.app == "pc"), None)
+    if client is None:
+        raise HTTPException(503, "not connected yet")
+    body = await request.json()
+    client.pc["desktop_hidden"] = int(body.get("hidden") or 0)
+    if "projects" in body:  # may have changed in Claude Desktop since the hello
+        now = _pc_info({"pc": body})
+        client.pc.update(folders=now["folders"], projects=now["projects"])
+    pc = {"device_id": device_id, "name": client.name, "inbox": client.pc["inbox"]}
+    return await _call("POST", f"/pc/{device_id}/desktop", json={"chats": body["chats"], "pc": pc, **_self_check()})
+
+
+@router.post("/device/agent/desktop/{session_id}")
+async def agent_desktop_entries(session_id: uuid.UUID, request: Request, device_id: str = Depends(_pc_device)):
+    return await _call("POST", f"/pc/{device_id}/desktop/{session_id}", content=await request.body(),
+                       headers={"Content-Type": "application/json"}, timeout=60.0)
 
 
 async def _pc_chat(chat_id: str, device_id: str = Depends(_pc_device)) -> str:

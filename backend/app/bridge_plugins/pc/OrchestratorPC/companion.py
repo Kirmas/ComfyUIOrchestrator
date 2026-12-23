@@ -30,16 +30,18 @@ from urllib.request import urlopen
 
 # Python's embeddable build does not put the script's own folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desktop_chats  # noqa: E402
 import mcp_servers  # noqa: E402
 import updater  # noqa: E402
 from common import HERE, Config, ServerError, call  # noqa: E402
 from wsclient import WSClient, WSClosed  # noqa: E402
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 WINDOWS = os.name == "nt"
 MODES = ("default", "acceptEdits", "auto")  # auto: Claude's own safety check decides, and may still ask
 RELEASES = "https://downloads.claude.ai/claude-code-releases"
 AGENT = "/api/bridge/device/agent"
+DESKTOP_EVERY_S = float(os.environ.get("DESKTOP_EVERY_S") or 15)
 BATCH_BYTES = 2 * 1024 * 1024
 
 
@@ -99,12 +101,13 @@ def logged_in(cfg: Config) -> bool:
 
 
 class Turn:
-    def __init__(self, cfg: Config, spec: dict):
-        self.cfg, self.spec = cfg, spec
+    def __init__(self, cfg: Config, spec: dict, desktop: desktop_chats.DesktopChats | None = None):
+        self.cfg, self.spec, self.desktop = cfg, spec, desktop
         self.path = f"{AGENT}/runs/{spec['run_id']}"
         self.out: queue.Queue = queue.Queue()
         self.proc: subprocess.Popen | None = None
         self.killed = False
+        self.held = False  # by an idle Claude Desktop, which won't see this turn
 
     def run(self) -> None:
         try:
@@ -137,14 +140,26 @@ class Turn:
         inbox.mkdir(parents=True, exist_ok=True)
         for ref in spec.get("files") or []:
             self._fetch(ref, inbox)
+        if self.desktop and spec.get("in_desktop"):
+            self.held = self.desktop.before_turn(spec["session_id"], spec["desktop_seen"])
+        env = claude_env(cfg)
+        if self._other_folders():  # their CLAUDE.md counts too
+            env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1"
         return subprocess.Popen(
-            self._command(inbox), cwd=folder, env=claude_env(cfg),
+            self._command(inbox), cwd=folder, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}),
         )
 
+    def _other_folders(self) -> list[str]:
+        """The rest of the project this chat is in. Decided here, not by the page."""
+        project = None if self.spec.get("task") else self.cfg.project_of(self.spec["folder"])
+        here = Path(self.spec["folder"]).resolve()
+        return [f for f in (project or {"folders": []})["folders"]
+                if Path(f).is_dir() and Path(f).resolve() != here and Path(f).resolve() not in here.parents]
+
     def _command(self, inbox: Path) -> list[str]:
-        cfg, spec = self.cfg, self.spec
+        cfg, spec, others = self.cfg, self.spec, self._other_folders()
         chat = spec["chat_id"]
         run_dir = cfg.data / "run"
         run_dir.mkdir(exist_ok=True)
@@ -168,8 +183,9 @@ class Turn:
             *([] if shared else ["--strict-mcp-config"]), "--mcp-config", str(mcp),
             # Not the screenshot tool: it shows whatever is on the screen, so it asks.
             "--allowedTools", "mcp__orchestrator", "mcp__pc__send_file", "mcp__pc__get_asset", "mcp__pc__return_code",
-            "--add-dir", str(inbox),
-            "--append-system-prompt", spec["system_prompt"],
+            "--add-dir", str(inbox), *others,
+            "--append-system-prompt", spec["system_prompt"] + (
+                "\nThis folder is part of a project; its other folders, yours to use as well: " + "; ".join(others) + "\n" if others else ""),
             "--resume" if spec["resume"] else "--session-id", spec["session_id"],
         ]
         if spec.get("effort"):
@@ -273,7 +289,7 @@ class Turn:
             name, value = self.out.get()
             while True:
                 if name == "exit":
-                    batch["exit"] = value
+                    batch.update(self.last_words(value))
                     break
                 batch[name] = batch.get(name, "") + value
                 size += len(value)
@@ -286,6 +302,13 @@ class Turn:
             seq += 1
             if not self._post(seq, batch) or "exit" in batch:
                 return
+
+    def last_words(self, code: int) -> dict:
+        """With how far the transcript got: the page saw this turn already."""
+        try:
+            return {"exit": code, "tail": desktop_chats.tail(self.spec["session_id"]) if self.desktop else "", "held": self.held}
+        except OSError:
+            return {"exit": code}
 
     def _post(self, seq: int, batch: dict) -> bool:
         while True:
@@ -309,11 +332,30 @@ class Companion:
         self.lock = threading.Lock()
         self.problem = ""
         self.connected = False
+        # Only when it is the same Claude: a separate one can't open Desktop's chats.
+        self.desktop = desktop_chats.DesktopChats(cfg, log) if cfg.values.get("share_claude") else None
+        self.desktop_problem = ""
+        self.sharing = False
+
+    def share_chats(self) -> None:
+        while True:
+            time.sleep(DESKTOP_EVERY_S if self.connected else 1)
+            if not self.connected:
+                continue
+            try:
+                self.desktop.sync(lambda: {s["session_id"] for t in list(self.turns.values()) if (s := t.spec)})
+                problem = ""
+            except Exception as exc:  # noqa: BLE001 -- the chats themselves don't depend on it
+                problem = str(exc)
+            if problem and problem != self.desktop_problem:
+                log(f"Could not compare chats with Claude Desktop: {problem}")
+            self.desktop_problem = problem
 
     def hello(self) -> dict:
         cfg = self.cfg
+        desktop_chats.follow(cfg)
         return {"type": "hello", "version": VERSION, "features": ["agent", *(["view"] if WINDOWS else [])],
-                "pc": {"folders": cfg.folders, "inbox": str(cfg.inbox), "tasks": str(cfg.tasks), "problem": self.problem}}
+                "pc": {"folders": cfg.folders, "projects": cfg.projects, "inbox": str(cfg.inbox), "tasks": str(cfg.tasks), "problem": self.problem}}
 
     def pick_up(self) -> None:
         """Ask which turns wait for this PC and start the ones not running yet."""
@@ -326,11 +368,12 @@ class Companion:
             for spec in specs:
                 if spec["run_id"] in self.turns:
                     continue
-                turn = Turn(self.cfg, spec)
+                turn = Turn(self.cfg, spec, self.desktop)
                 self.turns[spec["run_id"]] = turn
                 if spec["started"]:
                     # Ours, from before this program was restarted: Claude went with it.
-                    turn._post(10**9, {"stderr": "The companion program on the PC was restarted during the turn.\n", "exit": 1})
+                    turn._post(10**9, {"stderr": "The companion program on the PC was restarted during the turn.\n", **turn.last_words(1)})
+                    turn.spec = {}
                     continue
                 threading.Thread(target=self._work, args=(turn,), daemon=True).start()
 
@@ -381,6 +424,9 @@ class Companion:
     def serve(self) -> None:
         """Stay connected; returns only when the key no longer works."""
         delay, told = 2, False
+        if self.desktop and not self.sharing:
+            self.sharing = True
+            threading.Thread(target=self.share_chats, daemon=True).start()
         while True:
             self.connected = False
             try:
@@ -483,21 +529,60 @@ def pair(cfg: Config, name: str) -> None:
             sys.exit("The request was denied." if answer["status"] == "denied" else "The request expired. Run start.cmd again.")
 
 
-def ask_folders(cfg: Config) -> None:
-    print("\nFolders Claude may work in, one per line (drag a folder into this window). Empty line = done.")
-    if cfg.folders:
-        print("Now allowed: " + "; ".join(cfg.folders) + "\nLeave empty to keep them.")
+def folders_to_project(cfg: Config) -> None:
+    """Folders named before there were projects: they are one. The same folders
+    are an environment in Claude Desktop: it is that one. If not, it starts in
+    the folder the person uses most there."""
+    folders = cfg.values.get("folders") or []
+    if cfg.projects or not folders:
+        return
+    theirs = desktop_chats.projects()
+    same = {os.path.normcase(f) for f in folders}
+    if found := next((p for p in theirs if {os.path.normcase(f) for f in p["folders"]} == same), None):
+        cfg.save(projects=[found])
+        return
+    used = [os.path.normcase(p["folders"][0]) for p in theirs]
+    order = {f: used.index(os.path.normcase(f)) if os.path.normcase(f) in used else len(used) for f in folders}
+    folders = sorted(folders, key=order.get)
+    cfg.save(projects=[{"name": Path(folders[0]).name, "folders": folders}])
+
+
+def ask_projects(cfg: Config) -> None:
+    """What Claude may work in: the projects already in Claude Desktop, or, when
+    there are none (or they are not wanted), folders that become one."""
+    mine = cfg.projects
+    if mine:
+        print("\nProjects open to the page now:")
+        for p in mine:
+            print(f"  {p['name']}: " + "; ".join(p["folders"]))
+    found = [p for p in desktop_chats.projects() if not all(cfg.allowed(f) for f in p["folders"])]
+    if found:
+        print("\nProjects in Claude Desktop" + (" that are not open to the page yet:" if mine else ":"))
+        for n, p in enumerate(found, 1):
+            print(f"  {n}. {p['name']}: " + "; ".join(p["folders"]))
+        if any(p.get("desktop") for p in found):
+            print("  (A folder you add to one of its environments there later is open to the page as well.)")
+        answer = ask("Claude from the page may work in them? Enter = all, or their numbers (1 3), or n = none: ").lower()
+        numbers = {int(w) for w in answer.replace(",", " ").split() if w.isdigit()}
+        chosen = [p for n, p in enumerate(found, 1) if not answer or answer in ("y", "yes", "\u0442\u0430\u043a") or n in numbers]
+        if chosen:
+            cfg.save(projects=[*mine, *chosen])
+            return
+    if cfg.projects and ask("Add a project of your own? [y/N]: ").lower() not in ("y", "yes", "\u0442\u0430\u043a"):
+        return
+    print("\nFolders of the project, one per line (drag a folder into this window), the main one first. Empty line = done.")
     folders = []
     while line := ask("  folder: ").strip('"'):
         path = Path(line)
         if not path.is_dir():
             print("  There is no such folder.")
-        elif path.resolve() == Path(path.anchor):
+        elif desktop_chats.is_drive(line):
             print("  Not a whole drive, please.")
         else:
             folders.append(str(path.resolve()))
     if folders:
-        cfg.save(folders=folders)
+        name = ask(f"Name of the project [{Path(folders[0]).name}]: ") or Path(folders[0]).name
+        cfg.save(projects=[*(p for p in cfg.projects if p["name"] != name), {"name": name, "folders": folders}])
 
 
 def ask_claude(cfg: Config) -> None:
@@ -516,10 +601,10 @@ def ask_claude(cfg: Config) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description="Claude on this PC, driven from the Orchestrator page")
     p.add_argument("--version", action="version", version=VERSION)
-    p.add_argument("--setup", action="store_true", help="change the address, the folders or which Claude to be")
+    p.add_argument("--setup", action="store_true", help="change the address, the projects or which Claude to be")
     p.add_argument("--data", type=Path, default=HERE / "data")
     p.add_argument("--server")
-    p.add_argument("--folder", action="append", help="an allowed folder (instead of being asked)")
+    p.add_argument("--folder", action="append", help="a folder of the project (instead of being asked), the main one first")
     p.add_argument("--claude", help="use this claude instead of downloading one")
     p.add_argument("--name", default=platform.node() or "PC")
     a = p.parse_args()
@@ -537,9 +622,11 @@ def main() -> None:
         cfg.save(claude=shutil.which(a.claude) or a.claude)
     install_claude(cfg)
     if a.folder:
-        cfg.save(folders=[str(Path(f).resolve()) for f in a.folder])
-    elif a.setup or not cfg.folders:
-        ask_folders(cfg)
+        folders = [str(Path(f).resolve()) for f in a.folder]
+        cfg.save(projects=[{"name": Path(folders[0]).name, "folders": folders}])
+    folders_to_project(cfg)
+    if a.setup or not cfg.projects:
+        ask_projects(cfg)
     if sys.stdin.isatty() and (a.setup or "share_claude" not in cfg.values):
         ask_claude(cfg)
     if not logged_in(cfg) and sys.stdin.isatty():

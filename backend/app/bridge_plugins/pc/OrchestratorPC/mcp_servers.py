@@ -8,6 +8,8 @@ import re
 import shutil
 from pathlib import Path
 
+from desktop_chats import desktop_dirs
+
 OURS = ("orchestrator", "pc")  # names the companion itself uses
 HOME = Path.home()
 
@@ -18,16 +20,6 @@ def _read(path: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _desktop_dirs() -> list[Path]:
-    """Claude Desktop's settings folder; the Store build has its own copy."""
-    found = []
-    if os.environ.get("APPDATA"):
-        found.append(Path(os.environ["APPDATA"]) / "Claude")
-    if os.environ.get("LOCALAPPDATA"):
-        found += sorted(Path(os.environ["LOCALAPPDATA"]).glob("Packages/*Claude*/LocalCache/Roaming/Claude"))
-    return found
 
 
 def _fill(value, names: dict):
@@ -62,7 +54,7 @@ def _extension(folder: Path, settings: dict) -> dict | None:
     if not launch.get("command"):
         if server.get("type") != "uv" or not server.get("entry_point"):
             return None
-        launch.update(command="uv", args=["run", "--directory", "${__dirname}", server["entry_point"]])
+        launch.update(command="uv", args=["run", server["entry_point"]])
     base = {"__dirname": str(folder), "HOME": str(HOME), "DESKTOP": str(HOME / "Desktop"), "DOCUMENTS": str(HOME / "Documents"),
             "DOWNLOADS": str(HOME / "Downloads"), "pathSeparator": os.sep, "/": os.sep}
     values = {k: o["default"] for k, o in (manifest.get("user_config") or {}).items() if o.get("default") is not None}
@@ -71,6 +63,12 @@ def _extension(folder: Path, settings: dict) -> dict | None:
     launch = _fill({k: launch[k] for k in ("command", "args", "env") if k in launch}, names)
     if not Path(launch["command"]).is_absolute() and (folder / launch["command"]).is_file():
         launch["command"] = str(folder / launch["command"])
+    if server.get("type") == "uv" and Path(launch["command"]).stem.lower() == "uv":
+        # Desktop starts these in the extension's folder; Claude Code starts all in the chat's.
+        if not any(re.match(r"--(directory|project)\b", a) for a in launch.get("args") or []):
+            launch["args"] = ["--directory", str(folder), *(launch.get("args") or [])]
+        if (folder / ".venv").is_dir():  # Desktop's, maybe in use: run it as it is, don't update it
+            launch["env"].setdefault("UV_NO_SYNC", "1")
     return launch
 
 
@@ -95,7 +93,7 @@ def desktop_servers() -> dict[str, dict]:
         if name and name not in OURS and isinstance(launch, dict) and (launch.get("command") or launch.get("url")):
             found.setdefault(name, launch)
 
-    for folder in _desktop_dirs():
+    for folder in desktop_dirs():
         for name, launch in (_read(folder / "claude_desktop_config.json").get("mcpServers") or {}).items():
             add(name, launch)
         for ext in sorted((folder / "Claude Extensions").glob("*/manifest.json")):

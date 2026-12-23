@@ -32,8 +32,24 @@ class Config:
         return self.values.get("server", "")
 
     @property
+    def projects(self) -> list[dict]:
+        """[{name, folders, desktop?}]: Claude starts in the first folder of a
+        project and may work in all of them; `desktop`: the id of the Claude
+        Desktop environment it was taken from and follows."""
+        return self.values.get("projects") or []
+
+    @property
     def folders(self) -> list[str]:
-        return self.values.get("folders", [])
+        """Everything allowed here."""
+        return list(dict.fromkeys(f for p in self.projects for f in p["folders"]))
+
+    def project_of(self, folder: str | Path) -> dict | None:
+        real = Path(folder).resolve()
+        # A folder can be in several projects: first the one that starts in it.
+        for p in sorted(self.projects, key=lambda p: Path(p["folders"][0]).resolve() != real):
+            if any(real == r or r in real.parents for r in (Path(f).resolve() for f in p["folders"])):
+                return p
+        return None
 
     @property
     def inbox(self) -> Path:

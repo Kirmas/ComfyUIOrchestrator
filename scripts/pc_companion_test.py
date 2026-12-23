@@ -1,13 +1,17 @@
 """Claude-on-the-PC end to end, without a PC and without spending tokens.
 
-    cd backend && .venv/bin/python ../scripts/pc_companion_test.py [--claude PATH]
+    cd backend && .venv/bin/python ../scripts/pc_companion_test.py [--claude PATH | --desktop]
+
+--desktop: only the chats shared with Claude Desktop (its files and its idle
+process are played here; the real Desktop is a Windows program).
 
 Starts its own orchestrator and runner (scratch database, free ports), downloads
 the companion the way the person does (the zip), runs it here, pairs it, and
 drives chats through the public API. `claude` is played by fake_claude() below,
 which speaks the CLI's real stream-json and calls the companion's real MCP tools.
 Checks: folder rules, a picture and a file going there, a file coming back,
-Allow / Deny, a message mid-turn, Stop, an orchestrator restart mid-turn, the
+Allow / Deny, a message mid-turn, Stop, an orchestrator restart mid-turn, a
+runner restart mid-turn (output, an open question, Stop), the
 companion restarting mid-turn, a code task with its result, and that one PC's
 key opens nothing of another's.
 """
@@ -28,6 +32,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 
 
+def remember(home: Path, session: str, who: str, text: str, **extra) -> None:
+    path = home / ".claude/projects/some-folder" / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".{time.time_ns() // 1000 % 1000000:06d}Z"
+    with path.open("a") as f:
+        f.write(json.dumps({"type": who, "timestamp": ts, "uuid": str(time.time_ns()), "message": {"content": [{"type": "text", "text": text}]}, **extra}) + "\n")
+
+
 # --- the pretend claude ----------------------------------------------------
 def fake_claude() -> None:
     args = sys.argv[1:]
@@ -42,6 +54,9 @@ def fake_claude() -> None:
     text = content if isinstance(content, str) else "".join(c.get("text", "") for c in content)
     out(type="system", subtype="init", model="fake", mcp_servers=[])
     say(f"cwd={os.getcwd()} pictures={len(pictures)} resumed={'--resume' in args} mode={args[args.index('--permission-mode') + 1]}")
+    if "[dirs]" in text:
+        start = args.index("--add-dir") + 1
+        say("dirs=" + " ".join(args[start:next(i for i in range(start, len(args)) if args[i].startswith("--"))]) + " md=" + os.environ.get("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", ""))
 
     def tool(name: str, **arguments) -> str:
         servers = json.loads(Path(args[args.index("--mcp-config") + 1]).read_text())["mcpServers"]
@@ -52,6 +67,11 @@ def fake_claude() -> None:
                              capture_output=True, text=True, check=True)
         return " ".join(c.get("text", "") for c in json.loads(res.stdout.splitlines()[-1])["result"]["content"])
 
+    if home := os.environ.get("FAKE_HOME"):  # keep a transcript, like the real one
+        session = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
+        remember(Path(home), session, "user", text)
+        remember(Path(home), session, "assistant", "answer to " + text)
+        say("answer to " + text)
     if "[file]" in text:
         path = text.split("directory):\n- ")[1].split(" (")[0]
         say("file says " + Path(path).read_text())
@@ -105,6 +125,9 @@ API_PORT, RUNNER = free_port(), free_port()
 BASE = f"http://127.0.0.1:{API_PORT}"
 TMP = Path(tempfile.mkdtemp(prefix="pc_test_"))
 procs: dict[str, subprocess.Popen] = {}
+HOME = TMP / "home"
+DESKTOP = "--desktop" in sys.argv
+COMPANION_ENV = {"HOME": str(HOME), "FAKE_HOME": str(HOME), "APPDATA": str(HOME / "Roaming"), "FAKE_DESKTOP": str(TMP / "links"), "DESKTOP_EVERY_S": "1"} if DESKTOP else {}
 
 
 def spawn(name: str, args: list, cwd: Path, env: dict) -> None:
@@ -131,11 +154,25 @@ def start_api() -> None:
     spawn("api", [REPO / "backend/.venv/bin/uvicorn", "app.main:app", "--port", str(API_PORT), "--host", "127.0.0.1", "--timeout-graceful-shutdown", "1"], REPO / "backend", API_ENV)
 
 
+def start_runner() -> None:
+    spawn("runner", [REPO / "agent_runner/.venv/bin/uvicorn", "runner:app", "--port", str(RUNNER), "--host", "127.0.0.1", "--timeout-graceful-shutdown", "1"], REPO / "agent_runner",
+          {"RUNNER_TOKENS": TOKEN, "RUNNER_DATA_DIR": str(TMP / "runner"), "RUNNER_PORT": str(RUNNER), "RUNNER_DEV_ENABLED": "1",
+           "RUNNER_DEV_REPO": str(TMP / "repo"), "CLAUDE_BIN": str(TMP / "claude"), "CODEX_BIN": "/nonexistent", "AGY_BIN": "/nonexistent"})
+
+
 def start_companion(claude: str) -> None:
     # the interpreter of the system, as on the PC: nothing but the standard library
     # and the loop of start.cmd around it
     spawn("companion", ["/bin/sh", "-c", 'while :; do "$@"; [ $? = 75 ] || exit; done', "sh", "/usr/bin/python3", "-I", TMP / "OrchestratorPC/companion.py", "--data", TMP / "pcdata", "--server", BASE,
-                        "--folder", TMP / "work", "--claude", claude, "--name", "TEST-PC"], TMP, {"ORCHESTRATOR_PC_LOOP": "1"})
+                        *([] if DESKTOP else ["--folder", TMP / "work", "--folder", TMP / "second"]), "--claude", claude, "--name", "TEST-PC"], TMP, {"ORCHESTRATOR_PC_LOOP": "1", **COMPANION_ENV})
+
+
+def environment(name: str, *more: Path) -> None:
+    """The one environment of Claude Desktop: starts in work, with more folders."""
+    path = HOME / "Roaming/Claude/ccd-session-presets.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"byAccount": {"acc": {"presets": [
+        {"id": "e1", "name": name, "target": {"kind": "local", "cwd": str(TMP / "work"), "additionalFolders": [str(f) for f in more]}}]}}}))
 
 
 def check(ok, what: str) -> None:
@@ -152,6 +189,7 @@ async def main() -> None:
     fake.write_text(f"#!/bin/sh\nFAKE_CLAUDE=1 exec /usr/bin/python3 {Path(__file__).resolve()} \"$@\"\n")
     fake.chmod(0o755)
     (TMP / "work").mkdir()
+    (TMP / "second").mkdir()
     (TMP / "repo").mkdir()
     env = {**os.environ, **API_ENV}
     subprocess.run([REPO / "backend/.venv/bin/python", "-c",
@@ -159,9 +197,7 @@ async def main() -> None:
                     "async def m():\n async with engine.begin() as c: await c.run_sync(Base.metadata.create_all)\nasyncio.run(m())"],
                    cwd=REPO / "backend", env=env, check=True)
     start_api()
-    spawn("runner", [REPO / "agent_runner/.venv/bin/uvicorn", "runner:app", "--port", str(RUNNER), "--host", "127.0.0.1", "--timeout-graceful-shutdown", "1"], REPO / "agent_runner",
-          {"RUNNER_TOKENS": TOKEN, "RUNNER_DATA_DIR": str(TMP / "runner"), "RUNNER_PORT": str(RUNNER), "RUNNER_DEV_ENABLED": "1",
-           "RUNNER_DEV_REPO": str(TMP / "repo"), "CLAUDE_BIN": str(fake), "CODEX_BIN": "/nonexistent", "AGY_BIN": "/nonexistent"})
+    start_runner()
     async with httpx.AsyncClient(base_url=BASE, headers=H, timeout=60) as http:
         async def until(fn, what, seconds=30):
             end = time.time() + seconds
@@ -181,6 +217,11 @@ async def main() -> None:
         z = TMP / "pc.zip"
         z.write_bytes((await http.get("/api/bridge/plugins/pc.zip")).content)
         zipfile.ZipFile(z).extractall(TMP)
+        if DESKTOP:
+            (TMP / "pcdata").mkdir()
+            # settings from before there were projects; the same folders are an environment in Desktop
+            (TMP / "pcdata/config.json").write_text(json.dumps({"share_claude": True, "folders": [str(TMP / "second"), str(TMP / "work")]}))
+            environment("work", TMP / "second")
         start_companion(real or str(fake))
 
         async def approve():
@@ -191,7 +232,7 @@ async def main() -> None:
         async def connected():
             return next((c for c in (await http.get("/api/bridge/clients")).json() if c["app"] == "pc"), None)
         pc = await until(connected, "the companion connects")
-        check(pc["folders"] == [str(TMP / "work")] and not pc["problem"], "connected, offers its folder")
+        check(pc["projects"] == [{"name": "work", "folders": [str(TMP / "work"), str(TMP / "second")]}] and not pc["problem"], "connected, offers its project")
 
         async def new_chat(**extra):
             return await http.post("/api/agent-chats", json={"kind": "pc", "model": "haiku", "pc_client_id": pc["id"], "folder": str(TMP / "work"), **extra})
@@ -204,7 +245,10 @@ async def main() -> None:
             return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
         async def texts(cid):
-            return "\n".join(str(e.get("text", "")) for e in await events(cid) if e["type"] in ("text", "error"))
+            return "\n".join(str(e.get("text", "")) for e in await events(cid) if e["type"] in ("text", "error", *(["user"] if DESKTOP else [])))
+
+        async def has(cid, what):
+            return what in await texts(cid)
 
         async def say(cid, text, wait="idle", **extra):
             res = await http.post(f"/api/agent-chats/{cid}/messages", json={"text": text, **extra})
@@ -216,6 +260,113 @@ async def main() -> None:
                 status = (await http.get(f"/api/agent-chats/{cid}")).json()["status"]
                 check(status == wait, f"turn {text!r} -> {status}")
             return await texts(cid)
+
+        if DESKTOP:
+            org = HOME / "Roaming/Claude/claude-code-sessions/acc/org"
+            org.mkdir(parents=True)
+
+            def record(n: int, folder, **extra) -> str:
+                session = f"00000000-0000-4000-8000-{n:012d}"
+                (org / f"local_{n}.json").write_text(json.dumps({"sessionId": f"local_{n}", "cliSessionId": session, "cwd": str(folder), "title": f"Desktop {n}",
+                                                                 "isArchived": False, "permissionMode": "auto", "lastActivityAt": time.time() * 1000, **extra}))
+                return session
+
+            async def listed(title):
+                return next((c for c in (await http.get("/api/agent-chats")).json() if c["title"] == title), None)
+
+            async def lines(cid):
+                return [(e["type"], e["text"]) for e in await events(cid) if e["type"] in ("user", "text", "error")]
+
+            one = record(1, TMP / "work")
+            remember(HOME, one, "user", "hello <system-reminder>secret</system-reminder>")
+            remember(HOME, one, "assistant", "sidechain", isSidechain=True)
+            remember(HOME, one, "assistant", "hi there")
+            remember(HOME, record(2, TMP / "work", isArchived=True), "user", "old")
+            remember(HOME, record(3, TMP), "user", "not allowed")
+            c1 = await until(lambda: listed("Desktop 1"), "a Desktop chat comes to the page")
+            await until(lambda: has(c1["id"], "hi there"), "with its messages")
+            check(await lines(c1["id"]) == [("user", "hello"), ("text", "hi there")] and c1["permission_mode"] == "auto", "a Desktop chat is on the page with its messages")
+            check(not await listed("Desktop 2") and not await listed("Desktop 3"), "archived and not allowed ones are not")
+            check((await connected())["desktop_hidden"] == 1, "the page can say that some are missing, without their folders")
+
+            (TMP / "third").mkdir()
+            environment("Game", TMP / "second", TMP / "third")
+
+            async def changed():
+                return (await connected())["projects"] == [{"name": "Game", "folders": [str(TMP / f) for f in ("work", "second", "third")]}]
+            await until(changed, "an environment changed in Desktop is changed on the page", 10)
+
+            remember(HOME, one, "user", "more in Desktop")
+            await until(lambda: has(c1["id"], "more in Desktop"), "what is added in Desktop follows")
+
+            # Desktop's own process on the chat: a stand-in called claude
+            sleeper = TMP / "bin/claude"
+            sleeper.parent.mkdir()
+            shutil.copy(shutil.which("sleep"), sleeper)
+            other = subprocess.Popen([sleeper, "300"])
+            holder = subprocess.Popen([sleeper, "300"])
+            notes = HOME / ".claude/sessions"
+            notes.mkdir()
+
+            def note(p, session, status, entry="claude-desktop", at=None):
+                (notes / f"{p.pid}.json").write_text(json.dumps({"pid": p.pid, "sessionId": session, "status": status, "entrypoint": entry, "startedAt": (at or time.time()) * 1000}))
+            note(other, "another", "idle")
+            note(holder, one, "busy")
+            t = await say(c1["id"], "while busy", wait="error")
+            check("is working in this chat right now" in t and holder.poll() is None, "a chat Desktop works in is left alone")
+            note(holder, one, "idle", at=time.time() - 9999)
+            await say(c1["id"], "with a stale note")
+            check(holder.poll() is None, "a process that is not the noted one is never ended")
+            note(holder, one, "idle", entry="cli")
+            t = await say(c1["id"], "with a terminal", wait="error")
+            check("open in a terminal" in t, "a chat open in a terminal is left alone")
+            note(holder, one, "idle")
+            remember(HOME, one, "user", "said in Desktop just before")
+            t = await say(c1["id"], "from the page")
+            await say(c1["id"], "and again")
+
+            async def warnings():
+                return sum(e["type"] == "desktop_stale" for e in await events(c1["id"]))
+            check(holder.poll() is None and await warnings() == 1, "Desktop's idle process is not ended, the person is warned once")
+            other.kill()
+            holder.kill()
+            holder.wait()
+            check("resumed=True" in t and "answer to from the page" in t, "the page goes on with the same session")
+            await asyncio.sleep(4)
+            said = [x for _, x in await lines(c1["id"])]
+            check(all(said.count(x) == 1 for x in ("said in Desktop just before", "from the page", "answer to from the page", "with a stale note")), f"nothing is shown twice or lost {said}")
+
+            c4 = (await new_chat()).json()
+            await say(c4["id"], "born on the page")
+            links = TMP / "links"
+
+            async def offered():
+                return links.is_file() and links.read_text().split()
+            check(await until(offered, "a page chat is offered to Desktop") == [f"claude://resume?session={c4['session_id']}"], "a chat made on the page goes to Desktop")
+            await asyncio.sleep(3)
+            check(len(links.read_text().split()) == 1, "once")
+            (org / "local_4.json").write_text(json.dumps({"sessionId": "local_4", "cliSessionId": c4["session_id"], "cwd": str(TMP / "work"), "title": "x", "isArchived": False, "lastActivityAt": 1}))
+            await asyncio.sleep(3)
+            remember(HOME, c4["session_id"], "user", "went on in Desktop")
+            await until(lambda: has(c4["id"], "went on in Desktop"), "and what is said there comes back")
+            check([x for _, x in await lines(c4["id"])].count("born on the page") == 1, "the page's own turn is not repeated")
+
+            record(1, TMP / "work", isArchived=True)
+
+            async def put_away():
+                return (await http.get(f"/api/agent-chats/{c1['id']}")).json().get("done")
+            await until(put_away, "archived in Desktop = done here")
+            record(1, TMP / "work")
+
+            async def back():
+                return not await put_away()
+            await until(back, "and back")
+            await http.delete(f"/api/agent-chats/{c1['id']}")
+            await asyncio.sleep(3)
+            check(not await listed("Desktop 1"), "a chat deleted on the page does not come back")
+            check("Could not compare" not in (TMP / "companion.log").read_text(), "no errors on the PC")
+            print("ALL OK")
+            return
 
         if real:
             t = await say(chat["id"], "Create hello.txt containing exactly 'hi from pc', then send it to me with the send_file tool of the pc server. "
@@ -241,6 +392,8 @@ async def main() -> None:
         check(f"cwd={TMP}/work pictures=1 resumed=False" in t and "file says привіт" in t, "a picture and a file reach the PC")
         check((await http.patch(f"/api/agent-chats/{chat['id']}", json={"permission_mode": "bypassPermissions"})).status_code == 400, "no mode without any check")
         check((await http.patch(f"/api/agent-chats/{chat['id']}", json={"permission_mode": "auto"})).status_code == 200, "auto can be chosen")
+        t = await say(chat["id"], "[dirs]")
+        check(f"{TMP}/second md=1" in t, "all folders of the project are Claude's")
         t = await say(chat["id"], "[send]")
         check("mode=auto" in t, "auto reaches claude on the PC")
         check("resumed=True" in t, "the next message continues the session")
@@ -255,8 +408,6 @@ async def main() -> None:
         check([e["description"] for e in await events(chat["id"]) if e["type"] == "permission_request"] == ["Збирає плагін"], "the card has the agent's own words")
         await http.post(f"/api/agent-chats/{chat['id']}/permissions/q1", json={"decision": "deny"})
 
-        async def has(cid, what):
-            return what in await texts(cid)
         await until(lambda: has(chat["id"], "answer deny"), "Deny reaches the PC")
 
         async def status(cid, want):
@@ -287,6 +438,46 @@ async def main() -> None:
         ticks = [x for x in (await texts(chat["id"])).splitlines() if x.startswith("tick")]
         check(ticks == [f"tick {i}" for i in range(8)], "an orchestrator restart loses and repeats nothing")
         pc = await until(connected, "the companion reconnects")
+
+        async def restart_runner(hard):
+            """hard: as the page's restart button and a crash do it, with no goodbye."""
+            if hard:
+                os.killpg(procs["runner"].pid, signal.SIGKILL)
+                procs.pop("runner").wait()
+            else:
+                kill("runner")
+            await asyncio.sleep(2)
+            start_runner()
+            await until(api_up, "the runner is back")
+
+        for hard in (False, True):
+            how = "a killed runner" if hard else "a runner restart"
+            before = len(await events(chat["id"]))
+            await say(chat["id"], "[slow]", wait=None)
+            await asyncio.sleep(3)
+            await restart_runner(hard)
+            check(await status(chat["id"], "running"), f"{how}: the turn is still running")
+            await until(lambda: status(chat["id"], "idle"), f"{how}: the turn ends normally", 60)
+            new = (await events(chat["id"]))[before:]
+            ticks = [e["text"] for e in new if e["type"] == "text" and e["text"].startswith("tick")]
+            check(ticks == [f"tick {i}" for i in range(8)] and not any(e["type"] == "error" for e in new), f"{how} loses and repeats nothing {ticks}")
+
+            before = len(await events(chat["id"]))
+            await say(chat["id"], "[ask]", wait="awaiting_approval")
+            await restart_runner(hard)
+            check(await status(chat["id"], "awaiting_approval"), f"{how}: the question still waits")
+            res = await http.post(f"/api/agent-chats/{chat['id']}/permissions/q1", json={"decision": "allow"})
+            check(res.status_code < 300, f"{how}: it can be answered {res.text}")
+            await until(lambda: status(chat["id"], "idle"), f"{how}: the answered turn ends")
+            new = (await events(chat["id"]))[before:]
+            check(sum(e["type"] == "permission_request" for e in new) == 1 and any(e.get("text") == "answer allow" for e in new), f"{how}: one card, the answer reaches the PC")
+
+        await say(chat["id"], "[hang]", wait=None)
+        await asyncio.sleep(2)
+        await restart_runner(True)
+        await http.post(f"/api/agent-chats/{chat['id']}/stop")
+        await until(lambda: status(chat["id"], "stopped"), "Stop works after a runner restart")
+        check(not list(TMP.glob("runner/chats/*/pc_run.jsonl")), "Stop works after a runner restart, no journal left behind")
 
         await say(chat["id"], "[hang]", wait=None)
         await asyncio.sleep(2)

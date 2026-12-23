@@ -22,6 +22,8 @@ import time
 import bpy
 from mathutils import Quaternion, Vector
 
+from .live_input import Input, input_state
+
 MODES = ("OBJECT", "EDIT", "SCULPT", "WEIGHT_PAINT", "VERTEX_PAINT", "TEXTURE_PAINT", "POSE", "SCULPT_CURVES", "PARTICLE_EDIT")
 SHADINGS = ("WIREFRAME", "SOLID", "MATERIAL", "RENDERED")
 SELECTION_GROUP = "orch_selection"
@@ -67,7 +69,7 @@ class _Encoder(threading.Thread):
             pass
 
 
-class LiveView:
+class LiveView(Input):
     def __init__(self, send_json, send_bytes):
         self.send_json = send_json
         self.encoder = _Encoder(send_bytes)
@@ -83,6 +85,7 @@ class LiveView:
 
     # ------------------------------------------------------------ plumbing --
     def close(self):
+        self.do_cancel({})  # the page went away in the middle of a move
         if self.offscreen is not None:
             self.offscreen.free()
             self.offscreen = None
@@ -178,6 +181,7 @@ class LiveView:
             "cycles": space.shading.type == "RENDERED" and scene.render.engine == "CYCLES",
         }
         out["selection"] = self.selection_label(ob)
+        out.update(input_state(), transform=self.transform_label())
         return out
 
     @staticmethod
@@ -271,7 +275,7 @@ class LiveView:
             fn(msg)
         except Exception as exc:  # noqa: BLE001 -- "nothing to select in this mode" is an answer, not a crash
             self.send_json({"op": "error", "message": str(exc).replace("Error: ", "").strip()})
-        self.dirty = self.dirty or op not in ("frame", "context", "still")
+        self.dirty = self.dirty or op not in ("frame", "context", "still", "quality")
 
     def do_start(self, msg):
         self.do_quality(msg)
@@ -359,7 +363,8 @@ class LiveView:
 
     def _pixel(self, x, y):
         region = self.viewport()[2]
-        return int(max(0, min(1, float(x))) * (region.width - 1)), int((1 - max(0, min(1, float(y)))) * (region.height - 1))
+        return (max(0, min(region.width - 1, round(float(x) * region.width))),
+                max(0, min(region.height - 1, round((1 - float(y)) * region.height))))
 
     def do_pick(self, msg):
         how = msg.get("how", "set")

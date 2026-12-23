@@ -31,12 +31,24 @@ import type {
 import { loadChatDraft, saveChatDraft } from "../chatDrafts";
 import type { AgentNodeRef, AgentSceneView } from "../state/agentDock";
 import { copyTextToClipboard, cx, toAbsoluteUrl } from "../utils";
+import { groupPcChats, type PcGroup, type PcProject } from "../pcProjects";
 import { MeshAssetPreview } from "./MeshAssetPreview";
 import { ImageMarkup } from "./ImageMarkup";
 import { LiveViewButton, splitPictureNotes, withPictureNotes } from "./LiveView";
 import { FullSizeModal } from "./NodeCell";
 
 const LAST_CHAT_KEY = LAST_AGENT_CHAT_KEY;
+// The PC section: groups folded or unfolded by hand, and each PC's projects,
+// so its chats stay in their places while it is off.
+const PC_FOLDED_KEY = "comfy-orchestrator:agentPcFolded";
+const PC_PROJECTS_KEY = "comfy-orchestrator:agentPcProjects";
+function stored<T extends object>(key: string): T {
+  try {
+    return (JSON.parse(localStorage.getItem(key) ?? "null") ?? {}) as T;
+  } catch {
+    return {} as T;
+  }
+}
 // A new chat starts on whatever model was picked last, not always the default.
 // Per provider: a Claude alias means nothing to Codex.
 const lastModelKey = (provider: AgentProviderId) => `comfy-orchestrator:lastAgentModel:${provider}`;
@@ -377,7 +389,7 @@ export async function createAgentChat(
  * - dev: Claude Code in the dev copy of this app, able to change the site
  *   itself; tool calls it isn't already allowed to make come here as
  *   Allow / Deny cards. Offered only when the runner has it enabled;
- * - pc: Claude on the person's own PC, in a folder allowed there (PcSection).
+ * - pc: Claude on the person's own PC, in a project allowed there (PcSection).
  * The chats live in the agent runner (agent_runner/runner.py), so they keep
  * going while this page is closed or the orchestrator restarts -- reopening
  * just replays the transcript. */
@@ -545,12 +557,13 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
         )}
         {kinds.includes("pc") && (
           <PcSection
+            chats={allPcChats.filter(listed)}
             hasChats={allPcChats.length > 0}
+            selectedId={selectedId}
+            renderItem={renderItem}
             claude={providers.find((p) => p.id === "claude")}
             onCreate={(claude, clientId, folder) => createChat("pc", claude, { clientId, folder })}
-          >
-            {allPcChats.filter(listed).map(renderItem)}
-          </PcSection>
+          />
         )}
         <LimitsPanel providers={providers} />
         <LoginsPanel providers={providers} />
@@ -589,76 +602,99 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
   );
 }
 
-/** The PC chats: which computers are on, and their folders to start one in. */
+/** The PC chats, as in Claude Desktop: projects, each with its own chats and "+". */
 function PcSection({
+  chats,
   hasChats,
+  selectedId,
+  renderItem,
   claude,
   onCreate,
-  children,
 }: {
+  chats: Chat[];
   hasChats: boolean;
+  selectedId: string | null;
+  renderItem: (c: Chat) => ReactNode;
   claude: AgentProviderInfo | undefined;
   onCreate: (claude: AgentProviderInfo, clientId: string, folder: string) => void;
-  children: ReactNode;
 }) {
   const t = useT();
   const [pcs, setPcs] = useState<BridgeClient[]>([]);
-  const [picking, setPicking] = useState(false);
+  const [known, setKnown] = useState(() => stored<Record<string, PcProject[]>>(PC_PROJECTS_KEY));
+  const [folded, setFolded] = useState(() => stored<Record<string, boolean>>(PC_FOLDED_KEY));
 
   useEffect(() => {
     const load = () =>
       bridgeApi
         .clients()
-        .then((list) => setPcs(list.filter((c) => c.app === "pc")))
+        .then((list) => {
+          const on = list.filter((c) => c.app === "pc");
+          setPcs(on);
+          if (on.length === 0) return;
+          const now = { ...stored<Record<string, PcProject[]>>(PC_PROJECTS_KEY), ...Object.fromEntries(on.map((c) => [c.device_id, c.projects ?? []])) };
+          localStorage.setItem(PC_PROJECTS_KEY, JSON.stringify(now));
+          setKnown(now);
+        })
         .catch(() => undefined);
     load();
     const id = setInterval(load, LIST_POLL_MS);
     return () => clearInterval(id);
   }, []);
 
-  const places = pcs.filter((c) => !c.problem).flatMap((c) => (c.folders ?? []).map((folder) => ({ c, folder })));
-  const start = () => {
-    if (places.length === 1) onCreate(claude!, places[0].c.id, places[0].folder);
-    else setPicking((p) => !p);
+  const groups = groupPcChats(chats, pcs, known);
+  const manyPcs = new Set(groups.map((g) => g.deviceId)).size > 1;
+  // Other agents' tasks are rarely the person's to read: folded until opened.
+  const isFolded = (g: PcGroup) => folded[g.key] ?? g.kind === "tasks";
+  const toggle = (g: PcGroup) => {
+    const next = { ...folded, [g.key]: !isFolded(g) };
+    setFolded(next);
+    localStorage.setItem(PC_FOLDED_KEY, JSON.stringify(next));
   };
 
   return (
     <>
       <div className="agent-section-head">
         <span>{t("agent.section.pc")}</span>
-        {claude && places.length > 0 && (
-          <span className="agent-provider-buttons">
-            <button onClick={start} title={t("agent.newPcChat")}>
-              <AgentProviderIcon provider="claude" />
-            </button>
-          </span>
-        )}
       </div>
-      {picking &&
-        places.map(({ c, folder }) => (
-          <button
-            key={c.id + folder}
-            className="agent-pc-folder"
-            onClick={() => {
-              setPicking(false);
-              onCreate(claude!, c.id, folder);
-            }}
-          >
-            📁 {folder}
-            {pcs.length > 1 && <small> {c.name}</small>}
-          </button>
-        ))}
       {pcs.length === 0 ? (
         <div className="node-cell-hint">{t(hasChats ? "agent.pcOff" : "agent.pcNone")}</div>
       ) : (
         pcs.map((c) => (
           <div key={c.id} className="node-cell-hint">
             <span className={cx("bridge-dot", !c.problem && "online")} /> {c.name}
-            {c.problem ? `: ${c.problem}` : !c.folders?.length && `: ${t("agent.pcNoFolders")}`}
+            {c.problem ? `: ${c.problem}` : !c.projects?.length && `: ${t("agent.pcNoFolders")}`}
+            {!!c.desktop_hidden && <div>{t("agent.pcHiddenChats", { count: c.desktop_hidden })}</div>}
           </div>
         ))
       )}
-      {children}
+      {groups.map((g) => {
+        const shut = isFolded(g);
+        // Folding never hides a chat that works, waits for an answer or is open now.
+        const shown = shut ? g.chats.filter((c) => c.id === selectedId || c.status === "running" || c.status === "awaiting_approval") : g.chats;
+        const pc = pcs.find((c) => c.device_id === g.deviceId && !c.problem);
+        const name = g.project?.name ?? t(g.kind === "tasks" ? "agent.pcTasks" : "agent.pcOther");
+        return (
+          <div key={g.key}>
+            <div className="agent-pc-project">
+              <button className="agent-pc-project-name" aria-expanded={!shut} onClick={() => toggle(g)} title={g.project?.folders.join("\n")}>
+                <span aria-hidden>{shut ? "▸" : "▾"}</span> {g.kind === "tasks" ? "🤖" : "📁"} {name}
+                {manyPcs && <small> · {g.pcName}</small>}
+                {shut && g.chats.length > 0 && <small> {g.chats.length}</small>}
+              </button>
+              {claude && pc && g.project && (
+                <button onClick={() => onCreate(claude, pc.id, g.project!.folders[0])} title={t("agent.newPcChat", { project: name })}>
+                  +
+                </button>
+              )}
+            </div>
+            {(!shut || shown.length > 0) && (
+              <div className="agent-pc-chats">
+                {shown.length > 0 ? shown.map(renderItem) : <div className="node-cell-hint">{t("agent.pcNoChats")}</div>}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </>
   );
 }
@@ -2722,6 +2758,12 @@ export function ChatView({
               return (
                 <div key={e.seq} className="agent-meta">
                   {t("agent.modeSwitched", { mode: MODE_LABELS[e.mode] ? t(MODE_LABELS[e.mode]) : e.mode })}
+                </div>
+              );
+            case "desktop_stale":
+              return (
+                <div key={e.seq} className="agent-meta">
+                  ⚠️ {t("agent.desktopStale")}
                 </div>
               );
             case "status":

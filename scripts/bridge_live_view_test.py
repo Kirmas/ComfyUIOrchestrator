@@ -107,6 +107,22 @@ def test():
     still = until(lambda m: isinstance(m, bytes) and m[0] == 1, "still", n)
     if OUT:
         open(OUT, "wb").write(still[1:])
+    # Mouse and keys, as the page sends them (what they do exactly: blender_live_input_test.py).
+    assert "input" in client["features"]
+    note = lambda op: (lambda m: isinstance(m, dict) and m.get("op") == op)  # noqa: E731
+    n = len(inbox); do("key", key="TAB", x=0.5, y=0.5); until(st(mode="OBJECT"), "Tab leaves edit mode", n)
+    do("key", key="A", x=0.5, y=0.5); n = len(inbox); do("key", key="G", x=0.5, y=0.5)
+    until(lambda m: note("state")(m) and m["transform"] and m["transform"]["kind"] == "G", "G starts a move", n)
+    do("key", key="X", x=0.5, y=0.5); n = len(inbox); do("hover", x=0.6, y=0.4)
+    until(lambda m: note("state")(m) and m["transform"] and m["transform"]["axis"] == "X" and m["transform"]["value"] != "0", "it follows the mouse", n)
+    n = len(inbox); do("confirm"); until(st(transform=None), "a click ends it", n)
+    for kind in ("orbit", "pan", "zoom"):
+        n = len(inbox); do("frame"); do("nav_start", kind=kind, x=0.5, y=0.5); do("nav", x=0.6, y=0.55, px=80, py=30); do("nav_end")
+        until(live, kind, n)
+    do("wheel", up=True, x=0.5, y=0.5); do("snap", axis="RIGHT"); do("center", x=0.5, y=0.5); do("cursor", x=0.5, y=0.5)
+    do("click", x=0.5, y=0.5, shift=False, ctrl=False, alt=False); do("box", points=[[0, 0], [1, 1]], shift=False, ctrl=False)
+    n = len(inbox); do("key", key="A", shift=True, x=0.5, y=0.5); until(note("unsupported"), "a menu is said to be one", n)
+    assert not [m for m in inbox if note("error")(m)], [m for m in inbox if note("error")(m)]
     n = len(inbox); do("undo"); do("undo"); do("select", value="bogus")
     until(lambda m: isinstance(m, dict) and m.get("op") == "error", "a bad command is an answer", n)
     page.close()

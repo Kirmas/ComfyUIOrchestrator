@@ -10,7 +10,8 @@ Everything is asked for by the PC, over plain HTTP through the orchestrator
 (`/api/bridge/device/agent/*`, checked by the device key there): it long-polls
 its input and posts its output. Both directions are numbered and a repeat is
 harmless, so an orchestrator restart in the middle of a turn costs a retry and
-nothing else. The bridge's WebSocket only carries the "there is work" nudge.
+nothing else. A restart of this runner neither: every turn is journalled next to
+its chat (`Journal`), and `restore` takes it up where it was. The bridge's WebSocket only carries the "there is work" nudge.
 
 What the runner sends is a *description* of the launch, never a command line:
 the companion builds the command itself, runs only its own `claude`, and only
@@ -72,11 +73,48 @@ products stay here; hand one over with send_file if the person needs it.
 """
 
 
+class Journal:
+    """What is needed to go on with a turn after this runner restarts: its
+    launch, both directions of traffic, and how many output lines were already
+    turned into events. Written before the PC hears "received", deleted when
+    the turn is over."""
+
+    def __init__(self, chat):
+        self.path = chat.dir / "pc_run.jsonl"
+
+    def begin(self, *entries: dict) -> None:
+        self.drop()
+        self.path.touch(mode=0o600)  # the launch holds the chat's token
+        self.path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+    def add(self, entry: dict) -> None:
+        if self.path.exists():
+            with self.path.open("a") as f:
+                f.write(json.dumps(entry) + "\n")
+
+    def read(self) -> list[dict]:
+        out = []
+        for line in self.path.read_text().splitlines() if self.path.exists() else []:
+            try:
+                out.append(json.loads(line))
+            except ValueError:  # cut short by the crash: never confirmed to the PC either
+                break
+        return out
+
+    def drop(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+
+# Set when this runner is going down: turns on a PC are then left running.
+leaving = False
+
+
 @dataclass
 class RemoteRun:
     chat_id: str
     device_id: str
     launch: dict
+    journal: Journal
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     inputs: list[dict] = field(default_factory=list)
     acked: int = 0  # inputs the PC has confirmed
@@ -87,11 +125,14 @@ class RemoteRun:
 
     async def push(self, item: dict) -> None:
         async with self.changed:
+            self.journal.add({"in": item})
             self.inputs.append({"seq": len(self.inputs) + 1, **item})
             self.changed.notify_all()
 
     async def poll(self, after: int) -> list[dict]:
         """Everything after `after`; waits a while when there is nothing."""
+        if not self.picked_up:
+            self.journal.add({"up": True})
         self.last_seen, self.picked_up = time.time(), True
         for old in self.inputs[self.acked:after]:
             old.pop("data", None)  # confirmed: a pasted picture needn't stay in memory
@@ -151,6 +192,10 @@ class RemoteProc:
         self.stderr = asyncio.StreamReader(limit=1024 * 1024)
         self.returncode: int | None = None
         self._done = asyncio.Event()
+        self.tail = ""  # how far the PC's transcript got (pc_desktop.py)
+        self.lines = 0  # of stdout, already handled by the turn loop
+        self.turn_state: dict = {}  # of a restored turn
+        self.open_asks: list[tuple[str, dict]] = []  # of a restored turn: questions still unanswered
         self._watch = asyncio.create_task(self._watchdog())
 
     async def _watchdog(self) -> None:
@@ -181,6 +226,18 @@ class RemoteProc:
         else:
             self.stdin._send({"type": "kill"})
 
+    async def begun(self) -> None:
+        await self.stdin.drain()
+        self.run.journal.add({"begun": True})
+
+    @property
+    def stop_sent(self) -> bool:
+        return any(i["type"] == "kill" for i in self.run.inputs)
+
+    def handled(self, turn_state: dict) -> None:
+        self.lines += 1
+        self.run.journal.add({"n": self.lines, "state": turn_state})
+
     async def wait(self) -> int:
         await self._done.wait()
         return self.returncode
@@ -190,12 +247,15 @@ class RemoteProc:
         self.run.last_seen, self.run.picked_up = time.time(), True
         if seq <= self.run.received:
             return
+        self.run.journal.add({"out": {"seq": seq, **{k: body[k] for k in ("stdout", "stderr", "exit", "tail") if body.get(k) is not None}}})
         self.run.received = seq
         if self.returncode is not None:
             return
         for stream in ("stdout", "stderr"):
             if body.get(stream):
                 getattr(self, stream).feed_data(body[stream].encode())
+        if body.get("tail"):
+            self.tail = body["tail"]
         if body.get("exit") is not None:
             self.finish(int(body["exit"]))
 
@@ -209,17 +269,64 @@ def _post(api_url: str, token: str, path: str, body: dict) -> None:
     urlopen(req, timeout=10).close()
 
 
+def _register(run: RemoteRun) -> RemoteProc:
+    runs[run.id] = run
+    proc = procs[run.id] = RemoteProc(run)
+    proc._watch.add_done_callback(lambda _t: procs.pop(run.id, None))
+    return proc
+
+
+def restore(chat) -> RemoteProc | None:
+    """The turn this chat was in when the runner went down; None if there was none."""
+    entries = (journal := Journal(chat)).read()
+    if not any("begun" in e for e in entries):  # the PC never got the whole message
+        journal.drop()
+        return None
+    journal.begin(*entries)  # without a last line cut in half, which would spoil the next one
+    head = entries[0]
+    run = RemoteRun(chat_id=chat.id, device_id=head["device_id"], launch=head["launch"], journal=journal, id=head["run"])
+    run.inputs = [{"seq": i, **e["in"]} for i, e in enumerate((e for e in entries if "in" in e), 1)]
+    outs = [e["out"] for e in entries if "out" in e]
+    run.received = outs[-1]["seq"] if outs else 0
+    run.picked_up = bool(outs) or any("up" in e for e in entries)
+    proc = _register(run)
+    proc.stdin._closed = any(i["type"] == "eof" for i in run.inputs)
+    for e in entries:
+        if "n" in e:
+            proc.lines, proc.turn_state = e["n"], e["state"]
+    # not splitlines(): JSON may hold U+2028 and the like as they are
+    lines = "".join(o.get("stdout", "") for o in outs).split("\n")
+    lines = [line + "\n" for line in lines[:-1]] + lines[-1:]
+    asked: dict[str, dict] = {}
+    for line in lines[:proc.lines]:
+        if '"control_' in line:
+            event = json.loads(line)
+            if event.get("type") == "control_request" and event["request"].get("subtype") == "can_use_tool":
+                asked[event["request_id"]] = event["request"]
+            elif event.get("type") == "control_cancel_request":
+                asked.pop(event.get("request_id"), None)
+    for item in run.inputs:
+        for line in (item.get("data") or "").split("\n"):
+            if '"control_response"' in line:
+                asked.pop(json.loads(line).get("response", {}).get("request_id"), None)
+    proc.open_asks = list(asked.items())
+    proc.stdout.feed_data("".join(lines[proc.lines:]).encode())
+    proc.stderr.feed_data("".join(o.get("stderr", "") for o in outs).encode())
+    proc.tail = next((o["tail"] for o in outs if o.get("tail")), "")
+    if outs and outs[-1].get("exit") is not None:
+        proc.finish(int(outs[-1]["exit"]))
+    return proc
+
+
 async def start(chat, launch: dict) -> RemoteProc:
     """Offer a turn to the chat's PC. Raises ValueError with the reason if it
     is not connected."""
     meta = chat.meta
     for old in [r for r in runs.values() if r.chat_id == chat.id]:
         procs[old.id].finish(1)
-    run = RemoteRun(chat_id=chat.id, device_id=meta["pc"]["device_id"], launch=launch)
-    runs[run.id] = run
-    proc = RemoteProc(run)
-    procs[run.id] = proc
-    proc._watch.add_done_callback(lambda _t: procs.pop(run.id, None))
+    run = RemoteRun(chat_id=chat.id, device_id=meta["pc"]["device_id"], launch=launch, journal=Journal(chat))
+    run.journal.begin({"run": run.id, "device_id": run.device_id, "launch": launch})
+    proc = _register(run)
     try:
         for attempt in range(8):
             try:

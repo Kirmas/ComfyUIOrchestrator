@@ -622,6 +622,9 @@ class ClaudeProvider(Provider):
         if self.fast_for(chat.meta):
             settings["fastMode"] = True
         if not spec.isolated:
+            # Gmail, Home Assistant and the like: no use here, and their tool
+            # lists (250 names) came along with nearly every message.
+            settings["disableClaudeAiConnectors"] = True
             # A dev chat shares the working copy with other dev chats: a
             # PreToolUse hook asks the runner before any call that would change
             # files (edit_lock). Hooks run even where permissions auto-allow.
@@ -669,9 +672,7 @@ class ClaudeProvider(Provider):
                 chat.meta["session_started"] = True
                 chat.save_meta()
             chat.meta["model"] = e.get("model")
-            # claude.ai's own connectors come along with the user's login in a
-            # dev chat and routinely don't connect headless; they're not ours
-            # to warn about.
+            # claude.ai's own connectors are not ours to warn about.
             failed = [
                 s.get("name") for s in e.get("mcp_servers", [])
                 if s.get("status") != "connected" and not str(s.get("name", "")).startswith("claude.ai ")

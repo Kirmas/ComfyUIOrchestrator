@@ -68,6 +68,7 @@ import cli_updates
 import edit_lock
 import local_attachments
 import night as night_ops
+import pc_desktop
 import pc_link
 import quota_resume
 import soft_compact
@@ -348,6 +349,17 @@ class Chat:
         tmp.write_text(json.dumps(self.meta, indent=1))
         tmp.replace(self.dir / "meta.json")
 
+    async def append_history(self, events: list[dict]) -> None:
+        """What was said elsewhere (Claude Desktop), with its own times. Unlike
+        emit() it says nothing about the turn running here."""
+        with (self.dir / "events.jsonl").open("a") as f:
+            for event in events:
+                self.seq += 1
+                f.write(json.dumps({"seq": self.seq, **event}, ensure_ascii=False) + "\n")
+        self.meta["updated_at"] = max([self.meta.get("updated_at") or 0, *(e["ts"] for e in events)])
+        async with self.changed:
+            self.changed.notify_all()
+
     async def emit(self, event: dict) -> None:
         et = event.get("type")
         if et == "text" and event.get("origin") != "system":
@@ -378,6 +390,16 @@ class Chat:
                     if event["seq"] > after:
                         out.append(event)
         return out
+
+    def open_cards(self) -> set[str]:
+        """Questions on the page that nobody has answered."""
+        cards: set[str] = set()
+        for event in self.events_after(0):
+            if event["type"] in ("permission_request", "ask_user_question"):
+                cards.add(event["request_id"])
+            elif event["type"] in ("permission_decision", "ask_user_answer"):
+                cards.discard(event["request_id"])
+        return cards
 
     async def set_status(self, status: str, *, notify: bool = True) -> None:
         self.meta["status"] = status
@@ -445,7 +467,10 @@ async def mark_interrupted() -> None:
     # more. The CLI session file kept everything up to that point, so the
     # chat itself is fine -- only that turn needs re-asking.
     for chat in chats.values():
-        if chat.meta.get("status") in BUSY:
+        remote = pc_link.restore(chat) if chat.meta.get("kind") == "pc" and chat.meta.get("status") in BUSY else None
+        if remote:  # it never stopped: it runs on the PC, not here
+            chat.task = asyncio.create_task(run_turn(chat, "", resumed=remote))
+        elif chat.meta.get("status") in BUSY:
             await chat.emit({"type": "error", "text": "Runner restarted while this turn was running; it was cut short."})
             await chat.set_status("interrupted")
         pending_handoff = chat.meta.get("pending_handoff")
@@ -710,6 +735,8 @@ class PcProfile(Profile):
                 "permission_mode": self.mode_for(chat, provider),
                 "session_id": m["session_id"],
                 "resume": bool(m.get("session_started")),
+                "in_desktop": bool(m.get("desktop_id")),
+                "desktop_seen": m.get("desktop_seen"),
                 "system_prompt": spec.system_prompt,
                 "mcp_token": chat_mcp_token(m["api_token"], chat.id),
                 "files": m.get("pc_files", []),
@@ -722,7 +749,7 @@ class PcProfile(Profile):
 PROFILES: dict[str, Profile] = {p.kind: p for p in (ProjectProfile(), DevProfile(), PcProfile())}
 
 
-async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: str, request: dict) -> None:
+async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: str, request: dict, *, shown: bool = False) -> None:
     """Parks one can_use_tool question on the page and answers the CLI with
     whatever the person picks. Runs as its own task so the stdout reader
     keeps draining meanwhile.
@@ -733,7 +760,9 @@ async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: s
     picks, delivered back as request["input"] plus an "answers" dict keyed
     by each question's literal text (comma-joined labels for multiSelect;
     verified against a live `claude -p --input-format stream-json` run,
-    2026-10-01 -- the CLI then synthesizes the tool_result itself)."""
+    2026-10-01 -- the CLI then synthesizes the tool_result itself).
+
+    `shown`: the card is already on the page (a turn taken up after a restart)."""
     is_question = request.get("tool_name") == "AskUserQuestion" and request.get("requires_user_interaction")
     question = (
         {"type": "ask_user_question", "request_id": req_id, "input": request.get("input") or {}}
@@ -762,8 +791,10 @@ async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: s
     chat.pending[req_id] = future
     if "allowed_decisions" in request:
         chat.turn_state.setdefault("permission_choices", {})[req_id] = request["allowed_decisions"]
-    await chat.emit(question)
-    await chat.set_status("awaiting_approval")
+    if not shown:
+        await chat.emit(question)
+    if not shown or chat.meta.get("status") != "awaiting_approval":
+        await chat.set_status("awaiting_approval")
     try:
         decision = await future
     except asyncio.CancelledError:
@@ -966,9 +997,10 @@ async def end_process(proc) -> None:
         send(True)
 
 
-async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
+async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc_link.RemoteProc | None = None) -> None:
+    """`resumed`: a turn on a PC that went on while this runner restarted."""
     chat.stop_requested = False
-    chat.turn_state = {}
+    chat.turn_state = dict(resumed.turn_state) if resumed else {}
     seed = chat.meta.pop("seed_digest", None)
     if seed:
         chat.save_meta()
@@ -981,15 +1013,30 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     provider = provider_of(chat)
     proc = None
 
-    def ask(req_id: str, request: dict) -> None:
-        asks.append(asyncio.create_task(ask_permission(chat, proc, req_id, request)))
+    def ask(req_id: str, request: dict, *, shown: bool = False) -> None:
+        asks.append(asyncio.create_task(ask_permission(chat, proc, req_id, request, shown=shown)))
 
     try:
-        spec = profile.spec(chat)
-        paths = [chat.attachments_dir / name for name in images]
-        proc = await profile.spawn(chat, provider, spec, launch_text, paths)
-        chat.proc = proc
-        await provider.begin(chat, proc, spec, text, paths)
+        if resumed:
+            chat.proc = proc = resumed
+            chat.stop_requested = resumed.stop_sent
+            cards = chat.open_cards()
+            for req_id, request in resumed.open_asks:
+                ask(req_id, request, shown=req_id in cards)
+            # An MCP tool's card: the call that waited on it died with the runner.
+            for req_id in cards - {r for r, _ in resumed.open_asks}:
+                await chat.emit({"type": "permission_decision", "request_id": req_id, "decision": "cancelled"})
+            if not resumed.open_asks and chat.meta.get("status") != "running":
+                await chat.set_status("running")
+        else:
+            spec = profile.spec(chat)
+            paths = [chat.attachments_dir / name for name in images]
+            proc = await profile.spawn(chat, provider, spec, launch_text, paths)
+            chat.proc = proc
+            await provider.begin(chat, proc, spec, text, paths)
+        remote = proc if isinstance(proc, pc_link.RemoteProc) else None
+        if remote and not resumed:
+            await remote.begun()
 
         async def read_stderr():
             async for line in proc.stderr:
@@ -1001,8 +1048,11 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
-                continue
-            await provider.on_event(chat, proc, event, ask)
+                event = None
+            if event is not None:
+                await provider.on_event(chat, proc, event, ask)
+            if remote:
+                remote.handled(chat.turn_state)
         code = await proc.wait()
         await stderr_task
         if (chat.turn_state.get("expects_result") and not chat.turn_state.get("result_received")
@@ -1024,9 +1074,19 @@ async def run_turn(chat: Chat, text: str, images: list[str] = ()) -> None:
     finally:
         # A persistent app-server must not survive an exception/cancellation
         # in its protocol handler. Stop its entire process group, like Stop.
+        # Except on a PC when only this runner goes down: restore() takes it up.
+        if chat.meta["kind"] == "pc" and pc_link.leaving:
+            for task in asks:
+                task.cancel()
+            return
         if proc is not None and proc.returncode is None:
             await end_process(proc)
             await proc.wait()
+        if chat.meta["kind"] == "pc":
+            if tail := getattr(proc, "tail", ""):
+                chat.meta["desktop_seen"] = tail
+                chat.save_meta()
+            pc_link.Journal(chat).drop()
         chat.proc = None
         release_lease(chat)
         for task in asks:
@@ -1678,6 +1738,8 @@ async def remove_chat(chat: Chat) -> None:
     if chat.task:
         await asyncio.gather(chat.task, return_exceptions=True)
     chats.pop(chat.id, None)
+    if chat.meta.get("desktop_id"):
+        forgotten_desktop.add(chat.meta["desktop_id"])
     shutil.rmtree(chat.dir, ignore_errors=True)
 
 
@@ -2905,6 +2967,12 @@ async def pc_output(request: Request):
     if not run:
         return JSONResponse(GONE, status_code=404)
     body = await request.json()
+    if body.get("tail") and (chat := chats.get(run.chat_id)):  # before the PC compares again
+        chat.meta["desktop_seen"] = body["tail"]
+        if body.get("held") and not chat.meta.get("desktop_told"):
+            chat.meta["desktop_told"] = True
+            await chat.emit({"type": "desktop_stale"})
+        chat.save_meta()
     pc_link.procs[run.id].take_output(int(body["seq"]), body)
     return JSONResponse({"ok": True})
 
@@ -2947,6 +3015,78 @@ async def pc_task_result(request: Request):
     await chat.emit({"type": "text", "origin": "system", "text": "The code was sent back to the agent that asked." if asker
                      else f"The code was sent back: {chat.meta['pc_task']['results'][-1]['dir']}"})
     return JSONResponse({"ok": True, "delivered": bool(asker)})
+
+
+def bring_back(chat: Chat) -> None:
+    """Out of "done"; the caller saves."""
+    for key in ("done_at", "viewed_at", "desktop_archived"):
+        chat.meta.pop(key, None)
+    chat.meta["done"] = False
+
+
+forgotten_desktop = pc_desktop.Forgotten(CHATS_DIR.parent / "pc_desktop_forgotten.json")
+
+
+async def pc_desktop_list(request: Request):
+    """Claude Desktop's open chats on that PC -> the same chats here. Answers how
+    far each is known here, and which chats made here Desktop may lack."""
+    body = await request.json()
+    device_id, claude = request.path_params["device_id"], PROVIDERS["claude"]
+    mine = [c for c in chats.values() if c.meta["kind"] == "pc" and c.meta["pc"]["device_id"] == device_id]
+    forgotten, seen, listed = forgotten_desktop.all(), {}, set()
+    for d in body["chats"]:
+        if d["desktop_id"] in forgotten:
+            continue
+        listed.add(d["desktop_id"])
+        chat = next((c for c in mine if d["desktop_id"] == c.meta.get("desktop_id") or d["session_id"] == c.meta.get("session_id")), None)
+        if not chat:
+            model = d.get("model") if d.get("model") in claude.model_ids else claude.default_model
+            chat, err, _ = do_create_chat({
+                "kind": "pc", "title": str(d.get("title") or "")[:200], "model": model,
+                "effort": d.get("effort") if d.get("effort") in claude.efforts_for(model) else None,
+                "permission_mode": d.get("permissionMode"), "pc": {**body["pc"], "folder": d["folder"]},
+                "api_url": body.get("api_url"), "api_token": body.get("api_token"),
+            })
+            if not chat:
+                return JSONResponse({"detail": err}, status_code=400)
+            chat.meta.update(session_id=d["session_id"], session_started=True, desktop_seen="", from_desktop=True,
+                             created_at=d["updated_at"], updated_at=d["updated_at"])
+        m, before = chat.meta, json.dumps(chat.meta)
+        m["desktop_id"] = d["desktop_id"]
+        if m.get("status") not in BUSY:
+            m["session_id"] = d["session_id"]  # Desktop gives a chat a new one now and then
+        if m.get("from_desktop") and d.get("title"):
+            m["title"] = str(d["title"])[:200]
+        if m.pop("desktop_archived", None):
+            bring_back(chat)
+        if json.dumps(m) != before:
+            chat.save_meta()
+        seen[m["session_id"]] = m.get("desktop_seen")
+    for chat in mine:
+        m = chat.meta
+        if m.get("desktop_id") and m["desktop_id"] not in listed and not m.get("done") and m.get("status") not in BUSY:
+            m.update(done=True, done_at=now(), desktop_archived=True)
+            chat.save_meta()
+    ours = [c.meta["session_id"] for c in mine if c.meta.get("session_started") and not c.meta.get("desktop_id") and not c.meta.get("done")
+            and not c.meta.get("pc_task") and c.meta.get("status") not in BUSY]
+    return JSONResponse({"seen": seen, "ours": ours})
+
+
+async def pc_desktop_entries(request: Request):
+    body = await request.json()
+    chat = next((c for c in chats.values() if c.meta["kind"] == "pc" and c.meta["pc"]["device_id"] == request.path_params["device_id"]
+                 and c.meta.get("desktop_id") and c.meta.get("session_id") == request.path_params["session_id"]), None)
+    if not chat:
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    have = chat.meta.get("desktop_seen") or ""
+    fresh = pc_desktop.to_events([e for e in body["entries"] if e["ts"] > have])  # a repeated batch adds nothing
+    if fresh:
+        await chat.append_history(fresh)
+        chat.meta.pop("desktop_told", None)
+        bring_back(chat)  # someone went on with it
+    chat.meta["desktop_seen"] = max(have, body["seen"])
+    chat.save_meta()
+    return JSONResponse({"ok": True})
 
 
 async def create_pc_task(request: Request):
@@ -3059,6 +3199,7 @@ async def lifespan(app):
     limits_poller = asyncio.create_task(limits_scheduler())
     sweeper = asyncio.create_task(done_chat_sweeper())
     yield
+    pc_link.leaving = True
     for t in list(_quota_timers.values()):
         t.cancel()
     _quota_timers.clear()
@@ -3080,6 +3221,8 @@ routes = [
     Route("/pc/{device_id}/runs", pc_runs, methods=["GET"]),
     Route("/pc/{device_id}/runs/{run_id}/input", pc_input, methods=["GET"]),
     Route("/pc/{device_id}/runs/{run_id}/output", pc_output, methods=["POST"]),
+    Route("/pc/{device_id}/desktop", pc_desktop_list, methods=["POST"]),
+    Route("/pc/{device_id}/desktop/{session_id}", pc_desktop_entries, methods=["POST"]),
     Route("/pc/{device_id}/chats/{chat_id}", pc_chat, methods=["GET"]),
     Route("/pc/{device_id}/chats/{chat_id}/files/{fid}/{name}", pc_file, methods=["GET"]),
     Route("/pc/{device_id}/chats/{chat_id}/task", pc_task_source, methods=["GET"]),
