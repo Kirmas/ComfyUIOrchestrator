@@ -3089,6 +3089,18 @@ async def pc_desktop_entries(request: Request):
     return JSONResponse({"ok": True})
 
 
+def pc_task_settings(body: dict) -> dict:
+    """Model, effort and fast mode of a new PC task: the ones named, else those
+    of the chat that asks, else the usual default. An effort chosen for the
+    asker's model isn't carried over to a different, named one."""
+    named = {k: body[k] for k in ("model", "effort") if body.get(k)}
+    asker = chats.get(body.get("from_chat") or "")
+    claude = PROVIDERS["claude"]  # the only one that runs on the PC
+    if "model" in named or not asker or provider_of(asker) is not claude or claude.model_for(asker.meta) not in claude.model_ids:
+        return named
+    return {"model": claude.model_for(asker.meta), "effort": claude.effort_for(asker.meta), "fast_mode": asker.meta.get("fast_mode"), **named}
+
+
 async def create_pc_task(request: Request):
     """A dev agent hands a folder and a brief to Claude on the PC (scripts/pc_task.py).
     With chat_id, the next round of an earlier task: same chat, same folder there."""
@@ -3108,6 +3120,13 @@ async def create_pc_task(request: Request):
             return JSONResponse({"detail": "No such task chat"}, status_code=404)
         if chat.meta.get("status") in BUSY:
             return JSONResponse({"detail": "That task is still being worked on; send it a message instead"}, status_code=409)
+        # The next round keeps the chat's settings unless others are named.
+        provider, model, effort = provider_of(chat), body.get("model"), body.get("effort")
+        if model and model not in provider.model_ids:
+            return JSONResponse({"detail": f"Unknown model: {model!r}"}, status_code=400)
+        if effort and effort not in provider.efforts_for(model or provider.model_for(chat.meta)):
+            return JSONResponse({"detail": f"No effort level {effort!r}"}, status_code=400)
+        chat.meta.update({k: v for k, v in (("requested_model", model), ("effort", effort)) if v})
         chat.meta["pc_task"].update(source)
     else:
         name = str(body.get("name") or root.name)[:80]
@@ -3116,7 +3135,7 @@ async def create_pc_task(request: Request):
         last = max((c for c in chats.values() if c.meta["kind"] == "pc"), key=lambda c: c.meta.get("updated_at") or 0, default=None)
         mode = "auto" if last and last.meta.get("permission_mode") == "auto" else "acceptEdits"
         chat, err, code = do_create_chat({
-            **{k: body.get(k) for k in ("model", "effort", "api_url", "api_token")},
+            **{k: body.get(k) for k in ("api_url", "api_token")}, **pc_task_settings(body),
             "kind": "pc", "title": name, "permission_mode": mode, "pc": pc,
             "pc_task": {"name": name, "key": re.split(r"[\\/]", str(pc.get("folder") or ""))[-1], **source},
         })

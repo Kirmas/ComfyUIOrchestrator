@@ -11,6 +11,13 @@ YOUR chat, with the path they were saved to and whether anything changed here
 meanwhile. Nothing is applied by itself. The person sees the task as a "PC" chat
 and answers its Allow / Deny questions there.
 
+Choose the model for the task (--model; both names always mean the newest one):
+    sonnet  simple and clear: install or update a plugin, collect logs, build
+            and report, a small edit already spelled out in the brief
+    opus    hard or unclear: C++ / Unreal compile errors, hunting a bug, design,
+            anything where a wrong guess costs the person's time
+Without --model the task takes the model, effort and fast mode of YOUR chat.
+
 Uses ORCH_API_URL, ORCH_API_TOKEN and ORCH_CHAT_ID, which the runner sets in a
 dev chat.
 """
@@ -57,8 +64,8 @@ def main() -> None:
     ap.add_argument("--name", help="the task's name = its folder on the PC (default: the folder's name)")
     ap.add_argument("--chat", help="an earlier task's chat id: another round of it")
     ap.add_argument("--pc", help="which PC (id from --list), if several are connected")
-    ap.add_argument("--model")
-    ap.add_argument("--effort")
+    ap.add_argument("--model", choices=["sonnet", "opus"], help="sonnet: simple, clear tasks; opus: hard or unclear ones (default: as in your chat)")
+    ap.add_argument("--effort", help="default: as in your chat, or the model's own if --model is given")
     a = ap.parse_args()
     if a.list:
         for c in call("GET", "/api/bridge/clients"):
@@ -72,7 +79,7 @@ def main() -> None:
         "pc_client_id": a.pc, "chat_id": a.chat, "from_chat": os.environ.get("ORCH_CHAT_ID"), "name": a.name or root.name,
         "root": str(root), "brief": a.brief.read_text("utf-8"), "zip": base64.b64encode(pack(root)).decode(),
         "model": a.model, "effort": a.effort})
-    print(f"Task given: PC chat {chat['id']} ({chat['title']}). The result comes as a message in this chat; end your turn, don't wait.")
+    print(f"Task given: PC chat {chat['id']} ({chat['title']}), model {chat['requested_model']}. The result comes as a message in this chat; end your turn, don't wait.")
 
 
 if __name__ == "__main__":

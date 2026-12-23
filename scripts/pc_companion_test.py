@@ -525,13 +525,15 @@ async def main() -> None:
         (root / "sub").mkdir(parents=True)
         for name in ("a.txt", "b.txt", "gone.txt", "sub/c.txt"):
             (root / name).write_text(name)
-        dev = (await http.post("/api/agent-chats", json={"kind": "dev"})).json()
+        dev = (await http.post("/api/agent-chats", json={"kind": "dev", "model": "sonnet", "effort": "low"})).json()
         (TMP / "brief.md").write_text("[task] fix a")
         run = await asyncio.to_thread(subprocess.run, [sys.executable, REPO / "scripts/pc_task.py", "--dir", root, "--brief", TMP / "brief.md"], capture_output=True, text=True,
                              env={**os.environ, "ORCH_API_URL": BASE, "ORCH_API_TOKEN": TOKEN, "ORCH_CHAT_ID": dev["id"]})
         check(run.returncode == 0, "pc_task.py gives a task " + run.stderr)
         task_id = run.stdout.split("PC chat ")[1].split()[0]
         check((await http.get(f"/api/agent-chats/{task_id}")).json()["permission_mode"] == "auto", "a task follows the mode used on the PC")
+        task = (await http.get(f"/api/agent-chats/{task_id}")).json()
+        check((task["requested_model"], task["effort"]) == ("sonnet", "low"), "a task without a model takes the asking chat's settings")
         (root / "a.txt").write_text("changed here too")
 
         async def returned():
