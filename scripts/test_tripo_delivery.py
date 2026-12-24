@@ -1,5 +1,6 @@
 """Offline regression tests for budget admission, crash recovery and asset delivery."""
 import asyncio
+import io
 import os
 import sys
 import tempfile
@@ -13,11 +14,30 @@ os.environ.update(DATABASE_URL="sqlite+aiosqlite:///"+scratch.name+"/test.db", M
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 import httpx
+from PIL import Image
 from sqlalchemy import select
 from app.core import tripo_jobs as studio
 from app.core.storage import get_storage
 from app.db.base import Base, async_session_maker, engine
 from app.db.models import Asset, Node, Project, Track, TripoDelivery
+
+
+class TestImages(unittest.TestCase):
+    def test_multiview_images_node(self):
+        from app.core import tripo_nodes
+        from app.core.job_backend import AssetInput
+        self.assertEqual([f["name"] for f in tripo_nodes.fields("multiview_images")], ["image"])
+        args = tripo_nodes.arguments("multiview_images", {"image": AssetInput(asset_id="x", kind="image", mime_type="image/png")})
+        self.assertEqual(args, {"image_id": "asset:x"})
+
+    def test_oversized_picture_is_shrunk(self):
+        out = io.BytesIO()
+        Image.effect_noise((600, 400), 80).convert("RGB").save(out, "PNG")
+        data = out.getvalue()
+        small = studio.fit_image(data, "image/png", limit=50_000)
+        self.assertLessEqual(len(small), 50_000)
+        self.assertEqual(Image.open(io.BytesIO(small)).format, "PNG")
+        self.assertIs(studio.fit_image(data, "image/png"), data)
 
 
 class TestDelivery(unittest.IsolatedAsyncioTestCase):

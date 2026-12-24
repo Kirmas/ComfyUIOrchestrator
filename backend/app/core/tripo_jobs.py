@@ -1,5 +1,6 @@
 """Studio submissions and downloads are owned by the API worker, independently of the MCP request."""
 import asyncio
+import io
 import json
 import logging
 import time
@@ -9,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import jsonschema
+from PIL import Image, ImageOps
 from sqlalchemy import select, update
 
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
@@ -22,6 +24,8 @@ from app.db.models import Asset, Node, NodeStatus, Track, TripoBudget, TripoDeli
 
 log = logging.getLogger(__name__)
 IMAGE = {"generate_multiview_images", "split_image", "upscale_image"}
+IMAGE_MIMES = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
+IMAGE_LIMIT = 20 * 1024**2
 MODELING = {"text_to_model", "image_to_model", "multiview_to_model"}
 FETCH = {"get_model_asset": "model", "get_image_asset": "image", "get_motion_asset": "motion", "get_model_export": "export"}
 FIXED = {**dict.fromkeys(FETCH, 0), "complete_model": 0, "import_model": 0, "copy_model": 0, "export_model": 0, "generate_multiview_images": 0,
@@ -168,7 +172,7 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
                     info["workflow_id"] = str(node.id)
                     node.status = NodeStatus.running
                     node.error = None
-                    node = await _claim_new_output_cell(db, node, True)
+                    node = await _claim_new_output_cell(db, node, workflow not in tripo_nodes.PICKER_OPS)
                 job = TripoDelivery(chat_id=chat, tool=op, intent=key, node_id=node.id, project_id=track.project_id,
                                     arguments=args, estimate=estimate, budgeted=reserved, state="queued", result=info, next_check=0)
                 db.add(job)
@@ -187,6 +191,29 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
         approved = True
 
 
+def fit_image(data: bytes, mime: str, limit: int | None = None) -> bytes:
+    """A smaller copy of a picture too big for Studio's upload; the asset itself is untouched."""
+    limit = limit or IMAGE_LIMIT
+    if len(data) <= limit:
+        return data
+    image = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    fmt = IMAGE_MIMES[mime]
+    if fmt == "JPEG" and image.mode not in ("RGB", "L"):
+        image = image.convert("RGB")
+    elif image.mode == "P":
+        image = image.convert("RGBA")
+    scale = 1.0
+    while True:
+        # File size roughly follows pixel count; the margin makes one pass the usual case.
+        scale *= (limit / len(data)) ** 0.5 * 0.95
+        size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+        out = io.BytesIO()
+        image.resize(size, Image.LANCZOS).save(out, fmt, quality=95)
+        data = out.getvalue()
+        if len(data) <= limit or size == (1, 1):
+            return data
+
+
 async def upload_local(asset_id, model=False):
     async with async_session_maker() as db:
         asset = await db.get(Asset, uuid.UUID(asset_id))
@@ -201,13 +228,15 @@ async def upload_local(asset_id, model=False):
                 pass
         data = await asyncio.to_thread(get_storage().get_object, asset.storage_key)
         mime = asset.mime_type
+    if not model and mime in IMAGE_MIMES:
+        data = await asyncio.to_thread(fit_image, data, mime)
     if model:
         fmt = {"model/fbx": "fbx", "model/gltf-binary": "glb", "model/stl": "stl", "model/obj": "obj"}.get(mime)
         if not fmt or not 0 < len(data) <= 100*1024**2:
             raise ValueError("Unsupported model format or size")
         op, args, content_type = "create_model_upload_grant", {"format": fmt}, "application/octet-stream"
     else:
-        if mime not in ("image/jpeg", "image/png", "image/webp") or not 0 < len(data) <= 20*1024**2:
+        if mime not in IMAGE_MIMES or not 0 < len(data) <= IMAGE_LIMIT:
             raise ValueError("Unsupported reference image format or size")
         op, args, content_type = "create_image_upload_grant", {"content_type": mime}, mime
     grant = (await call(op, {**args, "size_bytes": len(data)}))["upload_grant"]
@@ -286,7 +315,9 @@ async def prepare(job, db=None):
     if is_local(args.get("image_id")):
         aid = args.pop("image_id")[6:]
         asset = await db.get(Asset, uuid.UUID(aid))
-        rid = (asset.meta or {}).get("tripo_id") if asset else None
+        meta = (asset.meta or {}) if asset else {}
+        # A picture Studio made, or one already uploaded to it, is named by its image ID.
+        rid = meta.get("tripo_id") or meta.get("tripo_uploaded_image_id")
         if rid and job.tool in IMAGE:
             try:
                 await call("get_image_asset", {"image_id": rid})
@@ -404,7 +435,7 @@ async def deliver(db, job, task):
         declared = file.headers.get("content-type", "").split(";")[0]
         mime, asset_kind = resolve_upload(file.content, declared)
         node = await db.get(Node, job.node_id, populate_existing=True)
-        in_cell = node and node.node_type == "asset.single" and node.status != NodeStatus.discarded
+        in_cell = node and node.node_type in ("asset.single", "asset.select") and node.status != NodeStatus.discarded
         prefix = f"projects/{job.project_id}"
         if in_cell:
             prefix += f"/nodes/{node.id}"
@@ -418,7 +449,8 @@ async def deliver(db, job, task):
             **({node_metadata.KEY: job.result[node_metadata.KEY]} if job.result.get(node_metadata.KEY) else {}),
         }
         db.add(Asset(id=aid, node_id=node.id if in_cell else None, project_id=None if in_cell else job.project_id,
-                     storage_key=key, mime_type=mime, kind=asset_kind, selected=True, meta=meta))
+                     storage_key=key, mime_type=mime, kind=asset_kind,
+                     selected=not (in_cell and node.node_type == "asset.select"), meta=meta))
         if in_cell:
             node.status = NodeStatus.done
         else:

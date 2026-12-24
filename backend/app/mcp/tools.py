@@ -2008,7 +2008,8 @@ async def tripo_import_fbx(chat_id: str, node_id: uuid.UUID, asset_id: uuid.UUID
 async def tripo_run_workflow(chat_id: str, track_id: uuid.UUID, step_index: int, operation: str,
                              idempotency_key: str, params: dict, inputs: list[dict] | None = None) -> dict:
     """Create or reuse a visible Tripo workflow at this grid position and run it once.
-    Use for uv_unwrap, texture_model or generate_pbr. Mesh generation also has dedicated Smart Low Poly and High Poly tools.
+    Use for uv_unwrap, texture_model, generate_pbr or multiview_images (one picture in, four
+    views out as candidates to pick from). Mesh generation also has dedicated Smart Low Poly and High Poly tools.
     Inputs follow create_node's cell_index convention, in project view order Front, Left, Right, Back.
     Model-processing nodes take the mesh first. Saves results in a bound output cell.
     Reuse the intent key on a retry. For other Studio operations use tripo_submit."""

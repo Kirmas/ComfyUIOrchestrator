@@ -21,8 +21,11 @@ OPS = {
     "texture_image": "Tripo · Image Texture",
     "texture_text": "Tripo · Text Texture",
     "generate_pbr": "Tripo · PBR",
+    "multiview_images": "Tripo · Views from Image",
 }
 PREFIX = "native.tripo_"
+# Their results are alternatives for the person to pick from, not one finished output.
+PICKER_OPS = {"multiview_images"}
 VIEWS = ("front", "left", "right", "back")
 SMART_VERSIONS = {
     "P2.0": ("Nexus-v2.0-20260801", True, 25000, 50000),
@@ -38,7 +41,7 @@ PLANS = ("Basic", "Starter", "Pro", "Advanced", "Max")
 # Minimum plan per Studio credit-rules.md ("unavailable" rows only; soft/uncertain rules are not blocked).
 OPTION_MIN_PLAN = {"P2.0": "Starter"}
 OP_MIN_PLAN = {"uv_unwrap": "Pro", "smart_low_poly_multiview": "Starter", "high_poly_multiview": "Starter"}
-TOOL_MIN_PLAN = {"uv_unwrap": "Pro", "segment_model": "Starter", "upscale_image": "Starter", "multiview_to_model": "Starter"}
+TOOL_MIN_PLAN = {"generate_multiview_images": "Starter", "uv_unwrap": "Pro", "segment_model": "Starter", "upscale_image": "Starter", "multiview_to_model": "Starter"}
 
 
 def plan_error(tool, args, plan):
@@ -70,15 +73,17 @@ def provider_tool(op):
         return GENERATORS[op][1]
     if op in TEXTURERS:
         return "texture_model"
+    if op == "multiview_images":
+        return "generate_multiview_images"
     return op
 
 
 def fields(op):
     result = []
     family, tool = GENERATORS.get(op, (None, op))
-    if not family:
+    if not family and op != "multiview_images":
         result.append(dict(name="mesh", type="file", label="Mesh", required=True))
-    if tool == "image_to_model" or op == "texture_image":
+    if tool == "image_to_model" or op in ("texture_image", "multiview_images"):
         result.append(dict(name="image", type="image", label="Image", required=True))
     if tool in ("multiview_to_model", "texture_model"):
         result.extend(dict(name=v, label=v.title(), type="image", required=v == "front") for v in VIEWS)
@@ -168,7 +173,7 @@ def arguments(op, values, with_assets=True):
             if name == "mesh":
                 args["source_model_id"] = "asset:" + value.asset_id
             elif name == "image":
-                args["image_key"] = "asset:" + value.asset_id
+                args["image_id" if op == "multiview_images" else "image_key"] = "asset:" + value.asset_id
             else:
                 views[{"left":"right", "right":"left"}.get(name, name)] = "asset:" + value.asset_id
         if op == "texture_model":

@@ -24,3 +24,8 @@ Test: `scripts/glb_meshopt_test.py`.
 **Unreal grooms are stored Unreal-side up (2026-11-22):** the Groom Exporter writes points the way Unreal reads them -- Z up, **Y negated**, cm -- while Blender's Alembic importer assumes Y-up, so a groom came out lying down and mirrored. A file carrying the signature `Groom Exporter` gets `_UE_GROOM_TO_BLENDER` (imported (x,y,z) -> (x,-z,-y)) before the usual Z-up->Y-up; the bridge add-on does the same (+ cm -> scene units) when such a file is imported back into Blender. Test: `scripts/groom_axes_test.py`.
 
 **Cache gotcha (2026-11-22):** `/view` is served `Cache-Control: immutable`, so a changed converter's output under the same URL is never fetched by a browser that already has the old one (the groom stayed one flat colour). `mesh_view.VIEW_VERSION` names the cache dir AND is the `?v=` of the view URL; **bump it whenever a converter's output changes**. The frontend's thumbnail-still key includes it too. Blender scenes open and export every shown format (glb, fbx, stl, abc; obj export-only): hair survives only an `abc` export.
+
+**Tripo pictures**: Studio takes at most 20 MB per image, so `tripo_jobs.upload_local`
+sends a shrunken copy of a bigger one (`fit_image`); the asset is untouched.
+`native.tripo_multiview_images` (one picture → four views) lands in an
+`asset.select` picker, not `asset.single` (`tripo_nodes.PICKER_OPS`).
