@@ -59,3 +59,13 @@ app uses to serve the frontend). `Pillow`/`python-multipart` were bumped for the
 same reason. Note fastapi 0.140 represents included routers as `_IncludedRouter`
 objects rather than flattening them into `app.routes` — route *counts* look
 wildly different, but routing is unchanged.
+
+## Google batch and the chat's Google allowance
+
+- `run_nodes_batch` / the `batch` field of `native.google_image` use Gemini's Batch API (half price, up to 24 h).
+  `core/google_batch.py` has its own loop: batch jobs are `running` Job rows marked `gbatch:<id>` and never
+  enter the in-process queue (its few slots would be blocked for hours). Creating a batch isn't idempotent:
+  a cut-off submission is adopted by display name, never resent.
+- `core/google_budget.py`: `google_chat_budget` sets the person-approved dollars; `run_node`, `rerun_node` and
+  `run_nodes_batch` reserve from it (5% overrun allowed), otherwise one Allow card. Settled at the real price.
+- Test: `scripts/google_batch_test.py` (Google faked; the real API has not been exercised by it).

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import google_batch
 from app.core.agent_task import TaskError, existing_agent_task, revise_agent_task
 from app.core import node_metadata
 from app.core.asset_types import (
@@ -1286,6 +1287,11 @@ async def generate_node(node_id: uuid.UUID, request: Request, db: AsyncSession =
             "split another node's own row-span apart. Move things around manually first.",
         )
 
+    if google_batch.wants_batch(node):
+        await google_batch.create(db, [node])
+        await db.refresh(node)
+        return node
+
     node.status = NodeStatus.queued
     await db.commit()
     await power_manager.on_new_node_job(
@@ -1430,6 +1436,11 @@ async def reroll_node(node_id: uuid.UUID, request: Request, db: AsyncSession = D
         *(_node_event(out_id, NodeStatus.discarded) for out_id in old_output_ids),
         _node_event(new_node.id, new_node.status),
     )
+
+    if google_batch.wants_batch(new_node):
+        await google_batch.create(db, [new_node])
+        await db.refresh(new_node)
+        return new_node
 
     await power_manager.on_new_node_job(
         str(new_node.id),

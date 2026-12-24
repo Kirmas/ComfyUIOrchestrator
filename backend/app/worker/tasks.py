@@ -11,7 +11,7 @@ from sqlalchemy import delete, select, update
 
 from app.core import node_metadata, node_watch
 from app.config import get_settings
-from app.core import dispatch_stats, dispatcher, push
+from app.core import dispatch_stats, dispatcher, google_batch, google_budget, push
 from app.core.asset_types import (
     SelectAssetNode,
     SingleAssetNode,
@@ -832,6 +832,7 @@ async def _materialize_job_result(
             )
         )
 
+    await google_budget.settle(db, node.id, assets)
     job.status = JobStatusEnum.done
     job.error = None
     job.progress = 100
@@ -1170,6 +1171,7 @@ async def _finalize_node_if_done(db, node_id, project_id: str) -> None:
     if not jobs or any(j.status in (JobStatusEnum.pending, JobStatusEnum.running, JobStatusEnum.waiting_for_backend) for j in jobs):
         return
 
+    await google_budget.release(db, node_id)
     node = await db.get(Node, node_id)
     any_done = any(j.status == JobStatusEnum.done for j in jobs)
     any_error = any(j.status == JobStatusEnum.error for j in jobs)
@@ -1410,6 +1412,8 @@ async def recover_orphaned_jobs() -> None:
             track = await db.get(Track, node.track_id) if node else None
             project_id = str(track.project_id) if track else None
 
+            if google_batch.is_batch_job(job):
+                continue  # waits on Google; google_batch.worker carries it on
             if node_metadata.is_self_run(job.input_metadata):
                 # Claimed by an interactive chat: the chat owns it and will call
                 # finish_task(task_id=node_id, ...) when ready. Leave it running.

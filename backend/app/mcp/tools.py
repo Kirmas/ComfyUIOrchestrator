@@ -24,6 +24,7 @@ from PIL import Image as PILImage
 from sqlalchemy import select
 
 from app.core.node_types import slot_fields
+from app.core import google_budget, google_nodes
 from app.core import tripo_jobs as studio
 from app.core import node_watch
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
@@ -764,6 +765,9 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
         _check_chat_id(target_chat)
         return await _post("/api/agent-tasks/claim", {"node_id": node_id, "chat_id": target_chat})
     use_api = backend == "api" or (node.get("node_type") or "").startswith("native.google_")
+    admitted = None
+    if session_mode != "auto":
+        admitted = await _admit_google(node, chat_id, variants)
     if use_api and session_mode == "auto":
         node = await _get(f"/api/nodes/{node_id}")
         track = await _get(f"/api/tracks/{node['track_id']}")
@@ -789,7 +793,12 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
             f"/api/nodes/{node_id}",
             {"requested_variants": variants, "use_api": use_api, "backend_mode": "auto"},
         )
-    run = await _post(f"/api/nodes/{node_id}/generate")
+    try:
+        run = await _post(f"/api/nodes/{node_id}/generate")
+    except Exception:
+        if admitted:
+            await _release_google([admitted])
+        raise
     out = {"blocked": False, "node_id": node_id, "status": run["status"],
            "requested_variants": run["requested_variants"]}
     if run.get("reused_agent_task"):
@@ -804,6 +813,70 @@ async def run_node(node_id: str, variants: int = 1, backend: str = "comfy", sess
     else:
         out["hint"] = "No chat_id given: nobody will wake you when this finishes. Pass chat_id, or notify_when_done."
     return out
+
+
+async def _admit_google(node: dict, chat_id: str, variants: int) -> uuid.UUID | None:
+    """A paid Google run must fit this chat's approved allowance or get an Allow card."""
+    op = (node.get("node_type") or "").removeprefix("native.google_")
+    if op not in google_nodes.OPS:
+        return None
+    chat = _tripo_chat() or chat_id
+    _check_chat_id(chat)
+    node_id = uuid.UUID(node["id"])
+    price = google_nodes.estimate(op, node.get("params") or {})
+    await google_budget.admit(chat, [(node_id, price, max(1, variants))], what=op)
+    return node_id
+
+
+async def _release_google(node_ids: list) -> None:
+    async with async_session_maker() as db:
+        for node_id in node_ids:
+            await google_budget.release(db, node_id)
+        await db.commit()
+
+
+@mcp_server.tool()
+async def run_nodes_batch(node_ids: list[str], chat_id: str) -> dict:
+    """Run several Google image nodes through Google's Batch API: HALF the
+    price, but the results take anything from minutes to 24 hours. Use it when
+    nobody needs the pictures right away; send all of them in one call. Set up
+    each node first (prompt, model, size, references; requested variants). A
+    node that needs another one's picture goes in a later call. One Allow card
+    or the chat's Google allowance covers the whole call. You are messaged as
+    nodes finish -- don't poll."""
+    _check_chat_id(chat_id)
+    chat = _tripo_chat() or chat_id
+    items = []
+    for node_id in dict.fromkeys(node_ids):
+        node = await _get(f"/api/nodes/{node_id}")
+        if node.get("node_type") != "native.google_image":
+            raise ValueError(f"{node_id}: only Google image nodes can be batched")
+        price = google_nodes.estimate("image", {**(node.get("params") or {}), "batch": True})
+        items.append((uuid.UUID(node_id), price, max(1, node.get("requested_variants") or 1)))
+    await google_budget.admit(chat, items, what=f"Batch, {len(items)} nodes")
+    try:
+        out = await _post("/api/google/batch", {"node_ids": [str(n) for n, _, _ in items], "chat_id": chat})
+    except Exception:
+        await _release_google([n for n, _, _ in items])
+        raise
+    node_watch.watch([str(n) for n, _, _ in items], chat_id)
+    return out
+
+
+@mcp_server.tool()
+async def google_chat_budget(chat_id: str, total_limit_usd: float | None = None) -> dict:
+    """Read this chat's Google allowance. When the person names a sum they allow
+    ("no more than $5 of Google"), set it once: they confirm on an Allow card.
+    It is cumulative and zero disables it. Runs inside it need no card (up to 5%
+    over is fine); without a limit, or above it, every run asks. A limit is
+    permission for requested work, not a request to generate."""
+    authenticated = _tripo_chat()
+    studio.check_chat(chat_id, authenticated)
+    if total_limit_usd is None:
+        return await google_budget.status(chat_id)
+    if total_limit_usd and not authenticated:
+        raise ValueError("A chat-bound MCP connection is required to set a budget")
+    return await google_budget.set_limit(chat_id, total_limit_usd)
 
 
 @mcp_server.tool()
@@ -870,14 +943,26 @@ async def get_runs_status(node_ids: list[str]) -> list[dict]:
 
 
 @mcp_server.tool()
-async def rerun_node(node_id: str) -> dict:
+async def rerun_node(node_id: str, chat_id: str = "") -> dict:
     """Re-roll a failed or orphaned node: discards the old attempt and its
     outputs, then queues a fresh one with the same inputs and params.
 
     Agent tasks can survive a server restart in their existing chat. If that
     chat is active or scheduled to resume after a quota reset, wait for it.
     """
-    return await _post(f"/api/nodes/{node_id}/reroll")
+    node = await _get(f"/api/nodes/{node_id}")
+    admitted = await _admit_google(node, chat_id, node.get("requested_variants") or 1)
+    try:
+        new = await _post(f"/api/nodes/{node_id}/reroll")
+    except Exception:
+        if admitted:
+            await _release_google([admitted])
+        raise
+    if admitted:
+        async with async_session_maker() as db:
+            await google_budget.move(db, admitted, uuid.UUID(new["id"]))
+            await db.commit()
+    return new
 
 
 @mcp_server.tool()

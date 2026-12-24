@@ -23,6 +23,7 @@ from app.core.queue import job_queue
 from app.mcp import tools  # noqa: F401 -- importing registers the MCP tools
 from app.mcp.client import set_app
 from app.mcp.server import mcp_server
+from app.core.google_batch import worker as google_batch_worker
 from app.core.tripo_jobs import worker as tripo_worker
 from app.worker.tasks import recover_orphaned_jobs
 
@@ -63,6 +64,7 @@ async def lifespan(app: FastAPI):
     from app.core.tripo_account import watch
     studio_watch = asyncio.create_task(watch())
     delivery_task = asyncio.create_task(tripo_worker())
+    batch_task = asyncio.create_task(google_batch_worker())
     heartbeat_task = asyncio.create_task(heartbeat_loop())
     loop_watch_task = asyncio.create_task(loop_watch())
     comfy_log_task = asyncio.create_task(comfy_log_loop())
@@ -78,6 +80,7 @@ async def lifespan(app: FastAPI):
     studio_watch.cancel()
     delivery_task.cancel()
     await asyncio.gather(studio_watch, delivery_task, return_exceptions=True)
+    batch_task.cancel()
     heartbeat_task.cancel()
     loop_watch_task.cancel()
     comfy_log_task.cancel()

@@ -887,3 +887,32 @@ class TripoDelivery(Base):
     next_check: Mapped[float] = mapped_column(Float, default=0)
     detail: Mapped[str | None] = mapped_column(Text)
     __table_args__ = (UniqueConstraint("chat_id", "tool", "intent"),)
+
+
+class GoogleBudget(Base):
+    """A chat's person-approved Google allowance, in dollars."""
+    __tablename__ = "google_budgets"
+    chat_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    ceiling: Mapped[float] = mapped_column(Float)
+    spent: Mapped[float] = mapped_column(Float)
+
+
+class GoogleCharge(Base):
+    """What a running node still holds of its chat's allowance."""
+    __tablename__ = "google_charges"
+    node_id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True)
+    chat_id: Mapped[str] = mapped_column(String(36))
+    per_job: Mapped[float] = mapped_column(Float)
+    jobs: Mapped[int] = mapped_column(Integer)
+
+
+class GoogleBatch(Base):
+    """One Gemini Batch API job: several grid jobs waiting on Google together."""
+    __tablename__ = "google_batches"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    chat_id: Mapped[str | None] = mapped_column(String(36))
+    model: Mapped[str] = mapped_column(String(80))
+    job_ids: Mapped[list] = mapped_column(JSONVariant)
+    state: Mapped[str] = mapped_column(String(16))  # queued, submitting, polling, done
+    name: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
