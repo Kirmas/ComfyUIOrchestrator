@@ -196,6 +196,12 @@ def self_run():
     check(client.get(f"/api/assets/{mesh['id']}/file").status_code == 200, "the handed-in asset still exists")
     again = mcp_call("finish_task", task_id=node["id"], asset_ids=[mask["id"]], message="revised")
     check(again.get("replaced_existing") is True, f"a second finish_task replaces the result: {again}")
+    out_id = out_nodes[0]["node_id"]
+    for ids, kind in (([mesh["id"], mask["id"]], "asset.select"), ([mask["id"]], "asset.single")):
+        mcp_call("finish_task", task_id=node["id"], asset_ids=ids, message="again")
+        cell = ok(client.get(f"/api/nodes/{out_id}"))["node_type"]
+        count = len(ok(client.get(f"/api/nodes/{out_id}/outputs")))
+        check(cell == kind and count == len(ids), f"{len(ids)} file(s) replace the result as {cell}")
     node, *_ = make_task("Claim then cancel")
     claim = mcp_call("run_node", node_id=node["id"], chat_id=own_chat, in_current_chat=True)
     check(claim.get("status") == "running", f"second node claimed: {claim}")

@@ -6,7 +6,9 @@ optional) take any asset; the person writes `instruction`; running it opens an
 ordinary **project chat** (visible in the Agent tab, followable and stoppable
 there), gives it the task and the input assets' **ids**, and waits. Whatever the
 agent passes to the MCP tool `finish_task` becomes the node's output (several =
-an `asset.select` picker). The node never touches Blender itself; the agent
+an `asset.select` picker;
+a replacing `finish_task` re-types the cell by the new count -- an `asset.single`
+holding two files draws nothing). The node never touches Blender itself; the agent
 uses the same MCP tools any project chat has (`scene_*`, `view_asset`).
 
 - **How it plugs into the worker** (`worker/tasks.py run_variant_job`), via

@@ -791,6 +791,11 @@ async def _materialize_job_result(
         assets = await wait_with_timeout(instance.result(external_job_id), settings.job_timeout_seconds)
     storage = get_storage()
     asset_node = await _get_or_create_output_asset_node(db, node, effective.settles_output)
+    if effective.settles_output:
+        # Its outputs were just replaced wholesale, so the count alone says what
+        # the cell is. An agent task may hand in several files, and a cell left
+        # as asset.single with two of them draws nothing at all.
+        asset_node.node_type = (SelectAssetNode if len(assets) > 1 else SingleAssetNode).node_type
 
     # Surfaced on the frontend (asset cell face + candidate thumbnails) so a
     # user comparing variants can see which backend produced which one --
