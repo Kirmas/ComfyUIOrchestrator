@@ -165,7 +165,8 @@ async def studio_session():
             save(record)
         token = record["access_token"]
     try:
-        async with asyncio.timeout(30), httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as client:
+        # httpx gives up after 5 s by default; Studio often takes longer to answer.
+        async with asyncio.timeout(30), httpx.AsyncClient(timeout=30, headers={"Authorization": f"Bearer {token}"}) as client:
             async with streamable_http_client(RESOURCE, http_client=client) as (reader, writer, _):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
