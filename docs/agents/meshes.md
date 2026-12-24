@@ -28,4 +28,5 @@ Test: `scripts/glb_meshopt_test.py`.
 **Tripo pictures**: Studio takes at most 20 MB per image, so `tripo_jobs.upload_local`
 sends a shrunken copy of a bigger one (`fit_image`); the asset is untouched.
 `native.tripo_multiview_images` (one picture → four views) lands in an
-`asset.select` picker, not `asset.single` (`tripo_nodes.PICKER_OPS`).
+`asset.select` picker, not `asset.single` (`tripo_nodes.PICKER_OPS`). Studio names none of
+the four; `meta.view` comes from their order (`MULTIVIEW_RESULTS`).

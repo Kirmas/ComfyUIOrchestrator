@@ -416,7 +416,9 @@ async def deliver(db, job, task):
     if not items:
         raise ValueError("Tripo returned no downloadable result IDs")
     ids = []
-    for kind, rid, label in items:
+    views = (tripo_nodes.MULTIVIEW_RESULTS
+             if job.tool == "generate_multiview_images" and len(items) == len(tripo_nodes.MULTIVIEW_RESULTS) else ())
+    for index, (kind, rid, label) in enumerate(items):
         is_exported = kind == "exported_model"
         aid = uuid.uuid5(job.id, f"model:{rid}:" if is_exported else f"{kind}:{rid}:{label}")
         ids.append(str(aid))
@@ -446,6 +448,7 @@ async def deliver(db, job, task):
             "tripo_job": str(job.id),
             "extension": Path(urlsplit(url).path).suffix,
             **({"tripo_export_id": label} if is_exported else {}),
+            **({"view": views[index]} if views else {}),
             **({node_metadata.KEY: job.result[node_metadata.KEY]} if job.result.get(node_metadata.KEY) else {}),
         }
         db.add(Asset(id=aid, node_id=node.id if in_cell else None, project_id=None if in_cell else job.project_id,

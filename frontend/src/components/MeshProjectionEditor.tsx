@@ -29,6 +29,8 @@ function records(asset: Asset): RecordValue[] {
   return metadata?.mesh_projection ?? [];
 }
 export function mapLabel(asset: Asset) {
+  // A generated view (Tripo "Views from Image") carries its own label.
+  if (typeof asset.meta.view === "string") return asset.meta.view;
   const names = new Set(
     records(asset)
       .map((r) => channels[r.value.channel])

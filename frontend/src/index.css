@@ -2424,6 +2424,12 @@ th, td {
   gap: 6px;
 }
 
+/* The full-size modal puts its copy-link button in the same top-left corner:
+   the toolbar starts a row below it. */
+.image-modal-copy-link ~ .mesh-viewer .mesh-viewer-toolbar {
+  top: 46px;
+}
+
 .mesh-tool {
   padding: 4px 10px;
   font-size: 12px;

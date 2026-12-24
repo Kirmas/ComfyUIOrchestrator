@@ -27,6 +27,9 @@ PREFIX = "native.tripo_"
 # Their results are alternatives for the person to pick from, not one finished output.
 PICKER_OPS = {"multiview_images"}
 VIEWS = ("front", "left", "right", "back")
+# The order generate_multiview_images returns its pictures in; Studio sends no names.
+# Left/right are the object's own sides.
+MULTIVIEW_RESULTS = ("Front", "Right", "Back", "Left")
 SMART_VERSIONS = {
     "P2.0": ("Nexus-v2.0-20260801", True, 25000, 50000),
     "P1.0 - Fast": ("Nexus-v1.0-20260214", False, 20000, 20000),
