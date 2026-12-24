@@ -157,25 +157,26 @@ class VideoPreviewProducer(PreviewProducer):
         try:
             import av
 
-            container = av.open(io.BytesIO(data))
-            if not container.streams.video:
-                return None
-            stream = container.streams.video[0]
-            width = stream.width or 0
-            height = stream.height or 0
-            fps = float(stream.average_rate or stream.base_rate or 24.0)
-            duration_ms = int(container.duration / 1000) if container.duration is not None else 0
-            if not duration_ms and stream.duration and stream.time_base:
-                duration_ms = int(float(stream.duration * stream.time_base) * 1000)
+            with av.open(io.BytesIO(data)) as container:
+                if not container.streams.video:
+                    return None
+                stream = container.streams.video[0]
+                width = stream.width or 0
+                height = stream.height or 0
+                fps = float(stream.average_rate or stream.base_rate or 24.0)
+                duration_ms = int(container.duration / 1000) if container.duration is not None else 0
+                if not duration_ms and stream.duration and stream.time_base:
+                    duration_ms = int(float(stream.duration * stream.time_base) * 1000)
 
-            frame = None
-            for f in container.decode(video=0):
-                frame = f
-                break
-            if frame is None:
-                return None
+                frame = None
+                for f in container.decode(video=0):
+                    frame = f
+                    break
+                if frame is None:
+                    return None
 
-            img = frame.to_image()
+                # threads=1: PyAV keeps this pool alive in the worker thread (child_process.py)
+                img = frame.to_image(threads=1)
             w, h = img.size
             if not width or not height:
                 width, height = w, h
@@ -213,16 +214,16 @@ class AudioProducer(PreviewProducer):
         try:
             import av
 
-            container = av.open(io.BytesIO(data))
-            if not container.streams.audio:
-                return None
-            stream = container.streams.audio[0]
-            rate = stream.rate or 0
-            channels = getattr(stream, "channels", 0) or 0
-            duration_ms = int(container.duration / 1000) if container.duration is not None else 0
-            if not duration_ms and stream.duration and stream.time_base:
-                duration_ms = int(float(stream.duration * stream.time_base) * 1000)
-            return b"", {"duration_ms": duration_ms, "sample_rate": rate, "channels": channels}
+            with av.open(io.BytesIO(data)) as container:
+                if not container.streams.audio:
+                    return None
+                stream = container.streams.audio[0]
+                rate = stream.rate or 0
+                channels = getattr(stream, "channels", 0) or 0
+                duration_ms = int(container.duration / 1000) if container.duration is not None else 0
+                if not duration_ms and stream.duration and stream.time_base:
+                    duration_ms = int(float(stream.duration * stream.time_base) * 1000)
+                return b"", {"duration_ms": duration_ms, "sample_rate": rate, "channels": channels}
         except Exception:
             return None
 

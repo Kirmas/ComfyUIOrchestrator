@@ -54,6 +54,10 @@ look at the result between them.
   * The checkpoint save happens *outside* the stdout capture so Blender's
     "Saved copy as ..." doesn't pollute what the agent reads; tracebacks drop
     the server's own frames and quote the agent's lines via `linecache`.
+  * Start children through `core/child_process.py`, never
+    `asyncio.create_subprocess_exec`: under uvloop that is a plain fork, which
+    hung the whole site when a video preview had been made before (2026-12-24;
+    `scripts/child_process_after_video_test.py`).
   * Never run two API processes over one `scenes` dir: each sweeper enforces
     its own limits on *every* scene it sees (a second dev server with a
     700 MB cap silently killed the first one's scenes -- 2026-11-20).

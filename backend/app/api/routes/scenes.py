@@ -6,6 +6,7 @@ manager's docstring. The one thing that crosses over is export, which makes an
 ordinary library Asset (node_id None, like an upload) -- that is the only way
 a result leaves a scene, and the asset then lives and dies like any other.
 """
+import asyncio
 import json
 import uuid
 
@@ -108,7 +109,7 @@ async def create_scene(body: SceneCreate, request: Request, db: AsyncSession = D
         if asset is None:
             raise HTTPException(404, f"asset {asset_id} not found")
         try:
-            data = storage.get_object(asset.storage_key)
+            data = await asyncio.to_thread(storage.get_object, asset.storage_key)
         except OSError:
             raise HTTPException(404, f"asset {asset_id}: its file is missing from storage") from None
         inputs.append(SceneInput(asset_id=str(asset.id), kind=str(getattr(asset.kind, "value", asset.kind)),

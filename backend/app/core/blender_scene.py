@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -43,6 +44,7 @@ from PIL import Image, ImageDraw
 from app.config import get_settings
 from app.core.blend_file import BLEND_MIME
 from app.core.blender import find_blender_binary
+from app.core.child_process import ChildProcess
 from app.core.groom_convert import GROOM_MIME
 from app.core.mesh_simplify import glb_triangle_count
 
@@ -261,7 +263,7 @@ def _child_env(home: Path) -> dict[str, str]:
 class SceneManager:
     def __init__(self) -> None:
         self._locks: dict[str, asyncio.Lock] = {}
-        self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._procs: dict[str, ChildProcess] = {}
         self._kill_reason: dict[str, str] = {}
         self._create_lock = asyncio.Lock()
         self._last_ttl_sweep = 0.0
@@ -379,7 +381,7 @@ class SceneManager:
         await asyncio.to_thread(path.write_bytes, data)
         if ext == ".glb":
             try:
-                tris = glb_triangle_count(data)
+                tris = await asyncio.to_thread(glb_triangle_count, data)
             except Exception as exc:  # a GLB we can't read here may still import in Blender
                 entry["note"] = f"could not read triangle count ({exc})"
                 return entry
@@ -390,21 +392,19 @@ class SceneManager:
 
     async def _simplify(self, path: Path, scene_dir: Path, target: int, entry: dict) -> None:
         out = path.with_name(path.stem + ".simplified.glb")
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "app.core.mesh_simplify", str(path), str(out), str(target),
-            cwd=str(BACKEND_DIR), env={"PATH": "/usr/bin:/bin", "HOME": str(scene_dir)},
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        # subprocess, not asyncio's: see child_process.py
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), 300)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            res = await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-m", "app.core.mesh_simplify", str(path), str(out), str(target)],
+                cwd=str(BACKEND_DIR), env={"PATH": "/usr/bin:/bin", "HOME": str(scene_dir)},
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+        except subprocess.TimeoutExpired:
             entry["note"] = "simplification timed out; using the full-detail mesh"
             return
         try:
-            report = json.loads(stdout.decode().strip().splitlines()[-1])
+            report = json.loads(res.stdout.decode().strip().splitlines()[-1])
         except (ValueError, IndexError):
-            entry["note"] = "simplification failed; using the full-detail mesh: " + stderr.decode()[-200:]
+            entry["note"] = "simplification failed; using the full-detail mesh: " + res.stderr.decode()[-200:]
             return
         if report.get("written"):
             path.unlink()  # the full-detail copy is not needed: the asset itself is untouched
@@ -436,8 +436,8 @@ class SceneManager:
                  str(settings.blender_scene_idle_s + 120), str(scene_dir), mode]
         log = open(scene_dir / "blender.log", "ab")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=str(scene_dir), env=_child_env(scene_dir), stdout=log, stderr=log, start_new_session=True)
+            proc = await ChildProcess.start(
+                argv, cwd=str(scene_dir), env=_child_env(scene_dir), stdout=log, stderr=log, start_new_session=True)
         finally:
             log.close()
         self._procs[meta.id] = proc

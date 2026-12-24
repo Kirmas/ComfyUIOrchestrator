@@ -4,13 +4,14 @@ compositing with Pillow). Mirrors api_backend.py's shape: NativeBackend
 handles the JobBackend plumbing (in-memory result cache, since the work is
 synchronous from the caller's point of view -- submit() already has the full
 result by the time it returns a job id), concrete subclasses implement just
-the actual computation via `_run()`.
+the actual computation via `compute()`, which runs in a worker thread.
 
 Unlike ComfyUIBackend, there's no workflow_json/param_mapping indirection --
 resolve_node_inputs (worker/tasks.py) already hands submit() a flat dict keyed
-by the node type's own param_schema field names, so `_run()` reads `inputs`
+by the node type's own param_schema field names, so `compute()` reads `inputs`
 directly by those names.
 """
+import asyncio
 import base64
 import fractions
 import logging
@@ -34,6 +35,10 @@ logger = logging.getLogger(__name__)
 # reasoning as api_backend.py's _RESULTS/_ERRORS.
 _RESULTS: dict[str, list[AssetRef]] = {}
 _ERRORS: dict[str, str] = {}
+
+# How many native nodes compute at once. Each may hold several full-size
+# pictures or a whole mesh in memory, so a batch must not start all together.
+_COMPUTE_SLOTS = asyncio.Semaphore(3)
 
 
 class NativeBackend:
@@ -67,6 +72,14 @@ class NativeBackend:
         _ERRORS.pop(job_id, None)
 
     async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+        """Runs `compute` in a worker thread, so a heavy node doesn't stop the
+        whole site. Override this instead only for a node that itself awaits."""
+        async with _COMPUTE_SLOTS:
+            return await asyncio.to_thread(self.compute, execution_config, inputs)
+
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+        """The node's work, plain blocking code. Runs outside the event loop:
+        no database session, no asyncio objects in here."""
         raise NotImplementedError
 
 
@@ -120,7 +133,7 @@ class ChartComposer:
 
 
 class CharacterChartBackend(NativeBackend):
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         width = int(inputs.get("width", 7680))
         height = int(inputs.get("height", 4320))
         head_height_factor = float(inputs.get("head_height_factor", 1.0))
@@ -137,7 +150,7 @@ class CharacterChartBackend(NativeBackend):
 
 
 class CropBackend(NativeBackend):
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         image = Image.open(BytesIO(inputs["image"])).convert("RGB")
         x = int(inputs.get("crop_x", 0))
         y = int(inputs.get("crop_y", 0))
@@ -212,7 +225,7 @@ def resize_image(image: Image.Image, target: tuple[int, int], sharpen: float = 0
 
 
 class ResizeBackend(NativeBackend):
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         source = Image.open(BytesIO(inputs["image"]))
         icc_profile = source.info.get("icc_profile")
         image = ImageOps.exif_transpose(source)
@@ -316,7 +329,7 @@ class TransplantBackend(NativeBackend):
     whatever gradient an interpolated upscale happened to leave.
     """
 
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         target = Image.open(BytesIO(inputs["target"])).convert("RGB")
         mask_png = inputs.get("transplant_png")
 
@@ -365,7 +378,7 @@ class MaskBackend(NativeBackend):
     consumer in this app moved to consuming a real mask asset instead of a
     pre-composited RGBA file."""
 
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         image = Image.open(BytesIO(inputs["image"]))
         mask_png = inputs.get("mask_png")
         if mask_png:
@@ -396,7 +409,7 @@ class MergeMaskBackend(NativeBackend):
     not upscaling from a small painted canvas.
     """
 
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         mask_a = Image.open(BytesIO(inputs["mask_a"])).convert("L")
         mask_b = Image.open(BytesIO(inputs["mask_b"])).convert("L")
         if mask_b.size != mask_a.size:
@@ -455,6 +468,20 @@ def _label_components(fg: np.ndarray) -> list[np.ndarray]:
     return components
 
 
+def _dilate_square(fg: np.ndarray, radius: int) -> np.ndarray:
+    """True where any pixel within `radius` (a square window, cut off at the
+    image edge) is True. Pixel for pixel Pillow's MaxFilter(2*radius+1), but
+    MaxFilter holds the GIL for its whole run -- seconds on a large mask, with
+    the site frozen -- and slows down with the radius; this does neither."""
+    for _ in range(2):  # rows, then (transposed) columns
+        n = fg.shape[1]
+        sums = np.zeros((fg.shape[0], n + 1), dtype=np.int32)
+        np.cumsum(fg, axis=1, out=sums[:, 1:])
+        at = np.arange(n)
+        fg = (sums[:, np.minimum(at + radius + 1, n)] > sums[:, np.maximum(at - radius, 0)]).T
+    return fg
+
+
 def _scale_component(component: np.ndarray, factor: float) -> np.ndarray:
     """Grows (factor>1) or shrinks (factor<1) one connected component by
     dilating/eroding it locally from its own boundary -- not the original
@@ -480,7 +507,7 @@ def _scale_component(component: np.ndarray, factor: float) -> np.ndarray:
     windowing discipline `transplant()` uses above -- a paint-mask edit
     shouldn't cost a full-frame array op when only a small region actually
     changes (memory/memory_tight_box_array_scale.md). Implemented via
-    PIL's Max/MinFilter (a square, not circular, structuring element) since
+    `_dilate_square` (a square, not circular, structuring element) since
     this project has no scipy/opencv for a true Euclidean distance
     transform -- same accepted-approximation spirit as every other mask
     resize in this module already being nearest-neighbor, not bilinear.
@@ -502,9 +529,8 @@ def _scale_component(component: np.ndarray, factor: float) -> np.ndarray:
     right = min(w, int(xs.max()) + radius + 1)
     window = component[top:bottom, left:right]
 
-    img = Image.fromarray(window.astype(np.uint8) * 255, mode="L")
-    kernel = ImageFilter.MaxFilter(2 * radius + 1) if delta > 0 else ImageFilter.MinFilter(2 * radius + 1)
-    grown = np.asarray(img.filter(kernel)) > 127
+    # Shrinking the shape is growing its background.
+    grown = _dilate_square(window, radius) if delta > 0 else ~_dilate_square(~window, radius)
 
     out = np.zeros_like(component)
     out[top:bottom, left:right] = grown
@@ -538,7 +564,7 @@ class ScaleMaskBackend(NativeBackend):
     asset everywhere downstream.
     """
 
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         mask = Image.open(BytesIO(inputs["mask"])).convert("L")
         percent = float(inputs.get("scale_percent", 0.0))
         factor = 1.0 + percent / 100.0
@@ -685,7 +711,7 @@ def trim_video_frames(video_data: bytes, start_frame: int, end_frame: int) -> by
 
 
 class VideoTrimBackend(NativeBackend):
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         video_data = inputs.get("video")
         if not video_data or not isinstance(video_data, (bytes, bytearray)):
             raise ValueError("video input is required and must be non-empty bytes")
@@ -719,14 +745,14 @@ def extract_video_frame(video_data: bytes, frame_index: int = 0) -> bytes:
         if picked_frame is None:
             raise ValueError("No frames could be decoded from video")
 
-        img = picked_frame.to_image()
+        img = picked_frame.to_image(threads=1)  # no leftover thread pool, see child_process.py
         out_buf = BytesIO()
         img.save(out_buf, format="PNG")
         return out_buf.getvalue()
 
 
 class VideoExtractFrameBackend(NativeBackend):
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         video_data = inputs.get("video")
         if not video_data or not isinstance(video_data, (bytes, bytearray)):
             raise ValueError("video input is required and must be non-empty bytes")
@@ -741,7 +767,7 @@ class ConvertMeshBackend(NativeBackend):
     of the asset to the left, the output is the node's `format` setting; a pair
     that can't be done is an error, not a silent copy (core/stl_convert.py)."""
 
-    async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
+    def compute(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         from app.core.stl_convert import convert_mesh
 
         data = inputs.get("mesh")

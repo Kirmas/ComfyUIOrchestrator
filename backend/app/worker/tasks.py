@@ -558,7 +558,7 @@ async def resolve_node_inputs(
         elif asset is not None and by_reference:
             resolved[field_name] = AssetInput(asset_id=str(asset.id), kind=str(getattr(asset.kind, "value", asset.kind)), mime_type=asset.mime_type)
         elif asset is not None:
-            resolved[field_name] = storage.get_object(asset.storage_key)
+            resolved[field_name] = await asyncio.to_thread(storage.get_object, asset.storage_key)
         elif field_name in optional_slot_names:
             # Deliberately empty, not just unconnected -- tell build_workflow
             # to prune this slot's node out of the graph rather than send
