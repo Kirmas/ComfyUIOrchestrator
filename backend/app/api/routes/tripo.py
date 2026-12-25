@@ -241,6 +241,44 @@ async def run_workflow(node_id: UUID, body: StudioRun):
         raise HTTPException(422, str(exc)) from exc
 
 
+@router.get("/workflows/{node_id}/file")
+async def undelivered_file(node_id: UUID):
+    """Whether a stopped run has a finished file in Studio. Doesn't ask Studio."""
+    from app.core.tripo_jobs import undelivered
+    from app.db.base import async_session_maker
+    async with async_session_maker() as db:
+        jobs = await undelivered(db, node_id)
+        # node_id: the result cell a hand-downloaded file is uploaded into.
+        return {"node_id": str(jobs[0].node_id) if jobs else None}
+
+
+@router.post("/workflows/{node_id}/file/links")
+async def undelivered_file_links(node_id: UUID, response: Response):
+    from app.core.tripo_jobs import file_links, undelivered
+    from app.db.base import async_session_maker
+    response.headers["Cache-Control"] = "no-store"
+    async with async_session_maker() as db:
+        jobs = await undelivered(db, node_id)
+        if not jobs:
+            raise HTTPException(409, "No finished Tripo file is waiting for this cell")
+        try:
+            return await file_links(jobs)
+        except (ValueError, KeyError, RuntimeError, FileNotFoundError) as exc:
+            raise HTTPException(502, "Tripo gave no download link") from exc
+
+
+@router.post("/workflows/{node_id}/file/retry", status_code=204)
+async def retry_file(node_id: UUID):
+    from app.core.tripo_jobs import execution_lock, restart_download, undelivered
+    from app.db.base import async_session_maker
+    async with execution_lock, async_session_maker() as db:
+        jobs = await undelivered(db, node_id)
+        if not jobs:
+            raise HTTPException(409, "No finished Tripo file is waiting for this cell")
+        await restart_download(db, jobs[0])
+    return Response(status_code=204)
+
+
 from app.core.tripo_account import Plan
 
 

@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { api, assetDownloadUrl, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
 import { agentChatsApi, assetsApi, dashboardsApi, nodesApi, nodeTemplatesApi } from "../api/endpoints";
 import { detectCropGroups, resolveCropImageField } from "../cropUtils";
-import { isFileDrag } from "../dragUtils";
+import { isFileDrag, UPLOAD_ACCEPT } from "../dragUtils";
 import { detectLayerMaskGroups, detectMaskGroups, resolveMaskImageField } from "../maskUtils";
 import { evaluateMathExpression } from "../mathExpr";
 import { assetClipboard, subgraphClipboard, useClipboardSlot } from "../clipboard";
@@ -31,6 +31,7 @@ import { MultiAngleBuilder } from "./MultiAngleBuilder";
 import { MeshThumb, MeshViewer, meshViewUrl, useMeshStill } from "./Mesh3D";
 import { AssetNameDialog } from "./AssetNameDialog";
 import { BridgeSendButton } from "./BridgeSend";
+import { TripoReadyFile } from "./TripoReadyFile";
 import { TRIPO_PLANS, refreshTripoBalance, useTripoBalance, useTripoPlan } from "./TripoPlan";
 import { refreshGoogleAccount, useGoogleAccount, usd } from "./GoogleAccount";
 import { ReferencePicker } from "./ReferencePicker";
@@ -1112,7 +1113,7 @@ function BaseAssetNodeView({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*,video/*,audio/*,.glb,.gltf,.stl,.fbx,.abc"
+        accept={UPLOAD_ACCEPT}
         multiple
         style={{ display: "none" }}
         onChange={(e) => {
@@ -2346,6 +2347,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
       )}
 
       {node.error && <div className="error-text">{node.error}</div>}
+      {studioOp && node.status === "error" && <TripoReadyFile nodeId={node.id} />}
       {/* An agent task fails for a reason only the job carries (the agent's own
           words: "the mesh has no head"); the node's own message is the generic
           "all variants failed". */}

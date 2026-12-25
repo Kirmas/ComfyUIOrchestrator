@@ -18,3 +18,6 @@ export function isFileDrag(dataTransfer: DataTransfer | null): boolean {
   if (!dataTransfer) return false;
   return Array.from(dataTransfer.types).includes("Files");
 }
+
+/** What a grid cell takes from the file picker. */
+export const UPLOAD_ACCEPT = "image/*,video/*,audio/*,.glb,.gltf,.stl,.fbx,.abc";

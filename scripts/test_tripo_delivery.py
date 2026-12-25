@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 import httpx
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.core import tripo_jobs as studio
 from app.core.storage import get_storage
 from app.db.base import Base, async_session_maker, engine
@@ -495,6 +495,145 @@ class TestDelivery(unittest.IsolatedAsyncioTestCase):
                 asset = await db.get(Asset, uuid.UUID(job.result["asset_ids"][0]))
                 self.assertEqual(get_storage().get_object(asset.storage_key), b"glb-bytes")
         self.assertEqual(seen_http2, [False, True])
+
+    async def stopped_job(self, status):
+        """A workflow whose finished export the file host answers with `status`."""
+        async with async_session_maker() as db:
+            # The tests share one database: the worker must only find this job.
+            await db.execute(update(TripoDelivery).values(state="done"))
+            dest = await db.get(Node, self.node)
+            wf = Node(track_id=dest.track_id, step_index=1, node_type="native.tripo_uv_unwrap", kind="workflow",
+                      inputs=[], params={}, status="running")
+            db.add(wf)
+            await db.flush()
+            dest.created_by_node_id = wf.id
+            dest.status = "running"
+            track = await db.get(Track, dest.track_id)
+            job = TripoDelivery(chat_id="000000000000", tool="uv_unwrap", intent=uuid.uuid4().hex, node_id=dest.id,
+                                project_id=track.project_id, arguments={}, estimate=20, state="exporting", next_check=0,
+                                result={"workflow_id": str(wf.id), "pending_models": ["m"],
+                                        "exports": {"m": {"state": "done", "export_id": "e"}}})
+            db.add(job)
+            await db.commit()
+            self.wf, self.job = wf.id, job.id
+        await self.work(status)
+
+    async def work(self, status):
+        """Let the real worker loop run until it has nothing due."""
+        client, self.requests = httpx.AsyncClient, 0
+        def answer(request):
+            self.requests += 1
+            return httpx.Response(status, content=b"glb-bytes")
+        class Idle(Exception):
+            pass
+        with patch.object(studio, "call", AsyncMock(return_value={"export": {"download_url": "https://files.example/a.glb"}})) as call, \
+             patch.object(studio.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(answer))), \
+             patch.object(studio.node_watch, "notify_finished", AsyncMock()), \
+             patch.object(studio.asyncio, "sleep", AsyncMock(side_effect=Idle)):
+            with self.assertRaises(Idle):
+                await studio.worker()
+            self.assertTrue(all(c.args[0] == "get_model_export" for c in call.await_args_list))
+
+    async def test_blocked_download_stops_and_can_be_taken_again(self):
+        await self.stopped_job(403)
+        self.assertEqual(self.requests, 2)  # HTTP/1.1 and HTTP/2, once
+        await self.work(403)
+        self.assertEqual(self.requests, 0)  # nothing keeps knocking
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, self.job)
+            self.assertEqual(job.state, "failed")
+            self.assertIn("403", (await db.get(Node, self.wf)).error)
+            found = await studio.undelivered(db, self.wf)
+            self.assertEqual([job.id for job in found], [self.job])
+            with patch.object(studio, "call", AsyncMock(return_value={"export": {"download_url": "https://files.example/a.glb?k=1"}})):
+                self.assertEqual(await studio.file_links(found), [{"name": "a.glb", "url": "https://files.example/a.glb?k=1"}])
+            await studio.restart_download(db, found[0])
+            self.assertEqual(await studio.undelivered(db, self.wf), [])
+        await self.work(200)
+        async with async_session_maker() as db:
+            self.assertEqual((await db.get(TripoDelivery, self.job)).state, "done")
+            self.assertEqual((await db.get(Node, self.wf)).status, "done")
+            self.assertEqual(await studio.undelivered(db, self.wf), [])
+
+    async def test_other_download_failures_back_off_then_stop(self):
+        await self.stopped_job(500)
+        for tries in range(1, studio.DOWNLOAD_TRIES + 1):
+            async with async_session_maker() as db:
+                job = await db.get(TripoDelivery, self.job)
+                self.assertEqual(job.result["download_tries"], tries)
+                self.assertEqual(job.state, "failed" if tries == studio.DOWNLOAD_TRIES else "downloading")
+                job.next_check = 0
+                await db.commit()
+            if tries < studio.DOWNLOAD_TRIES:
+                await self.work(500)
+
+    async def test_cancelled_before_this_change_is_still_available(self):
+        await self.stopped_job(500)
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, self.job)
+            job.state, job.result = "cancelled", {k: v for k, v in job.result.items() if k != "files"}
+            await db.commit()
+            self.assertEqual([job.id for job in await studio.undelivered(db, self.wf)], [self.job])
+
+    async def upload(self, name):
+        from fastapi import UploadFile
+        from app.api.routes.nodes import upload_asset_to_node
+        with patch.object(studio.node_watch, "notify_finished", AsyncMock()) as notify:
+            async with async_session_maker() as db:
+                read = await upload_asset_to_node(self.node, UploadFile(io.BytesIO(b"glTF-bytes"), filename=name),
+                                                  kind=None, unnamed=False, db=db)
+        return read, notify
+
+    async def test_hand_upload_finishes_the_run(self):
+        await self.stopped_job(403)
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, self.job)
+            job.result = {**job.result, "exports": {"m": {"state": "done", "export_id": "e", "task_id": "task-1"}}}
+            # The same model saved once more in another format: both are offered, one upload settles both.
+            twin = TripoDelivery(chat_id="abcdef123456", tool="get_model_asset", intent=uuid.uuid4().hex, node_id=self.node,
+                                 project_id=job.project_id, arguments={}, estimate=0, state="cancelled", next_check=0,
+                                 result={"pending_models": ["m"], "exports": {"m": {"state": "done", "export_id": "f"}}})
+            db.add(twin)
+            await db.commit()
+            twin_id = twin.id
+            async def link(op, args):
+                return {"export": {"download_url": "https://files.example/a" + {"e": ".glb", "f": ".fbx"}[args["export_id"]]}}
+            with patch.object(studio, "call", link):
+                links = await studio.file_links(await studio.undelivered(db, self.wf))
+            self.assertEqual(sorted(l["name"] for l in links), ["a.fbx", "a.glb"])
+        read, notify = await self.upload("tripo_convert_task-1.glb")
+        self.assertEqual(notify.await_args.kwargs["extra_chats"], ("abcdef123456",))
+        async with async_session_maker() as db:
+            wf, dest = await db.get(Node, self.wf), await db.get(Node, self.node)
+            self.assertEqual((wf.status, wf.error, dest.status, dest.error), ("done", None, "done", None))
+            assets = (await db.scalars(select(Asset).where(Asset.node_id == self.node))).all()
+            self.assertEqual([(a.id, a.meta["tripo_id"]) for a in assets], [(read.id, "m")])
+            self.assertEqual({(await db.get(TripoDelivery, j)).state for j in (self.job, twin_id)}, {"done"})
+            self.assertEqual(await studio.undelivered(db, self.wf), [])
+
+    async def test_unrecognised_upload_keeps_no_studio_id(self):
+        await self.stopped_job(403)
+        await self.upload("edited.glb")
+        async with async_session_maker() as db:
+            asset = await db.scalar(select(Asset).where(Asset.node_id == self.node))
+            self.assertNotIn("tripo_id", asset.meta)
+            self.assertEqual((await db.get(Node, self.wf)).status, "done")
+
+    async def test_ordinary_upload_is_untouched(self):
+        _, notify = await self.upload("photo.glb")
+        notify.assert_not_awaited()
+        async with async_session_maker() as db:
+            self.assertEqual((await db.get(Node, self.node)).status, "done")
+
+    async def test_retry_of_a_separate_save_finishes_the_workflow_cell(self):
+        await self.stopped_job(403)
+        async with async_session_maker() as db:
+            job = await db.get(TripoDelivery, self.job)
+            job.result = {k: v for k, v in job.result.items() if k != "workflow_id"}
+            await studio.restart_download(db, job)
+        await self.work(200)
+        async with async_session_maker() as db:
+            self.assertEqual((await db.get(Node, self.wf)).status, "done")
 
 if __name__=="__main__":
     unittest.main()

@@ -32,10 +32,20 @@ FIXED = {**dict.fromkeys(FETCH, 0), "complete_model": 0, "import_model": 0, "cop
          "split_image": 0, "upscale_image": 10, "uv_unwrap": 20, "generate_pbr": 5, "segment_model": 40,
          "rig_model": 20, "retarget_model": 10}
 WRITES = {*IMAGE, *MODELING, *FIXED, "smart_low_poly_model", "complete_model", "remesh_model", "text_to_motion", "texture_model", "texture_upscale"}
-ACTIVE = ("queued", "submitting", "polling", "exporting")
+ACTIVE = ("queued", "submitting", "polling", "exporting", "downloading")
+DOWNLOAD_TRIES = 5
 TERMINAL_FAILURE = {"error", "fail", "failed", "failure", "cancel", "cancelled", "canceled", "expire", "expired", "rejected"}
 # Deployment runs a single uvicorn service. Serialize admission and deduplicate concurrent retries.
 admission_lock = asyncio.Lock()
+
+
+class DownloadFailed(Exception):
+    """Studio's file host did not hand over a finished file. The result itself is safe."""
+    def __init__(self, status: int | None = None):
+        self.status = status
+        reason = f"HTTP {status}" if status else "no connection"
+        super().__init__(f"Tripo refused the file download ({reason}). The result is ready in Tripo, "
+                         "nothing needs to be generated again.")
 
 
 def cost(op, args):
@@ -148,6 +158,10 @@ async def enqueue(chat, op, args, node_id, authenticated, *, workflow=False, con
             if row:
                 if row.arguments != args or (row.result.get("workflow_id") != str(node_id) if workflow else row.node_id != node_id):
                     raise ValueError("This intent already belongs to another destination or request")
+                if op in FETCH and row.state in ("failed", "cancelled") and ready_files(row):
+                    await restart_download(db, row)
+                    if chat != "000000000000":
+                        node_watch.watch([str(node_id)], chat)
                 return summary(row)
             node = await db.get(Node, node_id)
             expected = tripo_nodes.PREFIX + workflow if workflow else "asset.single"
@@ -370,7 +384,7 @@ def outputs(task):
 
 async def file_url(kind, rid, label, task):
     if kind == "clip":
-        if task["retarget_result"].get("download_url"):
+        if (task.get("retarget_result") or {}).get("download_url"):
             return task["retarget_result"]["download_url"]
         data = await call("get_model_asset", {"model_id": rid})
         for clip in data.get("model", data).get("animations", []):
@@ -411,10 +425,42 @@ def export_args(model_id: str, fmt: str, key: str) -> dict:
     return args
 
 
+def ready_files(job) -> list[tuple[str, str, str]]:
+    """The finished Studio files of a job, whether or not they were ever downloaded."""
+    result = job.result or {}
+    if result.get("files"):
+        return [tuple(item) for item in result["files"]]
+    exports = result.get("exports") or {}
+    models = result.get("pending_models") or []
+    if not models or not all(exports.get(rid, {}).get("export_id") for rid in models):
+        return []
+    return [("exported_model", rid, exports[rid]["export_id"]) for rid in models]
+
+
+async def download(url: str) -> httpx.Response:
+    try:
+        async with httpx.AsyncClient(timeout=180) as client:
+            file = await client.get(url)
+        if file.status_code == 403:
+            async with httpx.AsyncClient(http2=True, timeout=180) as client:
+                file = await client.get(url)
+    except httpx.HTTPError as exc:
+        raise DownloadFailed() from exc
+    if not file.is_success or not file.content:
+        raise DownloadFailed(file.status_code)
+    return file
+
+
 async def deliver(db, job, task):
-    items = outputs(task)
+    items = outputs(task) if task else ready_files(job)
     if not items:
         raise ValueError("Tripo returned no downloadable result IDs")
+    if job.state != "downloading":
+        # From here on only the download is ever repeated, never the Studio task.
+        job.result = {**job.result, "files": [list(item) for item in items]}
+        job.state = "downloading"
+        job.detail = "downloading"
+        await db.commit()
     ids = []
     views = (tripo_nodes.MULTIVIEW_RESULTS
              if job.tool == "generate_multiview_images" and len(items) == len(tripo_nodes.MULTIVIEW_RESULTS) else ())
@@ -427,13 +473,7 @@ async def deliver(db, job, task):
         url = await file_url(kind, rid, label, task)
         if not url.startswith("https://"):
             raise ValueError("Missing secure file URL")
-        async with httpx.AsyncClient(timeout=180) as client:
-            file = await client.get(url)
-        if file.status_code == 403:
-            async with httpx.AsyncClient(http2=True, timeout=180) as client:
-                file = await client.get(url)
-        if not file.is_success or not file.content:
-            raise RuntimeError("Tripo result download unavailable")
+        file = await download(url)
         declared = file.headers.get("content-type", "").split(";")[0]
         mime, asset_kind = resolve_upload(file.content, declared)
         node = await db.get(Node, job.node_id, populate_existing=True)
@@ -528,6 +568,9 @@ async def advance(db, job):
     if job.state == "exporting":
         await advance_exports(db, job)
         return
+    if job.state == "downloading":
+        await deliver(db, job, None)
+        return
     if job.tool in FETCH:
         if job.tool == "get_model_asset":
             job.result = {**job.result, "pending_models": [job.arguments["model_id"]], "exports": {}}
@@ -603,6 +646,103 @@ async def sync_workflow(db, job):
     await node_watch.notify_finished(target_id, status.value, error, extra_chats=extra)
 
 
+def download_failed(job, exc: DownloadFailed) -> None:
+    """A refusal (403) ends the job at once: repeating it only looks like a bot to
+    Studio's file host. Anything else gets a few tries, further and further apart."""
+    tries = (job.result or {}).get("download_tries", 0) + 1
+    job.result = {**job.result, "download_tries": tries}
+    job.detail = str(exc)
+    log.warning("Tripo job %s: download try %d failed (HTTP %s)", job.id, tries, exc.status)
+    if exc.status == 403 or tries >= DOWNLOAD_TRIES:
+        job.state = "failed"
+        job.next_check = time.time()
+    else:
+        job.next_check = time.time() + 30 * 2 ** (tries - 1)
+
+
+async def undelivered(db, node_id) -> list[TripoDelivery]:
+    """Stopped jobs of a Tripo workflow cell whose files are ready but not in the grid, latest first."""
+    dest_ids = select(Node.id).where(Node.created_by_node_id == node_id)
+    jobs = (await db.scalars(select(TripoDelivery).where(TripoDelivery.node_id.in_(dest_ids))
+                             .order_by(TripoDelivery.next_check.desc()))).all()
+    # Whatever is still running, or already arrived, is the newer answer.
+    if any(job.state in ACTIVE for job in jobs):
+        return []
+    jobs = [job for job in jobs if job.state in ("failed", "cancelled") and ready_files(job)]
+    if not jobs or await db.scalar(select(Asset.id).where(Asset.node_id == jobs[0].node_id).limit(1)):
+        return []
+    # A later run of the workflow has its own cell: only the latest one is offered.
+    return [job for job in jobs if job.node_id == jobs[0].node_id]
+
+
+async def file_links(jobs) -> list[dict]:
+    """Fresh short-lived links for the person's own browser, one per result and format."""
+    links = {}
+    for job in jobs:
+        for kind, rid, label in ready_files(job):
+            url = await file_url(kind, rid, label, {})
+            if not url.startswith("https://"):
+                raise ValueError("Missing secure file URL")
+            path = Path(urlsplit(url).path)
+            links.setdefault((rid, path.suffix), {"name": path.name, "url": url})
+    return list(links.values())
+
+
+async def adopt_upload(db, asset, filename) -> None:
+    """A file the person put into a Tripo result cell by hand finishes the stopped run
+    (called with the asset not yet saved). Does nothing for any other cell."""
+    dest = await db.get(Node, asset.node_id)
+    workflow = await db.get(Node, dest.created_by_node_id) if dest.created_by_node_id else None
+    if not workflow or not (workflow.node_type or "").startswith(tripo_nodes.PREFIX):
+        return
+    jobs = [job for job in await undelivered(db, workflow.id) if job.node_id == dest.id]
+    if not jobs:
+        return
+    for job in jobs:
+        for rid, export in ((job.result or {}).get("exports") or {}).items():
+            # Studio puts the export's task ID in the file name. Only then is this surely its
+            # model, which the next Tripo step can use without importing the file back.
+            if export.get("task_id") and export["task_id"] in (filename or ""):
+                asset.meta = {**(asset.meta or {}), "tripo_id": rid, "tripo_job": str(job.id)}
+    db.add(asset)
+    await db.flush()
+    for job in jobs:
+        job.state = "done"
+        job.detail = "Uploaded by hand"
+        job.result = {**job.result, "asset_ids": [str(asset.id)]}
+    for node in (workflow, dest):
+        node.status = NodeStatus.done
+        node.error = None
+    await db.commit()
+    for node in (workflow, dest):
+        await ws_manager.broadcast(str(jobs[0].project_id), {"type": "node", "node_id": str(node.id), "status": "done"})
+    chats = {job.chat_id for job in jobs if job.chat_id and job.chat_id != "000000000000"}
+    await node_watch.notify_finished(str(workflow.id), "done", None, extra_chats=tuple(chats))
+
+
+async def restart_download(db, job) -> None:
+    """Download the finished files again: no new Studio task and no credits."""
+    job.result = {**job.result, "files": [list(item) for item in ready_files(job)], "download_tries": 0}
+    dest = await db.get(Node, job.node_id)
+    maker = await db.get(Node, dest.created_by_node_id) if dest and dest.created_by_node_id else None
+    if maker and (maker.node_type or "").startswith(tripo_nodes.PREFIX):
+        # A separate "save this model" job finishes the workflow cell it fills, too.
+        job.result = {**job.result, "workflow_id": str(maker.id)}
+    job.state = "downloading"
+    job.detail = "downloading"
+    job.next_check = 0
+    changed = []
+    for node_id in (job.result.get("workflow_id"), job.node_id):
+        node = await db.get(Node, uuid.UUID(str(node_id))) if node_id else None
+        if node and node.status != NodeStatus.discarded:
+            node.status = NodeStatus.running
+            node.error = None
+            changed.append(str(node.id))
+    await db.commit()
+    for node_id in changed:
+        await ws_manager.broadcast(str(job.project_id), {"type": "node", "node_id": node_id, "status": "running"})
+
+
 async def worker():
     """The deployment has one API process. A persisted intent survives loss of either client or server."""
     while True:
@@ -620,6 +760,12 @@ async def worker():
                     except Exception as exc:
                         await db.rollback()
                         job = await db.get(TripoDelivery, jid)
+                        if isinstance(exc, DownloadFailed):
+                            download_failed(job, exc)
+                            await sync_workflow(db, job)
+                            await db.commit()
+                            continue
+                        log.warning("Tripo job %s (%s, %s): %s: %s", jid, job.tool, job.state, type(exc).__name__, exc)
                         job.detail = str(exc) if isinstance(exc, ValueError) else f"{job.state}: {type(exc).__name__}"
                         if job.state == "queued" and isinstance(exc, ValueError):
                             job.state = "failed"
@@ -665,7 +811,7 @@ async def cancel_workflow(db, node):
             return
         if job.state == "submitting":
             raise ValueError("Studio is confirming submission. Try Stop again once its task ID appears.")
-        if job.state == "exporting":
+        if job.state in ("exporting", "downloading"):
             entries = list((job.result or {}).get("exports", {}).values())
             if any(entry.get("state") == "submitting" for entry in entries):
                 raise ValueError("Studio is confirming export submission. Try Stop again once its task ID appears.")

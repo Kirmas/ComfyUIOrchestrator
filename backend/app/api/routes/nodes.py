@@ -1071,6 +1071,8 @@ async def upload_asset_to_node(
     track = await db.get(Track, node.track_id)
     key = await storage.put_object(data, mime_type, prefix=f"projects/{track.project_id}/nodes/{node.id}", kind=asset_kind)
     asset = Asset(node_id=node.id, storage_key=key, mime_type=mime_type, kind=asset_kind, selected=True, meta={}, name=None if unnamed else upload_name(file.filename))
+    from app.core.tripo_jobs import adopt_upload
+    await adopt_upload(db, asset, file.filename)
     db.add(asset)
     node.status = NodeStatus.done
     node.error = None

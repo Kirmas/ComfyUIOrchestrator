@@ -25,6 +25,16 @@ Test: `scripts/glb_meshopt_test.py`.
 
 **Cache gotcha (2026-11-22):** `/view` is served `Cache-Control: immutable`, so a changed converter's output under the same URL is never fetched by a browser that already has the old one (the groom stayed one flat colour). `mesh_view.VIEW_VERSION` names the cache dir AND is the `?v=` of the view URL; **bump it whenever a converter's output changes**. The frontend's thumbnail-still key includes it too. Blender scenes open and export every shown format (glb, fbx, stl, abc; obj export-only): hair survives only an `abc` export.
 
+**Tripo file downloads**: the file host sits behind Cloudflare and on 2026-12-25 began
+answering this server 403 while the person's browser got through. A job that has its
+files is `downloading`: 403 stops it at once, other failures after `DOWNLOAD_TRIES`
+with growing pauses (it used to retry every 30 s forever). The red cell then offers a
+link for the browser, an upload of that file as the result, or one more try
+(`TripoReadyFile.tsx`, `restart_download`), with no new export and no credits. Any upload
+into that result cell finishes the run (`adopt_upload`); the Studio model ID is kept only
+when the file name carries the export's task ID. Don't disguise the server as a browser. Studio's own site
+may not list models made through MCP.
+
 **Tripo pictures**: Studio takes at most 20 MB per image, so `tripo_jobs.upload_local`
 sends a shrunken copy of a bigger one (`fit_image`); the asset is untouched.
 `native.tripo_multiview_images` (one picture → four views) lands in an
