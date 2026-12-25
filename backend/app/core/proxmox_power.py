@@ -231,6 +231,7 @@ class ActivitySnapshot:
     active_chat_ids: set[str] = field(default_factory=set)
     active_chat_titles: dict[str, str] = field(default_factory=dict)
     migration_active: bool = False
+    cloud_backup_active: bool = False
     night_active: bool = False
     runner_reachable: bool = True
 
@@ -240,7 +241,13 @@ class ActivitySnapshot:
 
     @property
     def is_idle(self) -> bool:
-        return not (self.active_job_ids or self.active_tripo_ids or self.active_chat_ids or self.migration_active)
+        return not (
+            self.active_job_ids
+            or self.active_tripo_ids
+            or self.active_chat_ids
+            or self.migration_active
+            or self.cloud_backup_active
+        )
 
     def blockers(self) -> list[str]:
         items: list[str] = []
@@ -251,6 +258,8 @@ class ActivitySnapshot:
             items.append(f"jobs:{job_count}")
         if self.migration_active:
             items.append("storage_migration")
+        if self.cloud_backup_active:
+            items.append("cloud_backup")
         return items
 
 
@@ -312,6 +321,10 @@ async def collect_activity() -> ActivitySnapshot:
 
     mig = storage_migration.get_status()
     snap.migration_active = mig.get("status") in ("copying", "verifying")
+
+    from app.core import cloud_backup
+
+    snap.cloud_backup_active = cloud_backup.is_active()
 
     chats_ok, chats_data = await _query_runner("/chats")
     night_ok, night_active = await _is_night_mode_active()

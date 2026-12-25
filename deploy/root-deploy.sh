@@ -198,6 +198,38 @@ case "$MODE" in
     ;;
 esac
 
+echo "==> ensuring cloud backup tools (zstd, rclone)"
+if ! command -v zstd >/dev/null 2>&1; then
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd
+fi
+
+need_rclone=1
+if command -v rclone >/dev/null 2>&1; then
+  rc_ver=$(rclone version 2>/dev/null | head -n1 | sed -nE 's/.*v?([0-9]+\.[0-9]+).*/\1/p')
+  if [[ -n "$rc_ver" ]] && dpkg --compare-versions "$rc_ver" ge "1.66"; then
+    need_rclone=0
+  fi
+fi
+if [[ "$need_rclone" == "1" ]]; then
+  echo "  -> installing latest rclone to /usr/local/bin/rclone"
+  tmp_rc=$(mktemp -d)
+  trap 'rm -rf "$tmp_rc"' EXIT
+  curl -fsSL -o "$tmp_rc/rclone.zip" "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
+  python3 - "$tmp_rc/rclone.zip" "$tmp_rc/rclone" <<'PY'
+import sys, zipfile
+zip_path, out_path = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path) as zf:
+    match = next(n for n in zf.namelist() if n.endswith("/rclone"))
+    with zf.open(match) as src, open(out_path, "wb") as dst:
+        dst.write(src.read())
+PY
+  install -m 755 "$tmp_rc/rclone" /usr/local/bin/rclone
+  rm -rf "$tmp_rc"
+  trap - EXIT
+fi
+rclone version | head -n1
+
 echo "==> syncing backend"
 cp -r "$DEV/backend/app" "$PROD/backend/"
 cp -r "$DEV/backend/requirements.txt" "$PROD/backend/"
@@ -208,7 +240,12 @@ cp -r "$DEV/backend/requirements.txt" "$PROD/backend/"
 # declared, 500ing on every Node query). Sync the whole alembic/ directory,
 # not just versions/, in case env.py/script.py.mako ever change too.
 cp -r "$DEV/backend/alembic" "$PROD/backend/"
-chown -R orchestrator:orchestrator "$PROD/backend/app" "$PROD/backend/requirements.txt" "$PROD/backend/alembic"
+mkdir -p "$PROD/backend/.cloud-backup"
+chmod 700 "$PROD/backend/.cloud-backup"
+chown -R orchestrator:orchestrator "$PROD/backend/app" "$PROD/backend/requirements.txt" "$PROD/backend/alembic" "$PROD/backend/.cloud-backup"
+if [[ -d /home/keresh/media/orchestrator ]]; then
+  chown orchestrator:orchestrator /home/keresh/media/orchestrator
+fi
 
 echo "==> installing backend deps"
 sudo -u orchestrator "$PROD/backend/.venv/bin/pip" install -q -r "$PROD/backend/requirements.txt"

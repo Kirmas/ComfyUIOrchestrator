@@ -1173,3 +1173,123 @@ export interface PowerTestResult {
   node_reachable?: boolean | null;
   detail: string;
 }
+
+export type CloudProviderId = "onedrive" | "gdrive";
+
+export interface CloudBackupQuota {
+  total: number | null;
+  used: number | null;
+  free: number | null;
+}
+
+export interface CloudBackupEntry {
+  filename: string;
+  id: string;
+  created_at: string | null;
+  archive_bytes: number;
+  media_bytes: number | null;
+  asset_count: number | null;
+  media_file_count: number | null;
+  db_tables: number | null;
+  compression: string;
+  encrypted: boolean;
+  sha256: string | null;
+}
+
+export interface CloudProviderStatus {
+  id: CloudProviderId;
+  connected: boolean;
+  account: string | null;
+  quota: CloudBackupQuota | null;
+  backups: CloudBackupEntry[];
+  error: string | null;
+  refreshed_at: number | null;
+}
+
+export interface CloudBackupConfig {
+  enabled: boolean;
+  folder: string;
+  keep: number;
+  schedule_day: number;
+  schedule_hour: number;
+  has_password: boolean;
+}
+
+export interface CloudBackupConfigUpdate {
+  enabled?: boolean;
+  folder?: string;
+  keep?: number;
+  schedule_day?: number;
+  schedule_hour?: number;
+  password?: string;
+  clear_password?: boolean;
+}
+
+export type CloudBackupOpStatus =
+  | "idle"
+  | "preparing"
+  | "archiving"
+  | "uploading"
+  | "pruning"
+  | "downloading"
+  | "verifying"
+  | "applying"
+  | "restarting"
+  | "done"
+  | "error";
+
+export interface CloudBackupProviderResult {
+  ok: boolean;
+  filename?: string;
+  archive_bytes?: number;
+  pruned?: string[];
+  error?: string;
+}
+
+export interface CloudBackupOperation {
+  status: CloudBackupOpStatus;
+  kind: "backup" | "restore" | null;
+  trigger: "manual" | "scheduled" | null;
+  provider: string | null;
+  progress_pct: number;
+  bytes_done: number;
+  bytes_total: number;
+  speed_bps: number;
+  eta_seconds: number | null;
+  detail: string;
+  error: string | null;
+  cancellable: boolean;
+  started_at: number | null;
+  finished_at: number | null;
+  results: Record<string, CloudBackupProviderResult>;
+}
+
+export interface CloudBackupLastBackup {
+  at: string;
+  trigger: "manual" | "scheduled";
+  filename: string;
+  archive_bytes: number;
+  media_bytes: number;
+  ok: boolean;
+  results: Record<string, CloudBackupProviderResult>;
+}
+
+export interface CloudBackupLastRestore {
+  at: string;
+  provider: CloudProviderId;
+  filename: string;
+  ok: boolean;
+}
+
+export interface CloudBackupOverview {
+  rclone_available: boolean;
+  rclone_version: string | null;
+  rclone_modern: boolean;
+  zstd_available: boolean;
+  config: CloudBackupConfig;
+  next_run_at: string | null;
+  last_backup: CloudBackupLastBackup | null;
+  last_restore: CloudBackupLastRestore | null;
+  providers: Record<CloudProviderId, CloudProviderStatus>;
+  operation: CloudBackupOperation;
+}

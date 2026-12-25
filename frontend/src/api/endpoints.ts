@@ -27,6 +27,9 @@ import type {
   BridgeSendResult,
   BoardItemKind,
   Capability,
+  CloudBackupConfigUpdate,
+  CloudBackupOverview,
+  CloudProviderId,
   Dashboard,
   DesignDoc,
   DesignDocRef,
@@ -429,6 +432,19 @@ export const systemApi = {
   scheduleShutdown: (body: { reason?: string; delay_seconds?: number; immediate?: boolean }) =>
     api.post<PowerOverview>("/api/system/power/shutdown", body),
   cancelShutdown: (reason?: string) => api.post<PowerOverview>("/api/system/power/cancel", reason ? { reason } : {}),
+
+  cloudBackup: () => api.get<CloudBackupOverview>("/api/system/cloud-backup"),
+  updateCloudBackupConfig: (body: CloudBackupConfigUpdate) => api.put<CloudBackupOverview>("/api/system/cloud-backup/config", body),
+  connectCloudProvider: (provider: CloudProviderId, body: { token: string; client_id?: string; client_secret?: string }) =>
+    api.post<CloudBackupOverview>(`/api/system/cloud-backup/providers/${provider}/connect`, body),
+  disconnectCloudProvider: (provider: CloudProviderId) =>
+    api.delete<CloudBackupOverview>(`/api/system/cloud-backup/providers/${provider}`),
+  refreshCloudBackup: () => api.post<CloudBackupOverview>("/api/system/cloud-backup/refresh"),
+  runCloudBackup: (providers?: CloudProviderId[]) =>
+    api.post<CloudBackupOverview>("/api/system/cloud-backup/run", providers ? { providers } : {}),
+  restoreCloudBackup: (body: { provider: CloudProviderId; filename: string; password?: string }) =>
+    api.post<CloudBackupOverview>("/api/system/cloud-backup/restore", body),
+  cancelCloudBackup: () => api.post<CloudBackupOverview>("/api/system/cloud-backup/cancel"),
 };
 
 export const agentChatsApi = {

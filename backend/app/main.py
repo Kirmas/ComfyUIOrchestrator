@@ -14,6 +14,7 @@ from app.api.routes import agent_chats, agent_skills, agent_tasks, annotations, 
 from app.config import get_settings
 from app.core.auth import auth_middleware
 from app.core.blender_scene import scene_manager, scene_sweeper_loop
+from app.core import cloud_backup
 from app.core.comfy_log import comfy_log_loop
 from app.core.heartbeat import heartbeat_loop
 from app.core.logging_setup import configure_logging
@@ -73,6 +74,7 @@ async def lifespan(app: FastAPI):
     await scene_manager.recover()
     scene_task = asyncio.create_task(scene_sweeper_loop())
     power_task = asyncio.create_task(power_manager.monitor_loop())
+    cloud_backup_task = asyncio.create_task(cloud_backup.scheduler_loop())
     # The MCP session manager owns the streamable-HTTP transport's own
     # background state; it has to be entered for /mcp to answer at all.
     async with mcp_server.session_manager.run():
@@ -86,6 +88,7 @@ async def lifespan(app: FastAPI):
     comfy_log_task.cancel()
     scene_task.cancel()
     power_task.cancel()
+    cloud_backup_task.cancel()
     await scene_manager.shutdown()
     await job_queue.stop()
 

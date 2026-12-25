@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.core import proxmox_power, storage_gc, storage_migration
+from app.core import cloud_backup, proxmox_power, storage_gc, storage_migration
 from app.core import asset_prefix, asset_response
 from app.core.glb_dedup import deduplicate_glb_vertices
 from app.core.storage import build_asset_url, get_storage
@@ -406,3 +406,113 @@ async def cancel_power_shutdown(request: Request, payload: PowerCancelRequest | 
     reason = payload.reason.strip() if payload and payload.reason.strip() else default_reason
     status = await proxmox_power.power_manager.cancel(reason=reason)
     return {"config": proxmox_power.get_config(), "status": status}
+
+
+# ---------- Cloud backup & 1-click restore (OneDrive + Google Drive) ----------
+
+
+class CloudBackupConfigUpdate(BaseModel):
+    enabled: bool | None = None
+    folder: str | None = None
+    keep: int | None = None
+    schedule_day: int | None = None
+    schedule_hour: int | None = None
+    password: str | None = None
+    clear_password: bool = False
+
+
+class CloudProviderConnectRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=20000)
+    client_id: str = Field(default="", max_length=500)
+    client_secret: str = Field(default="", max_length=500)
+
+
+class CloudBackupRunRequest(BaseModel):
+    providers: list[str] | None = None
+
+
+class CloudBackupRestoreRequest(BaseModel):
+    provider: str
+    filename: str
+    password: str | None = None
+
+
+@router.get("/cloud-backup")
+async def get_cloud_backup():
+    return cloud_backup.get_overview()
+
+
+@router.put("/cloud-backup/config")
+async def update_cloud_backup_config(payload: CloudBackupConfigUpdate, request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot modify cloud backup configuration")
+    try:
+        cloud_backup.update_config(
+            enabled=payload.enabled,
+            folder=payload.folder,
+            keep=payload.keep,
+            schedule_day=payload.schedule_day,
+            schedule_hour=payload.schedule_hour,
+            password=payload.password,
+            clear_password=payload.clear_password,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return cloud_backup.get_overview()
+
+
+@router.post("/cloud-backup/providers/{provider}/connect")
+async def connect_cloud_provider(provider: str, payload: CloudProviderConnectRequest, request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot connect cloud backup providers")
+    try:
+        return await cloud_backup.connect_provider(
+            provider,
+            payload.token,
+            client_id=payload.client_id,
+            client_secret=payload.client_secret,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete("/cloud-backup/providers/{provider}")
+async def disconnect_cloud_provider(provider: str, request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot disconnect cloud backup providers")
+    return cloud_backup.disconnect_provider(provider)
+
+
+@router.post("/cloud-backup/refresh")
+async def refresh_cloud_backup(request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot refresh cloud backups")
+    return await cloud_backup.refresh_providers()
+
+
+@router.post("/cloud-backup/run")
+async def run_cloud_backup(request: Request, payload: CloudBackupRunRequest | None = None):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot trigger cloud backups")
+    return await cloud_backup.start_backup(
+        providers=payload.providers if payload else None,
+        trigger="manual",
+    )
+
+
+@router.post("/cloud-backup/restore")
+async def restore_cloud_backup(payload: CloudBackupRestoreRequest, request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot trigger cloud restores")
+    return await cloud_backup.start_restore(
+        provider=payload.provider,
+        filename=payload.filename,
+        password=payload.password,
+    )
+
+
+@router.post("/cloud-backup/cancel")
+async def cancel_cloud_backup(request: Request):
+    if _is_agent(request):
+        raise HTTPException(403, "Agents cannot cancel cloud backups")
+    return cloud_backup.cancel_operation()

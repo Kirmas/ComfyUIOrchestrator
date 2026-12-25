@@ -2,6 +2,7 @@ import { GoogleAccountSection } from "./GoogleAccount";
 import { TripoConnection } from "./TripoConnection";
 import { BridgeSection } from "./BridgeSend";
 import { PowerSection } from "./PowerControl";
+import { CloudBackupSection } from "./CloudBackup";
 import { useEffect, useRef, useState } from "react";
 import { assetsApi, backendsApi, capabilitiesApi, nodeTemplatesApi, projectsApi, systemApi } from "../api/endpoints";
 import { NodeTypeDescription } from "./NodeTypeDescription";
@@ -1502,6 +1503,7 @@ export function Settings() {
       <BridgeSection />
       <PowerSection />
       <StorageSection />
+      <CloudBackupSection />
       <BackendsSection items={backends} reload={reloadBackends} />
       <NodeTypesSection
         templates={templates}

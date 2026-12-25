@@ -111,6 +111,20 @@ class Settings(BaseSettings):
     proxmox_verify_ssl: bool = False
     proxmox_shutdown_delay_seconds: int = 60
 
+    # Cloud backup & 1-click restore (core/cloud_backup.py). Uses rclone +
+    # zstd + streaming AES-256-GCM encryption. Supports OneDrive and Google
+    # Drive simultaneously, retaining at most `cloud_backup_keep` (<= 2)
+    # archives per provider.
+    cloud_backup_enabled: bool = False
+    cloud_backup_folder: str = "ComfyOrchestratorBackups"
+    cloud_backup_keep: int = 2
+    cloud_backup_schedule_day: int = 6  # 0=Mon .. 6=Sun
+    cloud_backup_schedule_hour: int = 3  # 0..23 local time
+    cloud_backup_password: str = ""
+    cloud_backup_dir: str = "./.cloud-backup"
+    cloud_backup_work_dir: str = ""
+    rclone_path: str | None = None
+
     @model_validator(mode="after")
     def _resolve_relative_paths(self) -> "Settings":
         if self.database_url.startswith("sqlite") and ":///" in self.database_url:
@@ -129,6 +143,15 @@ class Settings(BaseSettings):
         log_path = Path(self.log_dir)
         if not log_path.is_absolute():
             self.log_dir = str((BASE_DIR / log_path).resolve())
+
+        cb_path = Path(self.cloud_backup_dir)
+        if not cb_path.is_absolute():
+            self.cloud_backup_dir = str((BASE_DIR / cb_path).resolve())
+
+        if self.cloud_backup_work_dir:
+            cb_work = Path(self.cloud_backup_work_dir)
+            if not cb_work.is_absolute():
+                self.cloud_backup_work_dir = str((BASE_DIR / cb_work).resolve())
 
         return self
 

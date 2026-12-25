@@ -79,6 +79,7 @@ function formatBlockers(blockers: string[], t: ReturnType<typeof useT>): string 
       if (b.startsWith("chats:")) return t("power.blockerChats", { n: b.slice(6) });
       if (b.startsWith("jobs:")) return t("power.blockerJobs", { n: b.slice(5) });
       if (b === "storage_migration") return t("power.blockerMigration");
+      if (b === "cloud_backup") return t("power.blockerCloudBackup");
       return b;
     })
     .join(", ");
