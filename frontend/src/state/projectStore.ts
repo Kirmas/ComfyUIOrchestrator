@@ -344,7 +344,14 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         return;
       }
       set((state) => ({
-        nodesById: { ...state.nodesById, [event.node_id]: { ...node, status: event.status as NodeItem["status"] } },
+        nodesById: {
+          ...state.nodesById,
+          [event.node_id]: {
+            ...node,
+            status: event.status as NodeItem["status"],
+            ...("error" in event ? { error: event.error ?? null } : {}),
+          },
+        },
       }));
       get()
         .refreshNodeOutputs(event.node_id)

@@ -54,7 +54,7 @@ export async function defaultInputsForSchema(
   const slotPositionsByKind = new Map<string, number[]>();
   slots.forEach((field, i) => {
     if (existing[i]) return; // an already-made choice is never overridden
-    const kind = field.expects_kind ?? "image";
+    const kind = field.expects_kind ?? (field.type === "video" || field.type === "audio" ? field.type : "image");
     const positions = slotPositionsByKind.get(kind) ?? [];
     positions.push(i);
     slotPositionsByKind.set(kind, positions);

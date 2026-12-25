@@ -446,6 +446,5 @@ for operation, title in google_nodes.OPS.items():
         slug="google_" + operation, name=title, param_schema={"fields": fields},
         defaults={f["name"]: f["default"] for f in fields if "default" in f},
         backend_cls=google_nodes.BACKENDS[operation], pick_outputs=True,
-        prompt_instruction="A paid Google Gemini API call (prepaid balance). `prompt` says what to make; optional image "
-                           "slots are references. Run it only when the person asked for it.",
+        prompt_instruction=google_nodes.prompt_instruction(operation),
     )

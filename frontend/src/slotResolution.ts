@@ -50,6 +50,7 @@ export async function resolveSlotAsset(
   }
 
   if (ref.type === "cell_index") {
+    if (ref.index == null) return null;
     // A node's row is always exactly its track's row_index -- moving a node
     // to a different row means reassigning its track_id (see Grid.tsx's
     // dropAssetAt/applyRowMove), never a display-only override.

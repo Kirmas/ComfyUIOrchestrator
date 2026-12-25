@@ -1198,7 +1198,8 @@ async def _finalize_node_if_done(db, node_id, project_id: str) -> None:
         node.error = None
     elif any_error:
         node.status = NodeStatus.error
-        node.error = "all variants failed"
+        errors = list(dict.fromkeys(j.error for j in jobs if j.status == JobStatusEnum.error and j.error))
+        node.error = "\n".join(errors) if errors else "all variants failed"
     else:
         # Every variant was cancelled before any of them produced a result --
         # a deliberate stop (see cancel_job), not a failure, so this doesn't
@@ -1219,9 +1220,9 @@ async def _finalize_node_if_done(db, node_id, project_id: str) -> None:
         asset_node.error = "source workflow failed" if node.status == NodeStatus.error else None
 
     await db.commit()
-    await ws_manager.broadcast(project_id, {"type": "node", "node_id": str(node_id), "status": node.status.value})
+    await ws_manager.broadcast(project_id, {"type": "node", "node_id": str(node_id), "status": node.status.value, "error": node.error})
     if asset_node is not None:
-        await ws_manager.broadcast(project_id, {"type": "node", "node_id": str(asset_node.id), "status": asset_node.status.value})
+        await ws_manager.broadcast(project_id, {"type": "node", "node_id": str(asset_node.id), "status": asset_node.status.value, "error": asset_node.error})
 
     # Not on `discarded` -- that's every variant being deliberately cancelled,
     # the generation equivalent of the agent-chat "stopped" status that's

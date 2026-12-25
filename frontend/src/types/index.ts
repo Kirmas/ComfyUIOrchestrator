@@ -481,7 +481,7 @@ export type ProgressEvent =
       node_id: string;
       status: string;
       progress?: number;
-      error?: string;
+      error?: string | null;
     }
   | {
       type: "node_deleted";

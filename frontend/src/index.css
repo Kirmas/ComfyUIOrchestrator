@@ -971,6 +971,8 @@ input, select, textarea {
 .error-text {
   color: var(--danger);
   font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .track-label {

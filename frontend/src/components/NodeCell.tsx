@@ -1821,7 +1821,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
             style={{ width: 44 }}
             onChange={(e) => setSlotSource(slotIndex, { type: "cell_index", index: Math.max(0, Number(e.target.value)) })}
           />
-          {isVideo && (
+          {!isNative && isVideo && (
             <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, cursor: "pointer", marginLeft: "auto" }}>
               <input
                 type="checkbox"
@@ -2350,7 +2350,7 @@ function BaseWorkflowNodeView({ node, templates, backends, capabilities, registe
           words: "the mesh has no head"); the node's own message is the generic
           "all variants failed". */}
       {studioError && <div role="alert">{studioError}</div>}
-      {agentJobError && <div className="error-text">{agentJobError}</div>}
+      {agentJobError && agentJobError !== node.error && <div className="error-text">{agentJobError}</div>}
       {agentChatId && (
         <div onClick={(e) => e.stopPropagation()}>
           <button onClick={() => openAgentChat(agentChatId)} title={t("cell.agentChatTitle")}>

@@ -28,6 +28,7 @@ API = "https://generativelanguage.googleapis.com"
 MARK = "gbatch:"
 NODE_TYPE = "native.google_image"
 POLL_SECONDS = 60
+INLINE_LIMIT = 18_000_000  # Google takes requests in the body up to 20 MB; above that, a file
 _wake = asyncio.Event()
 
 
@@ -99,15 +100,13 @@ async def _fail_all(batch_id, reason: str) -> None:
 
 def _check(resp: httpx.Response) -> httpx.Response:
     if resp.status_code >= 400:
-        try:
-            msg = resp.json().get("error", {}).get("message", "")
-        except ValueError:
-            msg = ""
-        raise RuntimeError(f"Google API {resp.status_code}: {msg[:400]}")
+        logger.error("google batch: %s %s -> %s %s", resp.request.method, resp.request.url.path,
+                     resp.status_code, resp.text[:3000])
+        google_nodes._raise_for_google_error(resp)
     return resp
 
 
-async def _request_lines(job_ids: list[str]) -> list[str]:
+async def _request_lines(job_ids: list[str]) -> list[tuple[str, dict]]:
     from app.worker.tasks import resolve_node_inputs
     lines = []
     async with async_session_maker() as db:
@@ -125,7 +124,7 @@ async def _request_lines(job_ids: list[str]) -> list[str]:
                     raise ValueError("Prompt is empty")
                 job.input_metadata = node_metadata.merge(slot_metadata.values()) or None
                 await db.commit()
-                lines.append(json.dumps({"key": job_id, "request": google_nodes.build_request("image", params, inputs)}))
+                lines.append((job_id, google_nodes.build_request("image", params, inputs)))
             except Exception as exc:
                 logger.warning("batch job %s can't be sent", job_id, exc_info=True)
                 await db.rollback()
@@ -136,11 +135,14 @@ async def _request_lines(job_ids: list[str]) -> list[str]:
 async def _upload(client: httpx.AsyncClient, key: str, name: str, payload: bytes) -> str:
     start = _check(await client.post(f"{API}/upload/v1beta/files", headers={
         "x-goog-api-key": key, "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
-        "X-Goog-Upload-Header-Content-Length": str(len(payload)), "X-Goog-Upload-Header-Content-Type": "application/jsonl",
-    }, json={"file": {"display_name": name}}))
+        "X-Goog-Upload-Header-Content-Length": str(len(payload)), "X-Goog-Upload-Header-Content-Type": "jsonl",
+    }, json={"file": {"display_name": name, "mime_type": "jsonl"}}))
     done = _check(await client.post(start.headers["x-goog-upload-url"], headers={
         "x-goog-api-key": key, "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize"}, content=payload))
-    return done.json()["file"]["name"]
+    body = done.json()
+    file_obj = body.get("file", body) if isinstance(body, dict) else {}
+    file_obj = await google_nodes._wait_for_file_active(client, key, file_obj, label=name)
+    return file_obj["name"]
 
 
 async def _submit(client: httpx.AsyncClient, key: str, batch_id) -> None:
@@ -151,11 +153,29 @@ async def _submit(client: httpx.AsyncClient, key: str, batch_id) -> None:
     if not lines:
         return await _fail_all(batch_id, "nothing to send")
     name = f"orchestrator-{batch_id}"
+    inline_bytes = sum(len(json.dumps(request)) for _, request in lines)
+    mode = "inline" if inline_bytes < INLINE_LIMIT else "file"
+    inline_parts = sum(
+        1 for _, req in lines for c in req.get("contents", []) for part in c.get("parts", [])
+        if "inlineData" in part or "inline_data" in part
+    )
+    sample_config = lines[0][1].get("generationConfig")
+    logger.info(
+        "google batch %s: submitting model=%s mode=%s count=%d bytes=%d sample_config=%s inline_parts=%d",
+        batch_id, model, mode, len(lines), inline_bytes, json.dumps(sample_config), inline_parts,
+    )
     try:
-        file_name = await _upload(client, key, name, ("\n".join(lines) + "\n").encode())
+        if mode == "inline":
+            source = {"requests": {"requests": [{"request": request, "metadata": {"key": k}} for k, request in lines]}}
+        else:
+            payload = "".join(json.dumps({"key": k, "request": request}) + "\n" for k, request in lines).encode()
+            source = {"fileName": await _upload(client, key, name, payload)}
         await _set(batch_id, state="submitting")
-        created = _check(await client.post(f"{API}/v1beta/models/{model}:batchGenerateContent", headers={"x-goog-api-key": key},
-                                           json={"batch": {"display_name": name, "input_config": {"file_name": file_name}}}))
+        created = _check(await client.post(
+            f"{API}/v1beta/models/{model}:batchGenerateContent",
+            headers={"x-goog-api-key": key},
+            json={"batch": {"displayName": name, "inputConfig": source}},
+        ))
     except RuntimeError as exc:  # Google said no: nothing was created
         return await _fail_all(batch_id, str(exc))
     await _set(batch_id, state="polling", name=created.json()["name"])
@@ -180,12 +200,26 @@ async def _adopt(client: httpx.AsyncClient, key: str, batch_id, created_at) -> N
         await _fail_all(batch_id, "The batch submission was interrupted and Google doesn't list it. Run it again.")
 
 
-async def _results(client: httpx.AsyncClient, key: str, data: dict) -> dict[str, dict]:
+async def _results(client: httpx.AsyncClient, key: str, data: dict, job_ids: list[str]) -> dict[str, dict]:
     """key -> {"response": ...} or {"error": ...} of a finished batch."""
     done = data.get("response") or data.get("dest") or (data.get("metadata") or {}).get("output") or {}
+    if isinstance(done.get("output"), dict):
+        done = done["output"]
+    inline = done.get("inlinedResponses")
+    if isinstance(inline, dict):
+        inline = inline.get("inlinedResponses")
+    if inline is not None:
+        out: dict[str, dict] = {}
+        for idx, item in enumerate(inline):
+            key_name = (item.get("metadata") or {}).get("key")
+            if not key_name and idx < len(job_ids):
+                key_name = job_ids[idx]
+            if key_name:
+                out[key_name] = item
+        return out
     file_name = done.get("responsesFile") or done.get("fileName")
     if not file_name:
-        raise RuntimeError("Google finished the batch without a results file")
+        raise RuntimeError("Google finished the batch without results")
     raw = _check(await client.get(f"{API}/download/v1beta/{file_name}:download", headers={"x-goog-api-key": key},
                                   params={"alt": "media"})).content
     lines = (json.loads(line) for line in raw.splitlines() if line.strip())
@@ -214,7 +248,9 @@ async def _deliver(client, key, batch_id, job_id: str, item: dict) -> None:
             return
         try:
             if not response:
-                raise RuntimeError(str((item.get("error") or {}).get("message") or "Google returned an error")[:400])
+                err = item.get("error")
+                msg = google_nodes._format_error_obj(err) if err else "Google returned an error"
+                raise RuntimeError(msg)
             assets = await google_nodes.read_response(client, key, response, model, "image")
             google_nodes.tag_cost(assets, usd)
             effective = await resolve_effective_template(db, node)
@@ -235,12 +271,16 @@ async def _poll(client: httpx.AsyncClient, key: str, batch_id, name: str) -> Non
         _check(await client.post(f"{API}/v1beta/{name}:cancel", headers={"x-goog-api-key": key}))
         return await _set(batch_id, state="done")
     data = _check(await client.get(f"{API}/v1beta/{name}", headers={"x-goog-api-key": key})).json()
+    if data.get("done") is True and data.get("error"):
+        return await _fail_all(batch_id, f"Google batch failed: {google_nodes._format_error_obj(data['error'])}")
     state = str(data.get("state") or (data.get("metadata") or {}).get("state") or "").rsplit("_STATE_", 1)[-1]
     if state in ("FAILED", "CANCELLED", "EXPIRED"):
-        return await _fail_all(batch_id, f"Google batch {state.lower()}: {(data.get('error') or {}).get('message', '')}"[:400])
+        err = data.get("error")
+        msg = google_nodes._format_error_obj(err) if err else ""
+        return await _fail_all(batch_id, f"Google batch {state.lower()}: {msg}" if msg else f"Google batch {state.lower()}")
     if state != "SUCCEEDED":
         return
-    results = await _results(client, key, data)
+    results = await _results(client, key, data, job_ids)
     for job_id in job_ids:
         await _deliver(client, key, batch_id, job_id, results.get(job_id) or {})
     await _set(batch_id, state="done")

@@ -16,6 +16,7 @@ import calendar
 import io
 import json
 import os
+import re
 import struct
 import tempfile
 import time
@@ -31,10 +32,18 @@ from app.core.job_backend import AssetRef
 from app.core.native_backend import NativeBackend
 
 PREFIX = "native.google_"
-ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+API_BASE = "https://generativelanguage.googleapis.com"
+ENDPOINT = f"{API_BASE}/v1beta/models/{{model}}:generateContent"
+INTERACTIONS_ENDPOINT = f"{API_BASE}/v1beta/interactions"
+FILES_UPLOAD_ENDPOINT = f"{API_BASE}/upload/v1beta/files"
+FILE_POLL_INTERVAL = 5.0
+FILE_POLL_TIMEOUT = 300.0
 BILLING_URL = "https://aistudio.google.com/billing"
 LEDGER = BASE_DIR / ".google-account.json"
 _lock = asyncio.Lock()
+
+VIDEO_IMAGE_SLOTS = tuple(f"image_{i}" for i in range(1, 7))
+VIDEO_VIDEO_SLOTS = tuple(f"video_{i}" for i in range(1, 4))
 
 IMAGE_MODELS = ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "gemini-3.1-flash-image",
                 "gemini-3-pro-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"]
@@ -74,7 +83,8 @@ def fields(op: str) -> list[dict]:
                 {"name": "batch", "type": "bool", "label": "Batch: half price, result within 24 h", "default": False}]
     if op == "video":
         return [prompt,
-                *[{"name": f"image_{i}", "type": "image", "label": f"Reference {i}", "required": False} for i in range(1, 3)],
+                *[{"name": name, "type": "image", "label": f"Image {i}", "required": False} for i, name in enumerate(VIDEO_IMAGE_SLOTS, 1)],
+                *[{"name": name, "type": "video", "label": f"Video {i}", "required": False} for i, name in enumerate(VIDEO_VIDEO_SLOTS, 1)],
                 _enum("model", "Model", VIDEO_MODELS),
                 _enum("aspect_ratio", "Aspect ratio", ["16:9", "9:16"]),
                 _enum("resolution", "Resolution", ["720p", "360p", "1080p", "4k"]),
@@ -87,6 +97,28 @@ def fields(op: str) -> list[dict]:
                 {"name": "style", "type": "text", "label": "Delivery style", "default": "", "optional": True, "multiline": False},
                 _enum("model", "Model", SPEECH_MODELS), _enum("voice", "Voice", VOICES)]
     raise ValueError("Unknown Google operation")
+
+
+def prompt_instruction(op: str) -> str:
+    if op == "video":
+        return (
+            "Paid Google Gemini API call (gemini-omni-1.2-flash, prepaid balance; run only when the person asked). "
+            "Filled inputs are sent in order: image_1..image_6, then video_1..video_3, then prompt; empty slots are "
+            "omitted and prompt alone works. Do not set video_config.task. "
+            "In prompt, refer to images and videos in natural language by their order or visual content "
+            "(e.g. 'use the first image as the starting frame', 'the character from the second image', 'extend this video'). "
+            "Do NOT use deprecated control tags (<FIRST_FRAME>, <LAST_FRAME>, <IMAGE_REF_0>, <VIDEO_REF_0>). "
+            "Official limits: output 3-15s (whole seconds), 360p/720p/1080p/4k, 16:9 or 9:16 with native audio. "
+            "Reference images: up to 6 across all durations (up to 3 per character, max 2 characters; supported for "
+            "new generation, editing, and extension). First+last frame interpolation supports 3-10s only. "
+            "Reference videos: up to 3 (max 3s each) for 3-10s outputs, or 1 (max 3s) for 11-15s outputs; "
+            "reference videos are for new generation only and their audio is ignored. "
+            "Uploaded video for editing: up to 15s; video extension uses the last 10s as context and adds 3-10s per "
+            "turn up to 30s total (editing/extending uploaded videos is unavailable in EEA/CH/UK). "
+            "Multi-video reasoning and audio inputs are unsupported."
+        )
+    return ("A paid Google Gemini API call (prepaid balance). `prompt` says what to make; optional image "
+            "slots are references. Run it only when the person asked for it.")
 
 
 def _params(op: str, values: dict) -> dict:
@@ -110,6 +142,28 @@ def estimate(op: str, values: dict) -> float:
         seconds = max(1, len(str(p.get("prompt") or "")) / 15)
         return round(seconds * TTS_TOKENS_PER_SECOND * TTS_OUT_PER_M / 1e6, 4)
     raise ValueError("Unknown Google operation")
+
+
+def prompt_instruction(op: str) -> str:
+    if op == "video":
+        return (
+            "Paid Google Gemini API call (gemini-omni-1.2-flash, prepaid balance; run only when the person asked). "
+            "Filled inputs are sent in order: image_1..image_6, then video_1..video_3, then prompt; empty slots are "
+            "omitted and prompt alone works. Do not set video_config.task. "
+            "In prompt, refer to images and videos in natural language by their order or visual content "
+            "(e.g. 'use the first image as the starting frame', 'the character from the second image', 'extend this video'). "
+            "Do NOT use deprecated control tags (<FIRST_FRAME>, <LAST_FRAME>, <IMAGE_REF_0>, <VIDEO_REF_0>). "
+            "Official limits: output 3-15s (whole seconds), 360p/720p/1080p/4k, 16:9 or 9:16 with native audio. "
+            "Reference images: up to 6 across all durations (up to 3 per character, max 2 characters; supported for "
+            "new generation, editing, and extension). First+last frame interpolation supports 3-10s only. "
+            "Reference videos: up to 3 (max 3s each) for 3-10s outputs, or 1 (max 3s) for 11-15s outputs; "
+            "reference videos are for new generation only and their audio is ignored. "
+            "Uploaded video for editing: up to 15s; video extension uses the last 10s as context and adds 3-10s per "
+            "turn up to 30s total (editing/extending uploaded videos is unavailable in EEA/CH/UK). "
+            "Multi-video reasoning and audio inputs are unsupported."
+        )
+    return ("A paid Google Gemini API call (prepaid balance). `prompt` says what to make; optional image "
+            "slots are references. Run it only when the person asked for it.")
 
 
 def _actual(op: str, model: str, usage: dict | None, fallback: float) -> float:
@@ -201,6 +255,49 @@ def _mime(data: bytes) -> str:
     return "image/png"
 
 
+def _video_mime(data: bytes) -> str:
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        if data[8:12] == b"qt  ":
+            return "video/mov"
+        return "video/mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm"
+    if data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        return "video/avi"
+    if data[:3] == b"FLV":
+        return "video/x-flv"
+    if data[:4] in (b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"):
+        return "video/mpeg"
+    return "video/mp4"
+
+
+def _format_error_obj(err: Any) -> str:
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if msg and not err.get("details"):
+            return str(msg)
+        if msg:
+            return f"{msg}\n{json.dumps(err, ensure_ascii=False)}"
+        return json.dumps(err, ensure_ascii=False)
+    return str(err)
+
+
+def _raise_for_google_error(resp: httpx.Response) -> None:
+    if resp.status_code < 400:
+        return
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and "error" in body:
+        msg = _format_error_obj(body["error"])
+    elif body is not None:
+        msg = json.dumps(body, ensure_ascii=False)
+    else:
+        msg = resp.text.strip()
+    raise RuntimeError(f"Google API {resp.status_code}: {msg}" if msg else f"Google API {resp.status_code}")
+
+
 def _wav(pcm: bytes, rate: int = 24000) -> bytes:
     header = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
     return header + b"data" + struct.pack("<I", len(pcm)) + pcm
@@ -231,13 +328,20 @@ def build_request(op: str, p: dict, inputs: dict[str, Any]) -> dict:
         parts.append({"text": prompt})
     for name, value in inputs.items():
         if isinstance(value, (bytes, bytearray)):
-            parts.append({"inline_data": {"mime_type": _mime(value), "data": base64.b64encode(value).decode()}})
+            parts.append({"inlineData": {"mimeType": _mime(value), "data": base64.b64encode(value).decode()}})
     config: dict[str, Any] = {}
     if op == "image":
-        img = {"imageSize": p["image_size"]}
-        if p["aspect_ratio"] != "Auto":
+        model = p.get("model", "")
+        img: dict[str, Any] = {}
+        if model == "gemini-3.1-flash-lite-image":
+            img["imageSize"] = "1K"
+        elif model != "gemini-2.5-flash-image" and p.get("image_size"):
+            img["imageSize"] = p["image_size"]
+        if p.get("aspect_ratio") and p["aspect_ratio"] != "Auto":
             img["aspectRatio"] = p["aspect_ratio"]
-        config = {"responseModalities": ["IMAGE"], "imageConfig": img}
+        config = {"responseModalities": ["TEXT", "IMAGE"]}
+        if img:
+            config["imageConfig"] = img
     elif op == "video":
         config = {"responseModalities": ["VIDEO"], "videoConfig": {
             "aspectRatio": p["aspect_ratio"], "resolution": p["resolution"], "durationSeconds": int(p["duration"])}}
@@ -284,8 +388,176 @@ def tag_cost(assets: list[AssetRef], usd: float) -> None:
     assets[0].meta["google_usd"] = usd
 
 
+def build_video_request(p: dict, inputs: dict[str, Any], uploaded_videos: list[tuple[str, str]]) -> dict:
+    """The Interactions API body for gemini-omni-1.2-flash (no video_config.task)."""
+    prompt = str(p.get("prompt") or "").strip()
+    content: list[dict[str, Any]] = []
+    for name in VIDEO_IMAGE_SLOTS:
+        value = inputs.get(name)
+        if isinstance(value, (bytes, bytearray)) and len(value) > 0:
+            raw = bytes(value)
+            content.append({"type": "image", "data": base64.b64encode(raw).decode(), "mime_type": _mime(raw)})
+    for uri, mime in uploaded_videos:
+        content.append({"type": "video", "uri": uri, "mime_type": mime})
+    content.append({"type": "text", "text": prompt})
+    return {
+        "model": p["model"],
+        "input": content,
+        "response_format": {
+            "type": "video",
+            "aspect_ratio": p["aspect_ratio"],
+            "resolution": p["resolution"],
+            "duration": f"{int(p['duration'])}s",
+            "delivery": "uri",
+        },
+    }
+
+
+async def _wait_for_file_active(
+    client: httpx.AsyncClient,
+    key: str,
+    file_obj_or_name: dict[str, Any] | str,
+    *,
+    label: str,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + FILE_POLL_TIMEOUT
+    if isinstance(file_obj_or_name, str):
+        name = file_obj_or_name
+        file_obj: dict[str, Any] | None = None
+    else:
+        file_obj = file_obj_or_name
+        name = str(file_obj.get("name") or "")
+    if not name:
+        raise RuntimeError(f"Google Files API did not return a file name for {label}: {json.dumps(file_obj, ensure_ascii=False)}")
+
+    while True:
+        if file_obj is not None:
+            state = file_obj.get("state")
+            if state == "ACTIVE":
+                return file_obj
+            if state == "FAILED":
+                err = file_obj.get("error")
+                detail = _format_error_obj(err) if err else json.dumps(file_obj, ensure_ascii=False)
+                raise RuntimeError(f"Google file processing failed for {label}: {detail}")
+            if state not in ("PROCESSING", None, ""):
+                raise RuntimeError(f"Google file {label} entered unexpected state {state!r}: {json.dumps(file_obj, ensure_ascii=False)}")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Google file {label} did not become ACTIVE within {FILE_POLL_TIMEOUT:.0f}s (last state: {state})")
+            await asyncio.sleep(FILE_POLL_INTERVAL)
+        resp = await client.get(f"{API_BASE}/v1beta/{name}", headers={"x-goog-api-key": key})
+        _raise_for_google_error(resp)
+        body = resp.json()
+        file_obj = body.get("file", body) if isinstance(body, dict) else {}
+
+
+async def _upload_file_and_wait(
+    client: httpx.AsyncClient,
+    key: str,
+    data: bytes,
+    mime_type: str,
+    display_name: str,
+) -> dict[str, Any]:
+    start = await client.post(
+        FILES_UPLOAD_ENDPOINT,
+        headers={
+            "x-goog-api-key": key,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(data)),
+            "X-Goog-Upload-Header-Content-Type": mime_type,
+        },
+        json={"file": {"display_name": display_name}},
+    )
+    _raise_for_google_error(start)
+    upload_url = start.headers.get("x-goog-upload-url")
+    if not upload_url:
+        raise RuntimeError(f"Google Files API did not return x-goog-upload-url for {display_name}")
+    done = await client.post(
+        upload_url,
+        headers={
+            "x-goog-api-key": key,
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        content=data,
+    )
+    _raise_for_google_error(done)
+    body = done.json()
+    file_obj = body.get("file", body) if isinstance(body, dict) else {}
+    return await _wait_for_file_active(client, key, file_obj, label=display_name)
+
+
+async def read_video_response(client: httpx.AsyncClient, key: str, data: dict, model: str) -> list[AssetRef]:
+    """The video media of one Interactions API response; raises with full details when missing."""
+    if data.get("status") == "failed" or data.get("error"):
+        err = data.get("error")
+        msg = _format_error_obj(err) if err else json.dumps(data, ensure_ascii=False)
+        raise RuntimeError(f"Google video generation failed: {msg}")
+
+    video_blocks: list[dict[str, Any]] = []
+    text_blocks: list[str] = []
+    for step in data.get("steps") or []:
+        if not isinstance(step, dict) or step.get("type") != "model_output":
+            continue
+        for block in step.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "video":
+                video_blocks.append(block)
+            elif btype == "text" and block.get("text"):
+                text_blocks.append(str(block["text"]))
+
+    if not video_blocks:
+        for block in data.get("outputs") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "video":
+                video_blocks.append(block)
+            elif btype == "text" and block.get("text"):
+                text_blocks.append(str(block["text"]))
+
+    if not video_blocks and isinstance(data.get("output_video"), dict):
+        video_blocks.append(data["output_video"])
+
+    assets: list[AssetRef] = []
+    for block in video_blocks:
+        if block.get("data"):
+            raw = base64.b64decode(block["data"])
+            mime = block.get("mime_type") or block.get("mimeType") or _video_mime(raw)
+        elif block.get("uri"):
+            uri = str(block["uri"])
+            match = re.search(r"files/([^/:?]+)", uri)
+            if match:
+                file_id = match.group(1)
+                await _wait_for_file_active(client, key, f"files/{file_id}", label=f"files/{file_id}")
+                download_url = (
+                    uri
+                    if uri.startswith(("http://", "https://")) and ":download" in uri
+                    else f"{API_BASE}/v1beta/files/{file_id}:download?alt=media"
+                )
+            else:
+                download_url = uri
+            dl = await client.get(download_url, headers={"x-goog-api-key": key}, follow_redirects=True)
+            _raise_for_google_error(dl)
+            raw = dl.content
+            mime = block.get("mime_type") or block.get("mimeType") or dl.headers.get("content-type") or _video_mime(raw)
+        else:
+            continue
+        mime = mime.split(";")[0].strip()
+        assets.append(AssetRef(data=raw, mime_type=mime, kind=_kind(mime),
+                               meta={"google_model": model, "google_op": "video"}))
+
+    if not assets:
+        details = "\n".join(text_blocks) if text_blocks else json.dumps(data, ensure_ascii=False)
+        raise RuntimeError(f"Google returned no video: {details}")
+    return assets
+
+
 class GoogleBackend(NativeBackend):
     op: str = ""
+    retryable = False
 
     async def _run(self, execution_config: dict, inputs: dict[str, Any]) -> list[AssetRef]:
         op = self.op
@@ -299,20 +571,36 @@ class GoogleBackend(NativeBackend):
             raise RuntimeError(f"Estimated price ${price:.3f} is above the remaining Google balance ${account['balance']:.2f}. "
                                "Correct the balance in Settings if Google shows more.")
         model = p["model"]
-        request = build_request(op, p, inputs)
         key = await api_key()
         async with httpx.AsyncClient(timeout=900) as client:
-            resp = await client.post(ENDPOINT.format(model=model), headers={"x-goog-api-key": key},
-                                     json=request)
-            if resp.status_code >= 400:
-                try:
-                    msg = resp.json().get("error", {}).get("message", "")
-                except ValueError:
-                    msg = ""
-                raise RuntimeError(f"Google API {resp.status_code}: {msg[:400]}")
-            data = resp.json()
-            assets = await read_response(client, key, data, model, op)
-        usd = _actual(op, model, data.get("usageMetadata"), price)
+            if op == "video":
+                uploaded_videos: list[tuple[str, str]] = []
+                for slot in VIDEO_VIDEO_SLOTS:
+                    value = inputs.get(slot)
+                    if not (isinstance(value, (bytes, bytearray)) and len(value) > 0):
+                        continue
+                    raw = bytes(value)
+                    mime = _video_mime(raw)
+                    file_meta = await _upload_file_and_wait(client, key, raw, mime, slot)
+                    uri = file_meta.get("uri") or (f"{API_BASE}/v1beta/{file_meta['name']}" if file_meta.get("name") else "")
+                    if not uri:
+                        raise RuntimeError(f"Google Files API did not return a uri for {slot}: {json.dumps(file_meta, ensure_ascii=False)}")
+                    returned_mime = file_meta.get("mimeType") or file_meta.get("mime_type") or mime
+                    uploaded_videos.append((uri, returned_mime))
+                request = build_video_request(p, inputs, uploaded_videos)
+                resp = await client.post(INTERACTIONS_ENDPOINT, headers={"x-goog-api-key": key}, json=request)
+                _raise_for_google_error(resp)
+                data = resp.json()
+                assets = await read_video_response(client, key, data, model)
+                usd = price
+            else:
+                request = build_request(op, p, inputs)
+                resp = await client.post(ENDPOINT.format(model=model), headers={"x-goog-api-key": key},
+                                         json=request)
+                _raise_for_google_error(resp)
+                data = resp.json()
+                assets = await read_response(client, key, data, model, op)
+                usd = _actual(op, model, data.get("usageMetadata"), price)
         await record_spend(op, model, usd)
         tag_cost(assets, usd)
         return assets
