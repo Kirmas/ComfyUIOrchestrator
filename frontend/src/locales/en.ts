@@ -358,6 +358,7 @@ export const en = {
   "agent.reconnecting": "reconnecting…",
   "agent.working": "The agent is working…",
   "agent.placeholder": "Message the agent (Ctrl+Enter to send)",
+  "agent.suggestionAccept": "Insert suggestion (Tab)",
   "agent.send": "Send",
   "agent.queueAdd": "Queue",
   "agent.queueNow": "Send now",

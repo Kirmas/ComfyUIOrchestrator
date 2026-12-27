@@ -576,6 +576,10 @@ class ClaudeProvider(Provider):
             # the next turn.
             "--model", self.model_for(chat.meta),
         ]
+        if chat.meta.get("origin") != "agent":
+            # Built-in follow-up hint after each turn (stream-json emits
+            # `prompt_suggestion`). Skipped for unattended night-mode turns.
+            args.append("--prompt-suggestions")
         if spec.isolated:
             mcp_path = chat.dir / "mcp.json"
             mcp_path.write_text(json.dumps({
@@ -710,6 +714,15 @@ class ClaudeProvider(Provider):
             await chat.emit({"type": "text", "text": f"Context compacted: {meta.get('pre_tokens', '?')} → {meta.get('post_tokens', '?')} tokens."})
         elif t == "rate_limit_event":
             self.record_limits(e.get("rate_limit_info") or {})
+        elif t == "prompt_suggestion":
+            suggestion = e.get("suggestion")
+            if isinstance(suggestion, str) and suggestion.strip():
+                await chat.emit({"type": "prompt_suggestion", "text": suggestion.strip()})
+            close_task = chat.turn_state.pop("_suggestion_close_task", None)
+            if close_task:
+                close_task.cancel()
+            if proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.close()
         elif t == "result":
             self.record_window(chat, e.get("modelUsage") or {})
             is_err = bool(e.get("is_error"))
@@ -736,8 +749,19 @@ class ClaudeProvider(Provider):
                 "context_tokens": chat.meta.get("context_tokens"),
                 "context_window": self.get_context_window(chat),
             })
-            # The turn is over; closing stdin is what lets the CLI exit.
-            proc.stdin.close()
+            # Give Claude a brief window to emit `prompt_suggestion` after
+            # `result` before closing stdin (which exits the CLI).
+            if not is_err and chat.meta.get("origin") != "agent" and proc.stdin and not proc.stdin.is_closing():
+                async def _close_later():
+                    try:
+                        await asyncio.sleep(2.5)
+                        if proc.stdin and not proc.stdin.is_closing():
+                            proc.stdin.close()
+                    except asyncio.CancelledError:
+                        pass
+                chat.turn_state["_suggestion_close_task"] = asyncio.create_task(_close_later())
+            elif proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.close()
 
     @staticmethod
     def record_context(chat, event: dict) -> None:

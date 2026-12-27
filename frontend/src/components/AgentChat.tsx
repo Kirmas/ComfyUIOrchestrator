@@ -1840,6 +1840,18 @@ export function ChatView({
   }, [events, chat.status]);
   const running = BUSY.has(status);
 
+  // Latest follow-up suggestion from the CLI (cleared once a new turn starts
+  // or the user sends a message).
+  const suggestion = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e.type === "prompt_suggestion") return e.text;
+      if (e.type === "user") return "";
+      if (e.type === "status" && BUSY.has(e.status)) return "";
+    }
+    return "";
+  }, [events]);
+
   // The queue lives in the chat's meta; the stream only says it changed.
   const lastQueueSeq = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) if (events[i].type === "queue") return events[i].seq;
@@ -3009,6 +3021,22 @@ export function ChatView({
           </div>
         </div>
       )}
+      {!isFrozen && !draft && !running && suggestion && (
+        <div className="agent-suggestion-bar">
+          <button
+            type="button"
+            className="agent-suggestion-chip"
+            title={t("agent.suggestionAccept")}
+            onClick={() => {
+              setDraft(suggestion);
+              textareaRef.current?.focus();
+            }}
+          >
+            <span className="agent-suggestion-text">{suggestion}</span>
+            <span className="agent-suggestion-kbd">Tab</span>
+          </button>
+        </div>
+      )}
       <div
         className="agent-input"
         onDragOver={canAttach ? (e) => e.preventDefault() : undefined}
@@ -3091,7 +3119,7 @@ export function ChatView({
         <textarea
           ref={textareaRef}
           value={draft}
-          placeholder={isFrozen ? t("agent.handoff.chatFrozen") : t("agent.placeholder")}
+          placeholder={isFrozen ? t("agent.handoff.chatFrozen") : !draft && suggestion ? suggestion : t("agent.placeholder")}
           disabled={isFrozen || sending}
           onChange={(e) => setDraft(e.target.value)}
           onPaste={
@@ -3106,6 +3134,11 @@ export function ChatView({
               : undefined
           }
           onKeyDown={(e) => {
+            if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !draft && suggestion && !isFrozen) {
+              e.preventDefault();
+              setDraft(suggestion);
+              return;
+            }
             if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               send();

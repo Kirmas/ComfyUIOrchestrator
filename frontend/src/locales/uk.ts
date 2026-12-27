@@ -355,6 +355,7 @@ export const uk: Record<TKey, string> = {
   "agent.reconnecting": "перепідключення…",
   "agent.working": "Агент працює…",
   "agent.placeholder": "Повідомлення агенту (Ctrl+Enter — надіслати)",
+  "agent.suggestionAccept": "Підставити підказку (Tab)",
   "agent.send": "Надіслати",
   "agent.queueAdd": "У чергу",
   "agent.queueNow": "Зараз",

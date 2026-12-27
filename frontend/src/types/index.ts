@@ -731,6 +731,7 @@ export type AgentEvent = { seq: number; ts: number } & (
   | { type: "tool_use"; id: string; name: string; input: string }
   | { type: "tool_result"; tool_use_id: string; is_error: boolean; content: string }
   | { type: "result"; is_error: boolean; subtype?: string; duration_ms?: number; cost_usd?: number; num_turns?: number }
+  | { type: "prompt_suggestion"; text: string }
   | { type: "error"; text: string }
   | { type: "quota_resume"; auto_resume: boolean; resume_at: number | null }
   | { type: "status"; status: string }
