@@ -116,7 +116,7 @@ def build_prompt(task_id: str, project_name: str, instruction: str, inputs: list
         lines += ["INPUTS: none -- create the result from the description alone.", ""]
     lines += [
         "HOW TO WORK:",
-        "- To look at an input picture or mask: view_asset(asset_id). Judge your work by looking, not by guessing.",
+        "- To look at an input picture, mask, video or mesh: view_asset(asset_id). Judge your work by looking, not by guessing.",
     ]
     if find_blender_binary() is not None:
         lines += [

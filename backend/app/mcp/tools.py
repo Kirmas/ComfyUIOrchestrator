@@ -13,7 +13,6 @@ import asyncio
 import json
 import base64
 import io
-import math
 import mimetypes
 import re
 import uuid
@@ -23,8 +22,9 @@ from typing import Literal
 from PIL import Image as PILImage
 from sqlalchemy import select
 
+from app.core.asset_preview import _decode_semaphore
 from app.core.node_types import slot_fields
-from app.core import google_budget, google_nodes
+from app.core import google_budget, google_nodes, video_info
 from app.core import tripo_jobs as studio
 from app.core import node_watch
 from app.api.routes.agent_chats import CHAT_ID_RE, ask_person
@@ -1003,17 +1003,7 @@ def _agent_view(data: bytes, max_px: int, region: list[float] | None) -> tuple[b
         alpha = img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info
         view = img
         if region is not None:
-            width, height = img.size
-            left, top, right, bottom = region
-            # Outward to whole pixels, so a region never rounds away to nothing
-            # (a thin strip of a small image would otherwise crop to 0 px).
-            box = (
-                math.floor(left * width),
-                math.floor(top * height),
-                max(math.floor(left * width) + 1, math.ceil(right * width)),
-                max(math.floor(top * height) + 1, math.ceil(bottom * height)),
-            )
-            view = img.crop(box)
+            view = video_info.crop_region(img, region)
         if view.mode not in ("RGB", "RGBA"):
             view = view.convert("RGBA" if alpha else "RGB")
         if max_px and max(view.size) > max_px:
@@ -1026,57 +1016,148 @@ def _agent_view(data: bytes, max_px: int, region: list[float] | None) -> tuple[b
         return buf.getvalue(), "jpeg", view.size
 
 
+async def _render_asset_for_agent(
+    asset_id: str,
+    kind: str,
+    mime_type: str,
+    storage_key: str,
+    *,
+    max_px: int,
+    region: list[float] | None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    frames: int | None = None,
+    separate: bool = False,
+    include_video_hint: bool = True,
+) -> list:
+    """Render an asset (image/mask, video contact sheet or frames, or mesh
+    four-view contact sheet) into MCP text + Image content blocks."""
+    from mcp.server.fastmcp import Image
+
+    video_info.validate_region(region)
+    has_video_opts = any((start_sec is not None, end_sec is not None, frames is not None, separate))
+    if kind != "video" and has_video_opts:
+        raise ValueError("start_sec, end_sec, frames and separate only apply to video assets")
+
+    if kind == "video":
+        async with _decode_semaphore:
+            data = await asyncio.to_thread(get_storage().get_object, storage_key)
+            result = await asyncio.to_thread(
+                video_info.inspect_video,
+                data,
+                max_px=max_px,
+                region=region,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                frames=frames,
+                separate=separate,
+            )
+        summary = video_info.format_video_summary(
+            asset_id, result, region, include_hint=include_video_hint
+        )
+        if result["mode"] == "sheet":
+            return [summary, Image(data=result["data"], format=result["format"])]
+        dur = result["meta"].get("duration_sec") or 0.0
+        blocks: list = [summary]
+        for frame_item in result["frames"]:
+            if len(result["frames"]) > 1:
+                lbl = video_info._format_ts(frame_item["time_sec"], dur, frame_item["index"])
+                w, h = frame_item["size"]
+                blocks.append(f"frame {lbl} ({w}x{h})")
+            blocks.append(Image(data=frame_item["data"], format=frame_item["format"]))
+        return blocks
+
+    if kind == "mesh":
+        # A quick look without Blender: four views (front/side/top/three-quarter)
+        # of the shape, and the facts. scene_create is for working on it.
+        from app.core import mesh_info
+
+        data = await asyncio.to_thread(get_storage().get_object, storage_key)
+        try:
+            facts = await asyncio.to_thread(mesh_info.describe, data)
+            sheet = await asyncio.to_thread(mesh_info.contact_sheet, data)
+        except ValueError as exc:
+            return [
+                f"asset {asset_id} is a mesh ({mime_type}) that can't be previewed here: {exc}; "
+                "open it with scene_create to look at it"
+            ]
+        return [
+            f"asset {asset_id} (mesh, {facts['format']}): front / side / top / three-quarter views, "
+            f"{facts['triangles']:,} triangles, size {facts['bounding_box_size']}. {facts['axes']}. "
+            "A quick look at the shape, not a render; scene_create + scene_render for detail.",
+            Image(data=sheet, format="png"),
+        ]
+
+    if kind not in ("image", "mask"):
+        return [f"asset {asset_id} is a {kind} ({mime_type}), which can't be shown as a picture"]
+
+    data = await asyncio.to_thread(get_storage().get_object, storage_key)
+    view, fmt, size = await asyncio.to_thread(_agent_view, data, max_px, region)
+    shown = "region " + str(region) + ", " if region else ""
+    return [f"asset {asset_id} ({kind}, {shown}sent at {size[0]}x{size[1]})", Image(data=view, format=fmt)]
+
+
 @mcp_server.tool()
 async def get_candidates(
     node_id: str, max_images: int = 8, max_px: int = _VIEW_MAX_PX, region: list[float] | None = None
 ) -> list:
-    """Look at a node's outputs as actual images, so they can be judged rather
-    than guessed at from metadata.
+    """Look at a node's outputs directly, so they can be judged rather than
+    guessed at from metadata. Images and masks come back as pictures, videos
+    as timestamped contact sheets (with duration/fps/resolution/audio facts),
+    and meshes (GLB/STL) as four-view contact sheets.
 
-    The first line lists every output -- asset_id, whether it's selected, its
-    full size -- whatever max_images is, so max_images=0 is the cheap way to
-    get just the ids (for select_candidate or set_dashboard_result).
+    The first line lists every output -- asset_id, kind, whether it's selected,
+    its full size, and duration/fps for videos -- whatever max_images is, so
+    max_images=0 is the cheap way to get just the ids (for select_candidate or
+    set_dashboard_result).
 
-    Images come back scaled to fit max_px on the long edge; about 1568 is the
+    Visuals come back scaled to fit max_px on the long edge; about 1568 is the
     most a model actually looks at. To inspect detail -- seams between upscale
     tiles, lettering, a hand -- pass region=[left, top, right, bottom] as
     fractions of the image (e.g. [0.4, 0.4, 0.6, 0.6] for the middle): the crop
     is cut from the full-size original before scaling, so a small enough
-    region shows real pixels. The same region applies to every candidate,
-    which makes it easy to compare them. max_px=0 sends images unscaled --
-    avoid it on anything big.
+    region shows real pixels. For a video time range or individual full-size
+    frames, call view_asset(asset_id, start_sec=..., end_sec=..., frames=...,
+    separate=True). max_px=0 sends images unscaled -- avoid it on anything big.
     """
-    from mcp.server.fastmcp import Image
-
-    if region is not None:
-        if len(region) != 4 or not (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1):
-            raise ValueError("region must be [left, top, right, bottom], fractions of the image with left < right and top < bottom")
+    video_info.validate_region(region)
 
     outputs = await _get(f"/api/nodes/{node_id}/outputs")
-    storage = get_storage()
-    listing = [
-        {
+    listing = []
+    for asset in outputs:
+        entry = {
             "asset_id": asset["id"],
             "name": asset.get("name"),
+            "kind": asset.get("kind"),
             "selected": asset.get("selected"),
             "size": f"{asset['width']}x{asset['height']}" if asset.get("width") else None,
             "mime_type": asset.get("mime_type"),
             "created_at": asset.get("created_at"),
         }
-        for asset in outputs
-    ]
+        if asset.get("duration_ms") is not None:
+            entry["duration_ms"] = asset["duration_ms"]
+        if asset.get("fps") is not None:
+            entry["fps"] = asset["fps"]
+        listing.append(entry)
     content: list = [{"type": "text", "text": f"{len(outputs)} candidate(s) for node {node_id}: {listing}"}]
 
     for asset in outputs[: max(0, max_images)]:
+        mime_type = asset.get("mime_type") or ""
+        kind = asset.get("kind") or ("video" if mime_type.startswith("video/") else "image")
         try:
-            data = await asyncio.to_thread(storage.get_object, asset["storage_key"])
-            view, fmt, size = await asyncio.to_thread(_agent_view, data, max_px, region)
+            blocks = await _render_asset_for_agent(
+                asset["id"],
+                kind,
+                mime_type,
+                asset["storage_key"],
+                max_px=max_px,
+                region=region,
+                include_video_hint=True,
+            )
         except Exception as exc:  # one unreadable output shouldn't cost the agent the rest
-            content.append({"type": "text", "text": f"asset {asset['id']}: can't show it as an image ({exc!r})"})
+            content.append({"type": "text", "text": f"asset {asset['id']}: can't show it ({exc!r})"})
             continue
-        shown = "region " + str(region) + ", " if region else ""
-        content.append({"type": "text", "text": f"asset {asset['id']} ({shown}sent at {size[0]}x{size[1]})"})
-        content.append(Image(data=view, format=fmt))
+        content.extend(blocks)
     return content
 
 
@@ -1522,17 +1603,33 @@ async def place_reference_asset(track_id: str, step_index: int, asset_id: str) -
 
 # ---------- agent tasks (core/agent_task.py) ----------
 @mcp_server.tool()
-async def view_asset(asset_id: str, max_px: int = _VIEW_MAX_PX, region: list[float] | None = None) -> list:
-    """Look at a library image (or mask) by its asset id -- for an asset you were
-    handed that isn't in one of your nodes (get_candidates takes a node id).
-    Scaled to fit max_px; region=[left, top, right, bottom] as fractions of the
-    image crops a detail first, exactly as in get_candidates. Meshes, video and
-    audio can't be shown this way. A mesh (GLB/STL) comes back as a four-view
-    contact sheet plus its facts; describe_mesh gives the facts alone."""
-    from mcp.server.fastmcp import Image
+async def view_asset(
+    asset_id: str,
+    max_px: int = _VIEW_MAX_PX,
+    region: list[float] | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    frames: int | None = None,
+    separate: bool = False,
+) -> list:
+    """Look at an asset by its asset_id -- for an asset you were handed that
+    isn't in one of your nodes (get_candidates takes a node id), or to zoom in
+    on a specific moment/region of a video.
 
-    if region is not None and (len(region) != 4 or not (0 <= region[0] < region[2] <= 1 and 0 <= region[1] < region[3] <= 1)):
-        raise ValueError("region must be [left, top, right, bottom], fractions of the image with left < right and top < bottom")
+    - Images and masks: scaled to fit max_px; region=[left, top, right, bottom]
+      as fractions crops a detail from the original first.
+    - Videos (mp4, webm, etc.): returns stream metadata plus a timestamped
+      contact sheet (default 12 frames across the whole clip). Pass
+      start_sec/end_sec to inspect a time window, frames=N (1..24 for a sheet,
+      1..8 when separate=True) to control density, frames=1 for a single frame
+      at start_sec (or midpoint of start_sec..end_sec), separate=True to get
+      each frame as its own image, and/or region=[left, top, right, bottom]
+      to crop a detail (e.g. feet, hands, prop) across all sampled frames.
+    - Meshes (GLB/STL): four-view contact sheet plus facts; describe_mesh gives
+      the facts alone.
+    - Audio/other: can't be shown as a picture.
+    """
+    video_info.validate_region(region)
     try:
         key = uuid.UUID(asset_id)
     except ValueError:
@@ -1542,27 +1639,19 @@ async def view_asset(asset_id: str, max_px: int = _VIEW_MAX_PX, region: list[flo
     if asset is None:
         raise ValueError(f"no asset {asset_id}")
     kind = getattr(asset.kind, "value", asset.kind)
-    if kind == "mesh":
-        # A quick look without Blender: four views (front/side/top/three-quarter)
-        # of the shape, and the facts. scene_create is for working on it.
-        from app.core import mesh_info
-
-        data = await asyncio.to_thread(get_storage().get_object, asset.storage_key)
-        try:
-            facts = await asyncio.to_thread(mesh_info.describe, data)
-            sheet = await asyncio.to_thread(mesh_info.contact_sheet, data)
-        except ValueError as exc:
-            return [f"asset {asset_id} is a mesh ({asset.mime_type}) that can't be previewed here: {exc}; "
-                    "open it with scene_create to look at it"]
-        return [f"asset {asset_id} (mesh, {facts['format']}): front / side / top / three-quarter views, "
-                f"{facts['triangles']:,} triangles, size {facts['bounding_box_size']}. {facts['axes']}. "
-                "A quick look at the shape, not a render; scene_create + scene_render for detail.",
-                Image(data=sheet, format="png")]
-    if kind not in ("image", "mask"):
-        return [f"asset {asset_id} is a {kind} ({asset.mime_type}), which can't be shown as a picture"]
-    data = await asyncio.to_thread(get_storage().get_object, asset.storage_key)
-    view, fmt, size = await asyncio.to_thread(_agent_view, data, max_px, region)
-    return [f"asset {asset_id} ({kind}, sent at {size[0]}x{size[1]})", Image(data=view, format=fmt)]
+    return await _render_asset_for_agent(
+        asset_id,
+        kind,
+        asset.mime_type,
+        asset.storage_key,
+        max_px=max_px,
+        region=region,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        frames=frames,
+        separate=separate,
+        include_video_hint=(not separate and start_sec is None and end_sec is None and frames is None),
+    )
 
 
 @mcp_server.tool()

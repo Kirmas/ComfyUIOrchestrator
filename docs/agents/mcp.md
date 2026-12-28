@@ -60,6 +60,19 @@ same reason. Note fastapi 0.140 represents included routers as `_IncludedRouter`
 objects rather than flattening them into `app.routes` — route *counts* look
 wildly different, but routing is unchanged.
 
+## Video inspection (`core/video_info.py`)
+
+- `get_candidates` and `view_asset` share `_render_asset_for_agent` (`backend/app/mcp/tools.py`),
+  which renders video assets as timestamped JPEG contact sheets (default 12 frames)
+  plus resolution/duration/fps/frame-count/codec/audio facts.
+- `view_asset` also supports `start_sec`, `end_sec`, `frames` (1..24 sheet, 1..8
+  when `separate=True`), `separate=True`, and `region=[left, top, right, bottom]`
+  to inspect specific moments or details.
+- **Keep `threads=1` on every PyAV `frame.to_image(threads=1)` call** — otherwise
+  PyAV leaves a thread pool in thread-local storage that deadlocks `uvloop` `fork()`
+  (see `core/child_process.py` and `scripts/child_process_after_video_test.py`).
+- Tests: `scripts/video_info_test.py`, `scripts/child_process_after_video_test.py`.
+
 ## Google batch and the chat's Google allowance
 
 - `run_nodes_batch` / the `batch` field of `native.google_image` use Gemini's Batch API (half price, up to 24 h).
