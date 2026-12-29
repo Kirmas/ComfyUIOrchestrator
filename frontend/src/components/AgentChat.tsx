@@ -248,6 +248,7 @@ const limitWindowOrder = (id: string) =>
 const SHOW_DONE_KEY = "comfy-orchestrator:agentShowDone";
 // The runner owns the list (and its order); these are just the names shown.
 const MODE_LABELS: Record<string, TKey> = {
+  desktop: "agent.mode.desktop",
   ask: "agent.mode.ask",
   auto: "agent.mode.auto",
   default: "agent.mode.default",
@@ -259,6 +260,7 @@ const MODE_LABELS: Record<string, TKey> = {
   plan: "agent.mode.plan",
 };
 const MODE_HINTS: Record<string, TKey> = {
+  desktop: "agent.modeHint.desktop",
   ask: "agent.modeHint.ask",
   auto: "agent.modeHint.auto",
   default: "agent.modeHint.default",
@@ -365,7 +367,8 @@ export async function createAgentChat(
   const modelInfo = provider.models.find((m) => m.id === effectiveModelId);
   const modelEfforts = modelInfo?.efforts ?? provider.efforts;
   const lastMode = localStorage.getItem(lastModeKey(provider.id, kind));
-  const permissionMode = kind !== "project" && lastMode && provider.permission_modes.includes(lastMode) ? lastMode : undefined;
+  const modes = kind === "pc" ? provider.pc_modes ?? [] : provider.permission_modes;
+  const permissionMode = kind !== "project" && lastMode && modes.includes(lastMode) ? lastMode : undefined;
   const lastEffort = localStorage.getItem(lastEffortKey(provider.id));
   const effort = lastEffort && modelEfforts.includes(lastEffort) ? lastEffort : undefined;
   const fastMode = provider.fast_models.length > 0 && localStorage.getItem(lastFastKey(provider.id)) === "1";
@@ -389,7 +392,7 @@ export async function createAgentChat(
  * - dev: Claude Code in the dev copy of this app, able to change the site
  *   itself; tool calls it isn't already allowed to make come here as
  *   Allow / Deny cards. Offered only when the runner has it enabled;
- * - pc: Claude on the person's own PC, in a project allowed there (PcSection).
+ * - pc: Claude or Codex on the person's PC, in a project allowed there (PcSection).
  * The chats live in the agent runner (agent_runner/runner.py), so they keep
  * going while this page is closed or the orchestrator restarts -- reopening
  * just replays the transcript. */
@@ -399,6 +402,7 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
   const [selectedId, setSelectedId] = useState<string | null>(() => localStorage.getItem(LAST_CHAT_KEY));
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<AgentProviderInfo[]>([]);
+  const [pcs, setPcs] = useState<BridgeClient[]>([]);
   const [kinds, setKinds] = useState<AgentChatKind[]>([]);
   const [showDone, setShowDone] = useState(() => localStorage.getItem(SHOW_DONE_KEY) === "1");
 
@@ -412,6 +416,18 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
       .then((r) => setKinds(r.kinds))
       .catch(() => setKinds([]));
   }, []);
+
+  // The companion can update before the runner. Refresh its capabilities
+  // after the person restarts the runner with the page still open.
+  const waitingForPcCodex = pcs.some((pc) => pc.providers?.includes("codex")) &&
+    !providers.some((p) => p.id === "codex" && p.pc_modes?.length);
+  useEffect(() => {
+    if (!waitingForPcCodex) return;
+    const id = setInterval(() => {
+      agentChatsApi.providers().then((data) => setProviders(data.providers ?? [])).catch(() => {});
+    }, LIST_POLL_MS);
+    return () => clearInterval(id);
+  }, [waitingForPcCodex]);
 
   const reload = () =>
     agentChatsApi
@@ -561,8 +577,10 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
             hasChats={allPcChats.length > 0}
             selectedId={selectedId}
             renderItem={renderItem}
-            claude={providers.find((p) => p.id === "claude")}
-            onCreate={(claude, clientId, folder) => createChat("pc", claude, { clientId, folder })}
+            providers={providers}
+            pcs={pcs}
+            setPcs={setPcs}
+            onCreate={(provider, clientId, folder) => createChat("pc", provider, { clientId, folder })}
           />
         )}
         <LimitsPanel providers={providers} />
@@ -588,7 +606,7 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
             key={selected.id}
             chat={selected}
             provider={providers.find((p) => p.id === (selected.provider ?? "claude"))}
-            providers={providers}
+            providers={selected.pc ? pcProviders(providers, pcs.find((pc) => pc.device_id === selected.pc?.device_id)) : providers}
             onBack={() => select(null)}
             onChanged={reload}
             onSetDone={(done) => setDone(selected, done)}
@@ -602,24 +620,61 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
   );
 }
 
-/** The PC chats, as in Claude Desktop: projects, each with its own chats and "+". */
+function pcProviders(providers: AgentProviderInfo[], pc?: BridgeClient): AgentProviderInfo[] {
+  if (!pc) return [];
+  const ready = pc.providers ?? (pc.problem ? [] : ["claude"]);
+  // Before a runner restart only Claude is supported, even on an updated PC.
+  return providers.filter((p) => ready.includes(p.id) && (p.pc_modes?.length ?? (p.id === "claude" ? 1 : 0)));
+}
+
+function PcStartup({ pc, onChange }: { pc: BridgeClient; onChange: (updated: BridgeClient) => void }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!pc.features.includes("pc_control") || pc.autostart == null) return null;
+  const toggle = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      onChange(await bridgeApi.pcControl(pc, pc.autostart ? "autostart_off" : "autostart_on"));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div>
+      <label className="agent-pc-startup">
+        <input type="checkbox" checked={pc.autostart} onChange={toggle} disabled={busy} />
+        {t("agent.pcStartup")}
+      </label>
+      {error && <div className="error-text">{error}</div>}
+    </div>
+  );
+}
+
+/** PC chats by project, with a button for each available agent. */
 function PcSection({
   chats,
   hasChats,
   selectedId,
   renderItem,
-  claude,
+  providers,
+  pcs,
+  setPcs,
   onCreate,
 }: {
   chats: Chat[];
   hasChats: boolean;
   selectedId: string | null;
   renderItem: (c: Chat) => ReactNode;
-  claude: AgentProviderInfo | undefined;
-  onCreate: (claude: AgentProviderInfo, clientId: string, folder: string) => void;
+  providers: AgentProviderInfo[];
+  pcs: BridgeClient[];
+  setPcs: React.Dispatch<React.SetStateAction<BridgeClient[]>>;
+  onCreate: (provider: AgentProviderInfo, clientId: string, folder: string) => void;
 }) {
   const t = useT();
-  const [pcs, setPcs] = useState<BridgeClient[]>([]);
   const [known, setKnown] = useState(() => stored<Record<string, PcProject[]>>(PC_PROJECTS_KEY));
   const [folded, setFolded] = useState(() => stored<Record<string, boolean>>(PC_FOLDED_KEY));
 
@@ -635,11 +690,11 @@ function PcSection({
           localStorage.setItem(PC_PROJECTS_KEY, JSON.stringify(now));
           setKnown(now);
         })
-        .catch(() => undefined);
+        .catch(() => setPcs([]));
     load();
     const id = setInterval(load, LIST_POLL_MS);
     return () => clearInterval(id);
-  }, []);
+  }, [setPcs]);
 
   const groups = groupPcChats(chats, pcs, known);
   const manyPcs = new Set(groups.map((g) => g.deviceId)).size > 1;
@@ -661,8 +716,15 @@ function PcSection({
       ) : (
         pcs.map((c) => (
           <div key={c.id} className="node-cell-hint">
-            <span className={cx("bridge-dot", !c.problem && "online")} /> {c.name}
+            <span className="bridge-dot online" /> {c.name}
             {c.problem ? `: ${c.problem}` : !c.projects?.length && `: ${t("agent.pcNoFolders")}`}
+            <PcStartup pc={c} onChange={(updated) => setPcs((list) => list.map((pc) => pc.id === updated.id ? updated : pc))} />
+            {c.features.includes("codex") && !c.providers?.includes("codex") && <div>{t("agent.pcCodexSetup")}</div>}
+            {c.providers?.includes("codex") && (
+              <div>{t(!pcProviders(providers, c).some((p) => p.id === "codex")
+                ? "agent.pcCodexRestart" : c.features.includes("codex_chats")
+                  ? "agent.pcCodexShared" : "agent.pcCodexShare")}</div>
+            )}
             {!!c.desktop_hidden && <div>{t("agent.pcHiddenChats", { count: c.desktop_hidden })}</div>}
           </div>
         ))
@@ -671,7 +733,7 @@ function PcSection({
         const shut = isFolded(g);
         // Folding never hides a chat that works, waits for an answer or is open now.
         const shown = shut ? g.chats.filter((c) => c.id === selectedId || c.status === "running" || c.status === "awaiting_approval") : g.chats;
-        const pc = pcs.find((c) => c.device_id === g.deviceId && !c.problem);
+        const pc = pcs.find((c) => c.device_id === g.deviceId);
         const name = g.project?.name ?? t(g.kind === "tasks" ? "agent.pcTasks" : "agent.pcOther");
         return (
           <div key={g.key}>
@@ -681,10 +743,17 @@ function PcSection({
                 {manyPcs && <small> · {g.pcName}</small>}
                 {shut && g.chats.length > 0 && <small> {g.chats.length}</small>}
               </button>
-              {claude && pc && g.project && (
-                <button onClick={() => onCreate(claude, pc.id, g.project!.folders[0])} title={t("agent.newPcChat", { project: name })}>
-                  +
-                </button>
+              {pc && g.project && (
+                <span className="agent-provider-buttons">
+                  {pcProviders(providers, pc).map((p) => {
+                    const label = t("agent.newPcChat", { project: name, provider: p.label });
+                    return (
+                      <button key={p.id} onClick={() => onCreate(p, pc.id, g.project!.folders[0])} title={label} aria-label={label}>
+                        <AgentProviderIcon provider={p.id} />
+                      </button>
+                    );
+                  })}
+                </span>
               )}
             </div>
             {(!shut || shown.length > 0) && (
@@ -1704,7 +1773,7 @@ export function ChatView({
   const [compactMenuOpen, setCompactMenuOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
   const eligibleProviders = useMemo(
-    () => (providers ?? []).filter((p) => p.available && (chat.kind !== "project" || p.supports_project)),
+    () => (providers ?? []).filter((p) => chat.kind === "pc" || (p.available && (chat.kind !== "project" || p.supports_project))),
     [providers, chat.kind],
   );
   const [transferProvider, setTransferProvider] = useState<AgentProviderId | "">("");

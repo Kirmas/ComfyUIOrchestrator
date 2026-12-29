@@ -25,6 +25,7 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -32,7 +33,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.agent_chats import AgentMediaAttach, _call, _self_check, attach_media
+from app.api.routes.agent_chats import AgentMediaAttach, _call, _self_check, ask_person, attach_media
 from app.api.routes.assets import get_asset_file, resolve_download_name, to_asset_read, upload_asset, upload_name
 from app.api.routes.boards import create_library_asset
 from app.core import asset_response
@@ -49,7 +50,7 @@ from app.core.ue_groom_abc import is_ue_groom_binary, ue_groom_to_abc
 from app.db.base import async_session_maker, get_db
 from app.core.upload_type import resolve_upload
 from app.db.models import Asset, BridgeDevice, Dashboard, Node, NodeKind, NodeStatus, Project, Track
-from app.mcp.client import get_client
+from app.mcp.client import AGENT_ACTOR_HEADER, get_client
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/bridge", tags=["bridge"])
@@ -168,9 +169,12 @@ async def revoke_device(device_id: uuid.UUID, db: AsyncSession = Depends(get_db)
 # ------------------------------------------------------------ connection ----
 def _pc_info(hello: dict) -> dict:
     pc = hello.get("pc") if isinstance(hello.get("pc"), dict) else {}
+    providers = pc.get("providers", [] if pc.get("problem") else ["claude"])  # older companions
     projects = [{"name": str(p.get("name") or "")[:200], "folders": [str(f)[:500] for f in p.get("folders") or []][:50]}
                 for p in (pc.get("projects") or [])[:50] if isinstance(p, dict) and p.get("folders")]
     return {"folders": [str(f)[:500] for f in (pc.get("folders") or [])[:50]], "projects": projects,
+            "providers": [p for p in ("claude", "codex") if isinstance(providers, list) and p in providers],
+            "autostart": pc.get("autostart") if isinstance(pc.get("autostart"), bool) else None,
             "inbox": str(pc.get("inbox") or "")[:500], "tasks": str(pc.get("tasks") or "")[:500],
             "problem": str(pc.get("problem") or "")[:300]}
 
@@ -561,9 +565,39 @@ async def upload_from_app(
 
 
 # ----------------------------------------------------- the PC companion ----
-# Claude on the person's PC. The runner holds the chats and turns; these routes
+# Agents on the person's PC. The runner holds the chats and turns; these routes
 # only check the device key and pass its own id along, so one PC can never read
 # or answer another's turn.
+
+
+class PcControl(BaseModel):
+    action: Literal["shutdown", "autostart_on", "autostart_off"]
+    device_id: str
+
+
+@router.post("/pc/{client_id}/control")
+async def pc_control(client_id: str, payload: PcControl, request: Request):
+    """Page-only. Bind the action to the exact connection the person sees."""
+    if request.headers.get(AGENT_ACTOR_HEADER, "").lower() == "agent":
+        raise HTTPException(403, "Only the person can operate the PC controls")
+    client = hub.get(client_id)
+    if not client or client.app != "pc" or client.device_id != payload.device_id:
+        raise HTTPException(409, "That PC is not connected")
+    if "pc_control" not in client.features:
+        raise HTTPException(409, "Update Orchestrator PC first")
+    if client.pending:
+        raise HTTPException(409, "That PC is handling another request")
+    try:
+        result = await hub.request(client, {"type": "pc_control", "action": payload.action}, 10)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "No confirmation from the PC. Check its state before trying again.")
+    except BridgeError as exc:
+        raise HTTPException(409, str(exc))
+    if not result["ok"]:
+        raise HTTPException(409, result["message"] or "The PC refused the request")
+    if payload.action != "shutdown":
+        client.pc["autostart"] = payload.action == "autostart_on"
+    return client.public()
 
 
 async def _pc_device(device: BridgeDevice = Depends(_device)) -> str:
@@ -590,17 +624,21 @@ async def agent_output(run_id: uuid.UUID, request: Request, device_id: str = Dep
 
 @router.post("/device/agent/desktop")
 async def agent_desktop(request: Request, device_id: str = Depends(_pc_device)):
-    """The chats open in Claude Desktop on that PC (its desktop_chats.py)."""
+    """Each desktop program compares its own chat list independently."""
     client = next((c for c in hub.of_device(device_id) if c.app == "pc"), None)
     if client is None:
         raise HTTPException(503, "not connected yet")
     body = await request.json()
-    client.pc["desktop_hidden"] = int(body.get("hidden") or 0)
+    codex = body.get("provider") == "codex"
+    if not codex:
+        client.pc["desktop_hidden"] = int(body.get("hidden") or 0)
     if "projects" in body:  # may have changed in Claude Desktop since the hello
         now = _pc_info({"pc": body})
         client.pc.update(folders=now["folders"], projects=now["projects"])
     pc = {"device_id": device_id, "name": client.name, "inbox": client.pc["inbox"]}
-    return await _call("POST", f"/pc/{device_id}/desktop", json={"chats": body["chats"], "pc": pc, **_self_check()})
+    # A runner awaiting restart must not mistake Codex threads for Claude sessions.
+    endpoint = "codex-desktop" if codex else "desktop"
+    return await _call("POST", f"/pc/{device_id}/{endpoint}", json={"chats": body["chats"], "pc": pc, **_self_check()})
 
 
 @router.post("/device/agent/desktop/{session_id}")
@@ -618,6 +656,12 @@ async def _pc_chat(chat_id: str, device_id: str = Depends(_pc_device)) -> str:
     if res.status_code != 200:
         raise HTTPException(404, "That chat does not run on this PC")
     return path
+
+
+@router.post("/device/agent/chats/{chat_id}/screenshot-approval", status_code=204)
+async def screenshot_approval(chat_id: str, request: Request, _: str = Depends(_pc_chat)):
+    window = str((await request.json()).get("window") or "")[:300]
+    await ask_person(chat_id, "pc.screenshot", f"Capture window “{window}”" if window else "Capture the whole PC screen")
 
 
 @router.get("/device/agent/chats/{chat_id}/files/{file_id}/{name}")
@@ -654,14 +698,14 @@ async def agent_send_file(chat_id: str, file: UploadFile, caption: str = Form(""
     return {"asset_id": str(asset.id), "shown": shown.status_code == 200}
 
 
-def pc_for_chat(client_id: str | None, folder: str | None, task: str | None = None) -> dict:
+def pc_for_chat(client_id: str | None, folder: str | None, task: str | None = None, *, provider: str = "claude") -> dict:
     """Which PC and folder a new chat gets, taken from what that PC itself
     offers right now -- never a path typed on the page."""
     client = hub.get(client_id or "")
     if client is None or client.app != "pc":
         raise HTTPException(409, "That PC is not connected. Start the companion program on it.")
-    if client.pc["problem"]:
-        raise HTTPException(409, f"{client.name}: {client.pc['problem']}")
+    if provider not in client.pc["providers"]:
+        raise HTTPException(409, f"{client.name}: {provider} is unavailable on this PC (start.cmd --setup)")
     if task is not None:
         folder = client.pc["tasks"] + ("\\" if "\\" in client.pc["tasks"] else "/") + task
     elif folder not in client.pc["folders"]:
@@ -671,11 +715,15 @@ def pc_for_chat(client_id: str | None, folder: str | None, task: str | None = No
 
 class AgentWake(BaseModel):
     device_id: str
+    provider: str = "claude"
 
 
 @router.post("/agent/wake", status_code=204)
 async def wake_agent(payload: AgentWake):
     """The runner has a turn for this PC."""
+    pcs = [c for c in hub.of_device(payload.device_id) if c.app == "pc"]
+    if pcs and not any(payload.provider in c.pc["providers"] for c in pcs):
+        raise HTTPException(400, f"{payload.provider} is unavailable on this PC (start.cmd --setup)")
     if not await hub.wake_agent(payload.device_id):
         raise HTTPException(409, "That PC is not connected")
 

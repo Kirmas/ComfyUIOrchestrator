@@ -1,26 +1,36 @@
-Orchestrator PC: Claude on this computer, driven from the Orchestrator page.
+Orchestrator PC runs Claude Code and Codex on this computer from the Agent tab.
 
-1. Unpack the folder where it may stay, for example D:\OrchestratorPC.
-2. Run start.cmd. The first run downloads Python and Claude into this folder.
-3. Type the Orchestrator's address, then approve the request on its Settings
-   page (the same code must show in both places).
-4. Log in to Claude in the browser window that opens.
-5. Press Enter to work in the projects (environments) you have in Claude Desktop.
-   Change one there, and it changes here. If there are none, name the folders.
-6. Press Enter to make it the same Claude you already use on this PC: its
-   memory, CLAUDE.md, skills, connectors and MCP servers (also Claude Desktop's,
-   for example Blender). Memory belongs to a folder: the first one of the
-   project.
+1. Unpack the folder somewhere permanent such as D:\OrchestratorPC.
+2. Run start.cmd. It downloads a private Python runtime on first use.
+3. Enter the Orchestrator address and choose Claude, Codex or both.
+4. Follow the sign-in prompts on this PC and select the projects the page may use.
+   Check the folders before accepting. A project includes its subfolders.
+5. Approve pairing on the Orchestrator Settings page. Check the same code appears
+   on both screens.
 
-While the window is open, the Agent tab has a "PC" section. Closing the window
-turns it all off at once.
+To add Codex to an existing installation or change chat sharing, wait for work
+to finish, close this window and run setup-codex.cmd. A signed-in Codex CLI may
+already be detected. Setup offers to install the CLI if it is missing.
+Codex runs as this Windows user with the local Codex profile, MCP servers,
+project rules and permissions. The page adds its own Orchestrator and PC tools.
+Settings selected only inside a Desktop window may differ.
 
-To change any of these answers:  start.cmd --setup
-It updates itself from your Orchestrator, between turns, and starts again. Only
-a new start.cmd has to be downloaded by hand (the window says so): unpack it
-over this folder. data\ holds your settings, login and files and is not part of
-the download.
+When you enable sharing here, the page can list Codex chats and copy recent
+message text for allowed folders. Both clients resume the same local Codex
+thread. Use one window at a time and reopen the chat to refresh it. This needs
+a recent Codex CLI and a common local profile. Projects in WSL and the cloud
+are separate. New chats made here are stored by Codex in its own history.
 
-If you chose "the same as my own Claude", the open Claude Desktop chats from the
-allowed folders also appear on the page, with their messages, and new chats from
-the page are added to Claude Desktop. Its files are only read.
+Claude is downloaded into this folder. You can use your own Claude and its
+memory, CLAUDE.md, skills, connectors, permissions, Desktop projects and chats,
+or keep a separate Claude here. The main folder determines project memory.
+Changes to an imported Claude Desktop environment also change its allowed folders.
+
+In Agent > PC, select automatic startup to open start.cmd at Windows sign-in.
+Clear it before moving this folder. Closing the window disconnects the PC.
+Server > Shut down PC targets only the computer named in the confirmation.
+Save your work first. The companion refuses while a PC chat is running.
+
+To change the setup, run start.cmd --setup. This program updates itself from
+your paired Orchestrator between turns. If start.cmd itself changes, the window
+asks you to download it again. Keep data\ for local settings, login and files.

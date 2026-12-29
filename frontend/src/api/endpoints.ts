@@ -562,6 +562,8 @@ export const pushApi = {
 
 export const bridgeApi = {
   clients: () => api.get<BridgeClient[]>("/api/bridge/clients"),
+  pcControl: (pc: Pick<BridgeClient, "id" | "device_id">, action: "shutdown" | "autostart_on" | "autostart_off") =>
+    api.post<BridgeClient>(`/api/bridge/pc/${pc.id}/control`, { device_id: pc.device_id, action }),
   send: (assetId: string, clientId: string) =>
     api.post<BridgeSendResult>("/api/bridge/send", { asset_id: assetId, client_id: clientId }),
   pairing: () => api.get<BridgePairRequest[]>("/api/bridge/pairing"),

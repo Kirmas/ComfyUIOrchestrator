@@ -829,6 +829,7 @@ export interface AgentProviderInfo {
   models: AgentModel[];
   default: string;
   permission_modes: string[];
+  pc_modes?: string[];
   // Project chats need a CLI that can be limited to the orchestrator's tools.
   supports_project: boolean;
   supports_compact?: boolean;
@@ -976,7 +977,9 @@ export interface BridgeClient {
   /** The computer's address, for Unreal's own Pixel Streaming page. */
   host: string | null;
   busy: number;
-  /** app "pc": the folders Claude may work in, and why it can't yet (empty = ready). */
+  /** Agent CLIs ready on this PC independently of the server's installations. */
+  providers?: AgentProviderId[];
+  autostart?: boolean | null;
   folders?: string[];
   /** The same folders by project; a chat starts in a project's first one and may use all of them. */
   projects?: { name: string; folders: string[] }[];
@@ -1165,6 +1168,7 @@ export interface PowerStatus {
 export interface PowerOverview {
   config: PowerConfig;
   status: PowerStatus;
+  pcs?: Pick<BridgeClient, "id" | "device_id" | "name">[];
 }
 
 export interface PowerTestResult {

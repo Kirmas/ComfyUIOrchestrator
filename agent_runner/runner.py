@@ -33,7 +33,7 @@ Three kinds of chat, one Profile class each:
   user's own settings, CLAUDE.md and memory, in auto mode. Can change the
   site itself, so it is opt-in (RUNNER_DEV_ENABLED=1); whatever the auto-mode
   classifier wants confirmed is asked on the page.
-- "pc": Claude Code on the person's own Windows PC, in a folder they allowed
+- "pc": Claude Code or Codex on the person's own Windows PC, in a folder they allowed
   there. The process runs under a companion program on that PC; here it is a
   RemoteProc (pc_link.py) and everything else about the turn is the same.
 
@@ -511,7 +511,7 @@ def public_meta(chat: Chat) -> dict:
         m["pc_task"] = {"from_chat": task.get("from_chat"), "name": task["name"], "returned": len(task.get("results", []))}
     m["supports_compact"] = provider.supports_compact
     ctx = chat.meta.get("context_tokens")
-    if ctx is None and chat.meta.get("session_id"):
+    if ctx is None and chat.meta.get("session_id") and m["kind"] != "pc":
         ctx = provider.get_context_tokens(chat)
         if ctx:
             chat.meta["context_tokens"] = ctx
@@ -696,8 +696,8 @@ class PcProfile(Profile):
         for field in ("device_id", "name", "folder", "inbox"):
             if not isinstance(pc.get(field), str) or not pc[field]:
                 return f"Missing pc.{field}"
-        if (body.get("provider") or DEFAULT_PROVIDER) != "claude":
-            return "Only Claude runs on a PC"
+        if (body.get("provider") or DEFAULT_PROVIDER) not in pc_link.MODES:
+            return "This agent cannot run on a PC"
         task = body.get("pc_task")  # set by create_pc_task and carried by trim/transfer only
         return {"pc": {k: pc[k] for k in ("device_id", "name", "folder", "inbox")}, **({"pc_task": task} if task else {})}
 
@@ -705,11 +705,12 @@ class PcProfile(Profile):
         raise NotImplementedError("a PC chat has no folder on this machine")
 
     def permission_modes(self, provider):
-        return pc_link.MODES
+        return pc_link.MODES.get(provider.id, [])
 
     def mode_for(self, chat, provider):
         mode = chat.meta.get("permission_mode")
-        return mode if mode in pc_link.MODES else pc_link.MODES[0]
+        modes = self.permission_modes(provider)
+        return mode if mode in modes else modes[0]
 
     def _path(self, chat, *parts: str) -> str:
         """Under this chat's own inbox folder on the PC, in that PC's notation."""
@@ -721,13 +722,14 @@ class PcProfile(Profile):
 
     def spec(self, chat):
         prompt = pc_link.PC_PROMPT.format(folder=chat.meta["pc"]["folder"], inbox=self._path(chat), chat_id=chat.id)
-        return TurnSpec(system_prompt=prompt + (pc_link.TASK_PROMPT if chat.meta.get("pc_task") else ""))
+        return TurnSpec(system_prompt=prompt + (pc_link.TASK_PROMPT if chat.meta.get("pc_task") else ""), remote=True)
 
     async def spawn(self, chat, provider, spec, text, images):
         m = chat.meta
         task = m.get("pc_task")
         try:
             return await pc_link.start(chat, {
+                "provider": provider.id,
                 "folder": m["pc"]["folder"],
                 "model": provider.model_for(m),
                 "effort": provider.effort_for(m),
@@ -824,6 +826,9 @@ async def ask_permission(chat: Chat, proc: asyncio.subprocess.Process, req_id: s
         await chat.set_status("running")
     if proc.returncode is None:
         await provider_of(chat).answer_request(proc, req_id, request, answer)
+        if isinstance(proc, pc_link.RemoteProc) and req_id in chat.turn_state.get("pc_questions", {}):
+            del chat.turn_state["pc_questions"][req_id]
+            proc.checkpoint(chat.turn_state)
 
 
 async def trim_chat(chat: Chat) -> Chat | None:
@@ -1014,6 +1019,12 @@ async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc
     proc = None
 
     def ask(req_id: str, request: dict, *, shown: bool = False) -> None:
+        if isinstance(proc, pc_link.RemoteProc) and provider.id == "codex":
+            # The async question points back to the live turn. Restore that
+            # reference on restart rather than serializing a circular object.
+            chat.turn_state.setdefault("pc_questions", {})[req_id] = {k: v for k, v in request.items() if k != "codex_state"}
+            if request.get("codex_async"):
+                request["codex_state"] = chat.turn_state
         asks.append(asyncio.create_task(ask_permission(chat, proc, req_id, request, shown=shown)))
 
     try:
@@ -1033,10 +1044,10 @@ async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc
             paths = [chat.attachments_dir / name for name in images]
             proc = await profile.spawn(chat, provider, spec, launch_text, paths)
             chat.proc = proc
-            await provider.begin(chat, proc, spec, text, paths)
+            await provider.begin(chat, proc, spec, launch_text, paths)
         remote = proc if isinstance(proc, pc_link.RemoteProc) else None
         if remote and not resumed:
-            await remote.begun()
+            await remote.begun(chat.turn_state)
 
         async def read_stderr():
             async for line in proc.stderr:
@@ -1051,8 +1062,13 @@ async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc
                 event = None
             if event is not None:
                 await provider.on_event(chat, proc, event, ask)
+                if remote and provider.id == "codex" and event.get("method") == "turn/started":
+                    # Codex's native history already includes this page turn.
+                    if turn_id := chat.turn_state.get("turn_id"):
+                        chat.meta["desktop_seen"] = turn_id
+                        chat.save_meta()
             if remote:
-                remote.handled(chat.turn_state)
+                await remote.handled(chat.turn_state)
         code = await proc.wait()
         await stderr_task
         if (chat.turn_state.get("expects_result") and not chat.turn_state.get("result_received")
@@ -1497,7 +1513,7 @@ def do_create_chat(body: dict) -> tuple[Chat | None, str | None, int]:
     provider = PROVIDERS.get(body.get("provider") or DEFAULT_PROVIDER)
     if not provider:
         return None, f"Unknown provider: {body.get('provider')!r}", 400
-    if not provider.available:
+    if profile.kind != "pc" and not provider.available:
         return None, f"{provider.label} is not installed on this machine", 400
     if profile.kind == "project" and not provider.supports_project:
         return None, f"{provider.label} can't run project chats (it can't be limited to the orchestrator's tools)", 400
@@ -1638,7 +1654,7 @@ async def list_models(request: Request):
     # models/default/permission_modes: the shape before providers existed
     # (a page that hasn't reloaded yet still reads them).
     return JSONResponse({
-        "providers": [p.describe() for p in PROVIDERS.values()],
+        "providers": [{**p.describe(), "pc_modes": PROFILES["pc"].permission_modes(p)} for p in PROVIDERS.values()],
         "default_provider": DEFAULT_PROVIDER,
         "models": claude.models,
         "default": claude.default_model,
@@ -1902,7 +1918,8 @@ async def list_attachments(request: Request):
         return JSONResponse({"detail": "Chat not found"}, status_code=404)
     # Import only this provider session's generated outputs, including images
     # produced during the current turn, before reporting attachment names.
-    await provider_of(chat).recover_outputs(chat)
+    if chat.meta["kind"] != "pc":
+        await provider_of(chat).recover_outputs(chat)
     items = []
     if chat.attachments_dir.is_dir():
         for path in sorted(chat.attachments_dir.iterdir()):
@@ -3027,12 +3044,17 @@ def bring_back(chat: Chat) -> None:
 forgotten_desktop = pc_desktop.Forgotten(CHATS_DIR.parent / "pc_desktop_forgotten.json")
 
 
-async def pc_desktop_list(request: Request):
-    """Claude Desktop's open chats on that PC -> the same chats here. Answers how
+async def pc_codex_list(request: Request):
+    return await pc_desktop_list(request, "codex")
+
+
+async def pc_desktop_list(request: Request, provider_id: str = "claude"):
+    """A desktop client's open chats on that PC -> the same chats here. Answers how
     far each is known here, and which chats made here Desktop may lack."""
     body = await request.json()
-    device_id, claude = request.path_params["device_id"], PROVIDERS["claude"]
-    mine = [c for c in chats.values() if c.meta["kind"] == "pc" and c.meta["pc"]["device_id"] == device_id]
+    device_id, provider = request.path_params["device_id"], PROVIDERS[provider_id]
+    mine = [c for c in chats.values() if c.meta["kind"] == "pc" and c.meta["pc"]["device_id"] == device_id
+            and provider_of(c) is provider]
     forgotten, seen, listed = forgotten_desktop.all(), {}, set()
     for d in body["chats"]:
         if d["desktop_id"] in forgotten:
@@ -3040,10 +3062,10 @@ async def pc_desktop_list(request: Request):
         listed.add(d["desktop_id"])
         chat = next((c for c in mine if d["desktop_id"] == c.meta.get("desktop_id") or d["session_id"] == c.meta.get("session_id")), None)
         if not chat:
-            model = d.get("model") if d.get("model") in claude.model_ids else claude.default_model
+            model = d.get("model") if d.get("model") in provider.model_ids else provider.default_model
             chat, err, _ = do_create_chat({
-                "kind": "pc", "title": str(d.get("title") or "")[:200], "model": model,
-                "effort": d.get("effort") if d.get("effort") in claude.efforts_for(model) else None,
+                "kind": "pc", "provider": provider_id, "title": str(d.get("title") or "")[:200], "model": model,
+                "effort": d.get("effort") if d.get("effort") in provider.efforts_for(model) else None,
                 "permission_mode": d.get("permissionMode"), "pc": {**body["pc"], "folder": d["folder"]},
                 "api_url": body.get("api_url"), "api_token": body.get("api_token"),
             })
@@ -3061,10 +3083,11 @@ async def pc_desktop_list(request: Request):
             bring_back(chat)
         if json.dumps(m) != before:
             chat.save_meta()
-        seen[m["session_id"]] = m.get("desktop_seen")
+        if provider_id == "claude" or m.get("status") not in BUSY:
+            seen[m["session_id"]] = m.get("desktop_seen")
     for chat in mine:
         m = chat.meta
-        if m.get("desktop_id") and m["desktop_id"] not in listed and not m.get("done") and m.get("status") not in BUSY:
+        if provider_id == "claude" and m.get("desktop_id") and m["desktop_id"] not in listed and not m.get("done") and m.get("status") not in BUSY:
             m.update(done=True, done_at=now(), desktop_archived=True)
             chat.save_meta()
     ours = [c.meta["session_id"] for c in mine if c.meta.get("session_started") and not c.meta.get("desktop_id") and not c.meta.get("done")
@@ -3074,37 +3097,55 @@ async def pc_desktop_list(request: Request):
 
 async def pc_desktop_entries(request: Request):
     body = await request.json()
+    provider_id = body.get("provider", "claude")
     chat = next((c for c in chats.values() if c.meta["kind"] == "pc" and c.meta["pc"]["device_id"] == request.path_params["device_id"]
+                 and provider_of(c).id == provider_id
                  and c.meta.get("desktop_id") and c.meta.get("session_id") == request.path_params["session_id"]), None)
     if not chat:
         return JSONResponse({"detail": "Not found"}, status_code=404)
     have = chat.meta.get("desktop_seen") or ""
-    fresh = pc_desktop.to_events([e for e in body["entries"] if e["ts"] > have])  # a repeated batch adds nothing
+    if provider_id == "codex":  # a native turn id, not a timestamp
+        if have != (body.get("after") or ""):
+            return JSONResponse({"detail": "History already changed"}, status_code=409)
+        fresh = pc_desktop.to_events(body["entries"])
+        chat.meta["desktop_seen"] = body["seen"]
+    else:
+        fresh = pc_desktop.to_events([e for e in body["entries"] if e["ts"] > have])
+        chat.meta["desktop_seen"] = max(have, body["seen"])
     if fresh:
         await chat.append_history(fresh)
         chat.meta.pop("desktop_told", None)
         bring_back(chat)  # someone went on with it
-    chat.meta["desktop_seen"] = max(have, body["seen"])
     chat.save_meta()
     return JSONResponse({"ok": True})
 
 
-def pc_task_settings(body: dict) -> dict:
-    """Model, effort and fast mode of a new PC task: the ones named, else those
-    of the chat that asks, else the usual default. An effort chosen for the
-    asker's model isn't carried over to a different, named one."""
-    named = {k: body[k] for k in ("model", "effort") if body.get(k)}
-    asker = chats.get(body.get("from_chat") or "")
-    claude = PROVIDERS["claude"]  # the only one that runs on the PC
-    if "model" in named or not asker or provider_of(asker) is not claude or claude.model_for(asker.meta) not in claude.model_ids:
-        return named
-    return {"model": claude.model_for(asker.meta), "effort": claude.effort_for(asker.meta), "fast_mode": asker.meta.get("fast_mode"), **named}
+def pc_task_settings(body: dict, asker: Chat) -> dict:
+    """Inherit missing settings from the requesting chat on every round."""
+    provider = provider_of(asker)
+    model = body.get("model") or provider.model_for(asker.meta)
+    inherited = provider.effort_for(asker.meta)
+    effort = body.get("effort") or (inherited if inherited in provider.efforts_for(model) else None)
+    return {"provider": provider.id, "model": model, "effort": effort,
+            "fast_mode": provider.fast_for(asker.meta) and provider.fast_allowed(model)}
 
 
 async def create_pc_task(request: Request):
-    """A dev agent hands a folder and a brief to Claude on the PC (scripts/pc_task.py).
+    """A dev agent hands a folder and a brief to the PC (scripts/pc_task.py).
     With chat_id, the next round of an earlier task: same chat, same folder there."""
     body = await request.json()
+    asker = chats.get(body.get("from_chat") or "")
+    if not asker:
+        return JSONResponse({"detail": "A PC task needs a requesting chat"}, status_code=400)
+    provider = provider_of(asker)
+    if provider.id not in pc_link.MODES or (body.get("provider") and body["provider"] != provider.id):
+        return JSONResponse({"detail": "PC tasks must use the requesting chat's provider"}, status_code=403)
+    settings = pc_task_settings(body, asker)
+    model, effort = settings["model"], settings["effort"]
+    if model not in provider.model_ids:
+        return JSONResponse({"detail": f"Unknown model for {provider.label}: {model!r}"}, status_code=400)
+    if effort and effort not in provider.efforts_for(model):
+        return JSONResponse({"detail": f"No effort level {effort!r}"}, status_code=400)
     root = Path(str(body.get("root") or ""))
     brief = str(body.get("brief") or "").strip()
     if not root.is_absolute() or not root.is_dir() or not brief:
@@ -3120,22 +3161,20 @@ async def create_pc_task(request: Request):
             return JSONResponse({"detail": "No such task chat"}, status_code=404)
         if chat.meta.get("status") in BUSY:
             return JSONResponse({"detail": "That task is still being worked on; send it a message instead"}, status_code=409)
-        # The next round keeps the chat's settings unless others are named.
-        provider, model, effort = provider_of(chat), body.get("model"), body.get("effort")
-        if model and model not in provider.model_ids:
-            return JSONResponse({"detail": f"Unknown model: {model!r}"}, status_code=400)
-        if effort and effort not in provider.efforts_for(model or provider.model_for(chat.meta)):
-            return JSONResponse({"detail": f"No effort level {effort!r}"}, status_code=400)
-        chat.meta.update({k: v for k, v in (("requested_model", model), ("effort", effort)) if v})
+        if provider_of(chat) is not provider:
+            return JSONResponse({"detail": "A task keeps its original provider"}, status_code=403)
+        chat.meta.update(requested_model=model, effort=effort, fast_mode=settings["fast_mode"])
         chat.meta["pc_task"].update(source)
     else:
         name = str(body.get("name") or root.name)[:80]
         pc = body.get("pc") or {}
         # Auto if that is what the person uses on the PC now, else the usual one for code.
-        last = max((c for c in chats.values() if c.meta["kind"] == "pc"), key=lambda c: c.meta.get("updated_at") or 0, default=None)
+        provider_id = provider.id
+        last = max((c for c in chats.values() if c.meta["kind"] == "pc" and provider_of(c).id == provider_id
+                    and c.meta["pc"]["device_id"] == pc.get("device_id")), key=lambda c: c.meta.get("updated_at") or 0, default=None)
         mode = "auto" if last and last.meta.get("permission_mode") == "auto" else "acceptEdits"
         chat, err, code = do_create_chat({
-            **{k: body.get(k) for k in ("api_url", "api_token")}, **pc_task_settings(body),
+            **{k: body.get(k) for k in ("api_url", "api_token")}, **settings,
             "kind": "pc", "title": name, "permission_mode": mode, "pc": pc,
             "pc_task": {"name": name, "key": re.split(r"[\\/]", str(pc.get("folder") or ""))[-1], **source},
         })
@@ -3210,7 +3249,8 @@ async def lifespan(app):
     await mark_interrupted()
     for chat in chats.values():
         try:
-            await provider_of(chat).recover_outputs(chat)
+            if chat.meta["kind"] != "pc":
+                await provider_of(chat).recover_outputs(chat)
         except Exception as exc:  # noqa: BLE001 -- one bad file must not prevent startup
             print(f"recover_outputs ({chat.id}): {exc!r}", flush=True)
         arm_quota_resume(chat)
@@ -3241,6 +3281,7 @@ routes = [
     Route("/pc/{device_id}/runs/{run_id}/input", pc_input, methods=["GET"]),
     Route("/pc/{device_id}/runs/{run_id}/output", pc_output, methods=["POST"]),
     Route("/pc/{device_id}/desktop", pc_desktop_list, methods=["POST"]),
+    Route("/pc/{device_id}/codex-desktop", pc_codex_list, methods=["POST"]),
     Route("/pc/{device_id}/desktop/{session_id}", pc_desktop_entries, methods=["POST"]),
     Route("/pc/{device_id}/chats/{chat_id}", pc_chat, methods=["GET"]),
     Route("/pc/{device_id}/chats/{chat_id}/files/{fid}/{name}", pc_file, methods=["GET"]),

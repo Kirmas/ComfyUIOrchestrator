@@ -1,7 +1,7 @@
 """Turns that run on the person's own PC instead of on this machine.
 
 The companion program on the PC (backend/app/bridge_plugins/pc) starts a
-`claude` there and this module makes it look like a local subprocess:
+CLI there and this module makes it look like a local subprocess:
 `RemoteProc` has the stdin / stdout / stderr / wait / returncode the turn loop
 already uses, so transcript, Allow / Deny, Stop and mid-turn messages are the
 same code as for every other chat.
@@ -14,7 +14,7 @@ nothing else. A restart of this runner neither: every turn is journalled next to
 its chat (`Journal`), and `restore` takes it up where it was. The bridge's WebSocket only carries the "there is work" nudge.
 
 What the runner sends is a *description* of the launch, never a command line:
-the companion builds the command itself, runs only its own `claude`, and only
+the companion builds the command itself, runs only locally enabled CLIs, and only
 in a folder the person allowed on that PC.
 """
 
@@ -40,7 +40,7 @@ POLL_S = 20
 LOST_AFTER_S = 600
 # A PC that never picked the turn up is not worth ten minutes of waiting.
 PICKUP_S = 60
-MODES = ["default", "acceptEdits", "auto"]  # the first is the default; never one without any check
+MODES = {"claude": ["default", "acceptEdits", "auto"], "codex": ["desktop"]}
 
 PC_PROMPT = """You are working on the person's own Windows PC, in the folder {folder},
 started from ComfyUI Orchestrator's web page ("Agent" tab). They read you there,
@@ -226,17 +226,28 @@ class RemoteProc:
         else:
             self.stdin._send({"type": "kill"})
 
-    async def begun(self) -> None:
+    async def begun(self, state: dict) -> None:
         await self.stdin.drain()
+        self.checkpoint(state)  # Codex still needs its prompt after the initialize reply
         self.run.journal.add({"begun": True})
 
     @property
     def stop_sent(self) -> bool:
         return any(i["type"] == "kill" for i in self.run.inputs)
 
-    def handled(self, turn_state: dict) -> None:
+    def checkpoint(self, turn_state: dict) -> None:
+        # Codex tracks seen tools, pending questions and answers in sets.
+        sets = [k for k, v in turn_state.items() if isinstance(v, set)]
+        state = {k: list(v) if k in sets else v for k, v in turn_state.items() if k != "_suggestion_close_task"}
+        # Don't rewrite large inline images on every startup notification.
+        if self.lines and "rpc_input" in state:
+            state["rpc_input"] = None
+        self.run.journal.add({"n": self.lines, "state": state, "sets": sets})
+
+    async def handled(self, turn_state: dict) -> None:
+        await self.stdin.drain()
         self.lines += 1
-        self.run.journal.add({"n": self.lines, "state": turn_state})
+        self.checkpoint(turn_state)
 
     async def wait(self) -> int:
         await self._done.wait()
@@ -291,13 +302,16 @@ def restore(chat) -> RemoteProc | None:
     run.picked_up = bool(outs) or any("up" in e for e in entries)
     proc = _register(run)
     proc.stdin._closed = any(i["type"] == "eof" for i in run.inputs)
-    for e in entries:
-        if "n" in e:
-            proc.lines, proc.turn_state = e["n"], e["state"]
+    if latest := next((e for e in reversed(entries) if "n" in e), None):
+        proc.lines, proc.turn_state = latest["n"], latest["state"]
+        for key in latest.get("sets", []):
+            proc.turn_state[key] = set(proc.turn_state[key])
+        if "rpc_input" in proc.turn_state and proc.turn_state["rpc_input"] is None:
+            proc.turn_state["rpc_input"] = next(e["state"]["rpc_input"] for e in entries if e.get("state", {}).get("rpc_input"))
     # not splitlines(): JSON may hold U+2028 and the like as they are
     lines = "".join(o.get("stdout", "") for o in outs).split("\n")
     lines = [line + "\n" for line in lines[:-1]] + lines[-1:]
-    asked: dict[str, dict] = {}
+    asked: dict[str, dict] = dict(proc.turn_state.get("pc_questions", {}))
     for line in lines[:proc.lines]:
         if '"control_' in line:
             event = json.loads(line)
@@ -331,9 +345,11 @@ async def start(chat, launch: dict) -> RemoteProc:
         for attempt in range(8):
             try:
                 await asyncio.to_thread(_post, meta["api_url"], meta["api_token"], "/api/bridge/agent/wake",
-                                        {"device_id": run.device_id})
+                                        {"device_id": run.device_id, "provider": launch["provider"]})
                 break
             except HTTPError as exc:
+                if exc.code == 400:
+                    raise ValueError(f"{launch['provider']} is not ready on {meta['pc']['name']}. Run start.cmd --setup there.") from exc
                 raise ValueError(f"{meta['pc']['name']} is not connected. Start the companion program on it and send the message again."
                                  if exc.code == 409 else f"The orchestrator refused to reach the PC (HTTP {exc.code}).") from exc
             except (URLError, OSError) as exc:  # a deploy in progress

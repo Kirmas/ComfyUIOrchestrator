@@ -1,9 +1,9 @@
-"""Orchestrator PC: runs Claude Code on this computer for the orchestrator's
+"""Orchestrator PC: runs Claude Code and Codex on this computer for the orchestrator's
 Agent tab. Standard library only.
 
 The program dials out to the orchestrator and opens no port. The server sends
 descriptions of what to run, never commands: this program builds the command
-line itself, starts only its own copy of `claude`, only in folders named here
+line itself, starts only locally configured agents in folders named here
 on the PC, and never in a mode that skips the permission questions -- those go
 to the person as Allow / Deny. It replaces itself with the version the paired
 orchestrator serves (updater.py). Close the window and all of it stops.
@@ -30,13 +30,16 @@ from urllib.request import urlopen
 
 # Python's embeddable build does not put the script's own folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codex_desktop  # noqa: E402
+import codex_pc  # noqa: E402
 import desktop_chats  # noqa: E402
 import mcp_servers  # noqa: E402
 import updater  # noqa: E402
+import windows_pc  # noqa: E402
 from common import HERE, Config, ServerError, call  # noqa: E402
 from wsclient import WSClient, WSClosed  # noqa: E402
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 WINDOWS = os.name == "nt"
 MODES = ("default", "acceptEdits", "auto")  # auto: Claude's own safety check decides, and may still ask
 RELEASES = "https://downloads.claude.ai/claude-code-releases"
@@ -93,16 +96,24 @@ def install_claude(cfg: Config) -> None:
 
 
 def logged_in(cfg: Config) -> bool:
-    res = subprocess.run([str(claude_path(cfg)), "auth", "status"], env=claude_env(cfg), capture_output=True, stdin=subprocess.DEVNULL)
-    return res.returncode == 0
+    try:
+        return subprocess.run([str(claude_path(cfg)), "auth", "status"], env=claude_env(cfg), capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 # --- One turn --------------------------------------------------------------
 
 
 class Turn:
-    def __init__(self, cfg: Config, spec: dict, desktop: desktop_chats.DesktopChats | None = None):
-        self.cfg, self.spec, self.desktop = cfg, spec, desktop
+    def __init__(self, cfg: Config, spec: dict, desktop: desktop_chats.DesktopChats | None = None,
+                 codex_chats: codex_desktop.CodexChats | None = None):
+        self.cfg, self.spec = cfg, spec
+        self.provider = spec.get("provider", "claude")
+        self.desktop = desktop if self.provider == "claude" else None
+        self.codex_chats = codex_chats
+        self.codex: codex_pc.Session | None = None
         self.path = f"{AGENT}/runs/{spec['run_id']}"
         self.out: queue.Queue = queue.Queue()
         self.proc: subprocess.Popen | None = None
@@ -124,6 +135,14 @@ class Turn:
 
     def _start(self) -> subprocess.Popen:
         cfg, spec = self.cfg, self.spec
+        if self.provider == "claude" and cfg.values.get("use_claude", True):
+            modes = MODES
+        elif self.provider == "codex" and cfg.values.get("use_codex", WINDOWS):
+            modes = codex_pc.MODES
+        else:
+            raise ValueError("This agent is not enabled on this PC (start.cmd --setup).")
+        if spec["permission_mode"] not in modes:
+            raise ValueError(f"Permission mode {spec['permission_mode']!r} is not allowed on this PC.")
         task = spec.get("task")
         folder = Path(spec["folder"])
         if task:
@@ -134,19 +153,26 @@ class Turn:
             raise ValueError(f"{folder} is not among the folders allowed on this PC (start.cmd --setup).")
         if not folder.is_dir():
             raise ValueError(f"{folder} does not exist on this PC.")
-        if spec["permission_mode"] not in MODES:
-            raise ValueError(f"Permission mode {spec['permission_mode']!r} is not allowed on this PC.")
         inbox = cfg.inbox / spec["chat_id"]
         inbox.mkdir(parents=True, exist_ok=True)
         for ref in spec.get("files") or []:
             self._fetch(ref, inbox)
         if self.desktop and spec.get("in_desktop"):
             self.held = self.desktop.before_turn(spec["session_id"], spec["desktop_seen"])
-        env = claude_env(cfg)
-        if self._other_folders():  # their CLAUDE.md counts too
-            env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1"
+        others = self._other_folders()
+        if self.provider == "codex":
+            if spec.get("in_desktop"):
+                if not self.codex_chats:
+                    raise ValueError("Sharing Codex chats is off on the PC. Run setup-codex.cmd.")
+                self.codex_chats.before_turn(spec)
+            self.codex = codex_pc.Session(cfg, spec, others)
+            command, env = self.codex.launch()
+        else:
+            command, env = self._command(inbox, others), claude_env(cfg)
+            if others:  # their CLAUDE.md counts too
+                env["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"] = "1"
         return subprocess.Popen(
-            self._command(inbox), cwd=folder, env=env,
+            command, cwd=folder, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}),
         )
@@ -158,8 +184,10 @@ class Turn:
         return [f for f in (project or {"folders": []})["folders"]
                 if Path(f).is_dir() and Path(f).resolve() != here and Path(f).resolve() not in here.parents]
 
-    def _command(self, inbox: Path) -> list[str]:
-        cfg, spec, others = self.cfg, self.spec, self._other_folders()
+    def _command(self, inbox: Path, others: list[str] | None = None) -> list[str]:
+        cfg, spec = self.cfg, self.spec
+        if others is None:
+            others = self._other_folders()
         chat = spec["chat_id"]
         run_dir = cfg.data / "run"
         run_dir.mkdir(exist_ok=True)
@@ -253,11 +281,19 @@ class Turn:
                     pass
 
     def _stdin(self, data: str) -> None:
-        for line in data.splitlines():
-            request = json.loads(line).get("request") or {}
-            if request.get("subtype") == "set_permission_mode" and request.get("mode") not in MODES:
-                log("Refused a permission mode that is not allowed here.")
+        if self.codex:
+            try:
+                data = self.codex.prepare(data)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                self.out.put(("stderr", "The PC refused an invalid Codex request.\n"))
+                self.kill()
                 return
+        else:
+            for line in data.splitlines():
+                request = json.loads(line).get("request") or {}
+                if request.get("subtype") == "set_permission_mode" and request.get("mode") not in MODES:
+                    log("Refused a permission mode that is not allowed here.")
+                    return
         self.proc.stdin.write(data.encode())
         self.proc.stdin.flush()
 
@@ -273,7 +309,10 @@ class Turn:
     # Output: whole lines, batched, each batch repeated until the server has it.
     def _read(self, name: str) -> None:
         for line in getattr(self.proc, name):
-            self.out.put((name, line.decode("utf-8", "replace")))
+            decoded = line.decode("utf-8", "replace")
+            if self.codex and name == "stdout" and not self.codex.thread_id:
+                self.codex.observe(decoded)
+            self.out.put((name, decoded))
 
     def _finish(self, readers: list[threading.Thread]) -> None:
         code = self.proc.wait()
@@ -331,31 +370,64 @@ class Companion:
         self.turns: dict[str, Turn] = {}
         self.lock = threading.Lock()
         self.problem = ""
+        self.providers: list[str] = []
         self.connected = False
         # Only when it is the same Claude: a separate one can't open Desktop's chats.
-        self.desktop = desktop_chats.DesktopChats(cfg, log) if cfg.values.get("share_claude") else None
-        self.desktop_problem = ""
+        self.desktop = (desktop_chats.DesktopChats(cfg, log)
+                        if cfg.values.get("use_claude", True) and cfg.values.get("share_claude") else None)
+        self.codex_chats = codex_desktop.CodexChats(cfg) if cfg.values.get("share_codex") else None
         self.sharing = False
 
-    def share_chats(self) -> None:
+    def share_chats(self, provider: str, desktop) -> None:
+        last_problem = ""
         while True:
             time.sleep(DESKTOP_EVERY_S if self.connected else 1)
-            if not self.connected:
+            if not self.connected or provider not in self.providers:
                 continue
             try:
-                self.desktop.sync(lambda: {s["session_id"] for t in list(self.turns.values()) if (s := t.spec)})
+                desktop.sync(lambda: {s["session_id"] for t in list(self.turns.values()) if t.provider == provider and (s := t.spec)})
                 problem = ""
             except Exception as exc:  # noqa: BLE001 -- the chats themselves don't depend on it
                 problem = str(exc)
-            if problem and problem != self.desktop_problem:
-                log(f"Could not compare chats with Claude Desktop: {problem}")
-            self.desktop_problem = problem
+            if problem and problem != last_problem:
+                log(f"Could not compare chats with {provider}: {problem}")
+            last_problem = problem
 
     def hello(self) -> dict:
         cfg = self.cfg
         desktop_chats.follow(cfg)
-        return {"type": "hello", "version": VERSION, "features": ["agent", *(["view"] if WINDOWS else [])],
-                "pc": {"folders": cfg.folders, "projects": cfg.projects, "inbox": str(cfg.inbox), "tasks": str(cfg.tasks), "problem": self.problem}}
+        features = ["agent", "codex"]
+        if self.codex_chats:
+            features.append("codex_chats")
+        if WINDOWS:
+            features += ["view", "pc_control"]
+        startup = None
+        if WINDOWS and cfg.data == HERE / "data":
+            try:
+                startup = windows_pc.autostart()
+            except OSError as exc:
+                log(f"Cannot read the Windows startup setting: {exc}")
+        return {"type": "hello", "version": VERSION, "features": features,
+                "pc": {"folders": cfg.folders, "projects": cfg.projects, "inbox": str(cfg.inbox), "tasks": str(cfg.tasks),
+                       "problem": self.problem, "providers": self.providers, "autostart": startup}}
+
+    def control(self, action: str) -> None:
+        if not WINDOWS:
+            raise ValueError("Only Windows PCs support these controls.")
+        if action == "shutdown":
+            # Never wait behind a pending launch or an update and shut down later.
+            if not self.lock.acquire(blocking=False):
+                raise ValueError("Orchestrator PC is busy. Try again when it is idle.")
+            try:
+                if any(t.spec for t in self.turns.values()):
+                    raise ValueError("A PC chat is working. Wait for it to finish or stop it first.")
+                windows_pc.shutdown()
+            finally:
+                self.lock.release()
+        elif action in ("autostart_on", "autostart_off") and self.cfg.data == HERE / "data":
+            windows_pc.set_autostart(action == "autostart_on")
+        else:
+            raise ValueError("Unsupported PC action.")
 
     def pick_up(self) -> None:
         """Ask which turns wait for this PC and start the ones not running yet."""
@@ -368,7 +440,7 @@ class Companion:
             for spec in specs:
                 if spec["run_id"] in self.turns:
                     continue
-                turn = Turn(self.cfg, spec, self.desktop)
+                turn = Turn(self.cfg, spec, self.desktop, self.codex_chats)
                 self.turns[spec["run_id"]] = turn
                 if spec["started"]:
                     # Ours, from before this program was restarted: Claude went with it.
@@ -378,12 +450,12 @@ class Companion:
                 threading.Thread(target=self._work, args=(turn,), daemon=True).start()
 
     def _work(self, turn: Turn) -> None:
-        log(f"Claude started in {turn.spec['folder']}")
+        log(f"{turn.provider} started in {turn.spec['folder']}")
         self._keep_awake(True)
         try:
             turn.run()
         finally:
-            log("Claude finished")
+            log(f"{turn.provider} finished")
             turn.spec = {}
             self._keep_awake(any(t.spec for t in self.turns.values()))
         self.update()
@@ -424,15 +496,27 @@ class Companion:
     def serve(self) -> None:
         """Stay connected; returns only when the key no longer works."""
         delay, told = 2, False
-        if self.desktop and not self.sharing:
+        if not self.sharing:
             self.sharing = True
-            threading.Thread(target=self.share_chats, daemon=True).start()
+            for provider, desktop in (("claude", self.desktop), ("codex", self.codex_chats)):
+                if desktop:
+                    threading.Thread(target=self.share_chats, args=(provider, desktop), daemon=True).start()
         while True:
             self.connected = False
             try:
                 ws = WSClient(self.cfg.server.replace("http", "ws", 1) + "/api/bridge/device/ws",
                               {"Authorization": f"Bearer {self.cfg.values['key']}"}, read_timeout=60)
-                self.problem = "" if logged_in(self.cfg) else "Claude is not logged in on this PC (run start.cmd --setup)"
+                self.providers = []
+                self.problem = ""
+                if self.cfg.values.get("use_claude", True):
+                    if logged_in(self.cfg):
+                        self.providers.append("claude")
+                    else:
+                        self.problem = "Claude is not logged in on this PC (run start.cmd --setup)"
+                if codex_pc.ready(self.cfg):
+                    self.providers.append("codex")
+                elif self.cfg.values.get("use_codex"):
+                    log("Codex CLI is not ready. Run setup-codex.cmd to install or sign in.")
                 ws.send_text(json.dumps(self.hello()))
                 threading.Thread(target=self._ping, args=(ws,), daemon=True).start()
                 self._listen(ws)
@@ -461,6 +545,14 @@ class Companion:
                 threading.Thread(target=self.welcome, daemon=True).start()
             elif msg.get("type") == "agent":
                 threading.Thread(target=self.pick_up, daemon=True).start()
+            elif msg.get("type") == "pc_control":
+                result = {"type": "result", "request_id": msg.get("request_id"), "ok": True}
+                try:
+                    self.control(msg.get("action"))
+                    log(f"Request from Orchestrator: {msg['action']}")
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    result.update(ok=False, message=str(exc))
+                ws.send_text(json.dumps(result))
             elif msg.get("type") == "view":
                 threading.Thread(target=self._view, args=(ws, msg), daemon=True).start()
 
@@ -556,13 +648,17 @@ def ask_projects(cfg: Config) -> None:
         for p in mine:
             print(f"  {p['name']}: " + "; ".join(p["folders"]))
     found = [p for p in desktop_chats.projects() if not all(cfg.allowed(f) for f in p["folders"])]
+    if cfg.values.get("use_codex", WINDOWS) and cfg.values.get("share_codex"):
+        other = {Path(p["folders"][0]).resolve() for p in found}
+        found += [p for p in codex_desktop.projects(cfg) if not cfg.allowed(p["folders"][0])
+                  and Path(p["folders"][0]).resolve() not in other]
     if found:
-        print("\nProjects in Claude Desktop" + (" that are not open to the page yet:" if mine else ":"))
+        print("\nDesktop projects" + (" that are not open to the page yet:" if mine else ":"))
         for n, p in enumerate(found, 1):
             print(f"  {n}. {p['name']}: " + "; ".join(p["folders"]))
         if any(p.get("desktop") for p in found):
             print("  (A folder you add to one of its environments there later is open to the page as well.)")
-        answer = ask("Claude from the page may work in them? Enter = all, or their numbers (1 3), or n = none: ").lower()
+        answer = ask("Agents from the page may work in them? Enter = all, or their numbers (1 3), or n = none: ").lower()
         numbers = {int(w) for w in answer.replace(",", " ").split() if w.isdigit()}
         chosen = [p for n, p in enumerate(found, 1) if not answer or answer in ("y", "yes", "\u0442\u0430\u043a") or n in numbers]
         if chosen:
@@ -599,9 +695,11 @@ def ask_claude(cfg: Config) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Claude on this PC, driven from the Orchestrator page")
+    p = argparse.ArgumentParser(description="Claude and Codex on this PC, driven from the Orchestrator page")
     p.add_argument("--version", action="version", version=VERSION)
-    p.add_argument("--setup", action="store_true", help="change the address, the projects or which Claude to be")
+    p.add_argument("--setup", action="store_true", help="change the address, the projects or enabled agents")
+    p.add_argument("--setup-codex", action="store_true", help="enable Codex CLI and sign in on this PC")
+    p.add_argument("--codex", help="use this Codex CLI")
     p.add_argument("--data", type=Path, default=HERE / "data")
     p.add_argument("--server")
     p.add_argument("--folder", action="append", help="a folder of the project (instead of being asked), the main one first")
@@ -609,6 +707,7 @@ def main() -> None:
     p.add_argument("--name", default=platform.node() or "PC")
     a = p.parse_args()
     cfg = Config(a.data.resolve())
+    fresh = not cfg.values
     for d in (cfg.data, cfg.inbox, cfg.tasks):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -619,17 +718,35 @@ def main() -> None:
     if not cfg.server:
         sys.exit("The address is needed.")
     if a.claude:
-        cfg.save(claude=shutil.which(a.claude) or a.claude)
-    install_claude(cfg)
+        cfg.save(claude=shutil.which(a.claude) or a.claude, use_claude=True)
+    if a.codex or a.setup_codex:
+        cfg.save(use_codex=True, use_claude=cfg.values.get("use_claude", not fresh))
+        if a.codex:
+            cfg.save(codex=shutil.which(a.codex) or a.codex)
+    elif sys.stdin.isatty() and (a.setup or fresh):
+        choice = ask("Agents: 1 = Claude, 2 = Codex, 3 = both. Enter keeps the current choice (initially Claude): ")
+        if fresh and not choice:
+            choice = "1"
+        if choice in ("1", "2", "3"):
+            cfg.save(use_claude=choice != "2", use_codex=choice != "1")
+    use_claude = cfg.values.get("use_claude", True)
+    if cfg.values.get("use_codex") and sys.stdin.isatty() and (a.setup or a.setup_codex or fresh):
+        codex_pc.setup(cfg, ask)
+        if codex_pc.ready(cfg):
+            print("Codex uses your local profile, including its MCP servers, permissions and login.")
+            share = ask("Also show existing Codex conversations in the allowed folders on the page? [Y/n]: ")
+            cfg.save(share_codex=share.lower() not in ("n", "no", "н", "ні"))
+    if use_claude:
+        install_claude(cfg)
     if a.folder:
         folders = [str(Path(f).resolve()) for f in a.folder]
         cfg.save(projects=[{"name": Path(folders[0]).name, "folders": folders}])
     folders_to_project(cfg)
-    if a.setup or not cfg.projects:
+    if a.setup or not cfg.projects or (a.setup_codex and cfg.values.get("share_codex")):
         ask_projects(cfg)
-    if sys.stdin.isatty() and (a.setup or "share_claude" not in cfg.values):
+    if use_claude and sys.stdin.isatty() and (a.setup or "share_claude" not in cfg.values):
         ask_claude(cfg)
-    if not logged_in(cfg) and sys.stdin.isatty():
+    if use_claude and sys.stdin.isatty() and not a.setup_codex and (a.setup or fresh or not cfg.values.get("key")) and not logged_in(cfg):
         log("Log in to Claude (a browser window opens)...")
         subprocess.run([str(claude_path(cfg)), "auth", "login"], env=claude_env(cfg))
 

@@ -48,6 +48,11 @@ MAX_SNIPPET = 4000
 IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 
 
+def inline_image(path: Path) -> tuple[str, str]:
+    media_type = next(t for t, ext in IMAGE_TYPES.items() if ext == path.suffix[1:])
+    return media_type, base64.b64encode(path.read_bytes()).decode()
+
+
 def snippet(value) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= MAX_SNIPPET else text[:MAX_SNIPPET] + f"\n… ({len(text) - MAX_SNIPPET} more chars)"
@@ -131,6 +136,8 @@ class TurnSpec:
     # Night mode limits (Claude only; a night report never picks a provider).
     budget_usd: str | None = None
     disallowed: list[str] = field(default_factory=list)
+    # A remote CLI cannot read this machine's files or use its account.
+    remote: bool = False
 
 
 @dataclass
@@ -646,6 +653,7 @@ class ClaudeProvider(Provider):
         return Launch(args, env=env)
 
     async def begin(self, chat, proc, spec, text, images):
+        chat.turn_state["remote"] = spec.remote
         send_line(proc, {"type": "control_request", "request_id": "init", "request": {"subtype": "initialize", "hooks": None}})
         content: str | list = text
         if images:
@@ -659,8 +667,8 @@ class ClaudeProvider(Provider):
 
     @staticmethod
     def _image_block(path: Path) -> dict:
-        media_type = next(t for t, e in IMAGE_TYPES.items() if e == path.suffix[1:])
-        return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": base64.b64encode(path.read_bytes()).decode()}}
+        media_type, data = inline_image(path)
+        return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
 
     async def on_event(self, chat, proc, e, ask):
         t = e.get("type")
@@ -712,7 +720,7 @@ class ClaudeProvider(Provider):
                 chat.meta["context_tokens"] = meta["post_tokens"]
                 chat.save_meta()
             await chat.emit({"type": "text", "text": f"Context compacted: {meta.get('pre_tokens', '?')} → {meta.get('post_tokens', '?')} tokens."})
-        elif t == "rate_limit_event":
+        elif t == "rate_limit_event" and not chat.turn_state.get("remote"):
             self.record_limits(e.get("rate_limit_info") or {})
         elif t == "prompt_suggestion":
             suggestion = e.get("suggestion")
@@ -751,7 +759,8 @@ class ClaudeProvider(Provider):
             })
             # Give Claude a brief window to emit `prompt_suggestion` after
             # `result` before closing stdin (which exits the CLI).
-            if not is_err and chat.meta.get("origin") != "agent" and proc.stdin and not proc.stdin.is_closing():
+            if (not is_err and not chat.turn_state.get("remote") and chat.meta.get("origin") != "agent"
+                    and proc.stdin and not proc.stdin.is_closing()):
                 async def _close_later():
                     try:
                         await asyncio.sleep(2.5)
@@ -760,7 +769,7 @@ class ClaudeProvider(Provider):
                     except asyncio.CancelledError:
                         pass
                 chat.turn_state["_suggestion_close_task"] = asyncio.create_task(_close_later())
-            elif proc.stdin and not proc.stdin.is_closing():
+            elif proc.stdin:
                 proc.stdin.close()
 
     @staticmethod
@@ -1119,6 +1128,7 @@ class CodexProvider(Provider):
 
     async def begin(self, chat, proc, spec, text, images):
         mode = "readOnly" if spec.isolated else self.mode_for(chat.meta)
+        chat.turn_state["remote"] = spec.remote
         prompt = spec.system_prompt
         if spec.isolated:
             prompt = prompt.replace(
@@ -1134,7 +1144,7 @@ class CodexProvider(Provider):
                 "You have no shell and no file\naccess.",
                 "This runtime also exposes a read-only shell; use only the orchestrator MCP for project work.",
             )
-        else:
+        elif not spec.remote:
             prompt += "\nRead CLAUDE.md in the repo root before doing repository work."
         instructions = prompt + (
             "\nThis Codex client supports structured user questions via request_user_input. "
@@ -1167,9 +1177,14 @@ class CodexProvider(Provider):
                 # the native history API, preserving the existing conversation.
                 chat.turn_state["instructions_update"] = instructions
         chat.turn_state["expects_result"] = True
-        chat.turn_state["rpc_input"] = [{"type": "text", "text": text}] + [
-            {"type": "localImage", "path": str(path)} for path in images
-        ]
+        inputs = [{"type": "text", "text": text}]
+        for path in images:
+            if spec.remote:
+                mime, encoded = inline_image(path)
+                inputs.append({"type": "image", "url": f"data:{mime};base64,{encoded}"})
+            else:
+                inputs.append({"type": "localImage", "path": str(path)})
+        chat.turn_state["rpc_input"] = inputs
         send_line(proc, {"id": "init", "method": "initialize", "params": {
             "clientInfo": {"name": "comfy_orchestrator", "version": "1"},
             "capabilities": {"experimentalApi": True},
@@ -1187,6 +1202,14 @@ class CodexProvider(Provider):
                            "input": {"questions": [dict(q, multiSelect=False, options=q.get("options") or []) for q in questions]},
                            "codex_id": e["id"], "codex_questions": questions}
                 ask(f'{params["turnId"]}:{e["id"]}', request)
+            elif (method == "mcpServer/elicitation/request" and state.get("remote") and params.get("mode") == "form"
+                  and not (params.get("requestedSchema") or {}).get("properties")):
+                # MCP approval in a local Codex profile. Only yes/no forms can
+                # be represented by the existing card, never arbitrary fields.
+                ask(f'{params.get("turnId")}:{e["id"]}', {
+                    "tool_name": params.get("serverName") or "MCP", "description": params.get("message", ""),
+                    "input": {}, "codex_id": e["id"], "codex_method": method, "allowed_decisions": ["allow", "deny"],
+                })
             elif method in self.APPROVAL_METHODS:
                 request = {
                     "tool_name": self.APPROVAL_METHODS[method], "description": params.get("reason") or "",
@@ -1265,7 +1288,7 @@ class CodexProvider(Provider):
                     }})
             await proc.stdin.drain()
             return
-        if method == "account/rateLimits/updated":
+        if method == "account/rateLimits/updated" and not state.get("remote"):
             self.record_limits(params.get("rateLimits") or {})
         elif method == "thread/tokenUsage/updated":
             usage = params.get("tokenUsage") or {}
@@ -1397,7 +1420,9 @@ class CodexProvider(Provider):
             return
         if method := request.get("codex_method"):
             allowed = answer.get("behavior") == "allow" and "allow" in request["allowed_decisions"]
-            if method == "item/permissions/requestApproval":
+            if method == "mcpServer/elicitation/request":
+                result = {"action": "accept", "content": {}} if allowed else {"action": "decline"}
+            elif method == "item/permissions/requestApproval":
                 result = {"permissions": request["input"].get("permissions", {}) if allowed else {}, "scope": "turn"}
             else:
                 available = request["input"].get("availableDecisions")

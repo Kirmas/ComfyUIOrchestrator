@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core import cloud_backup, proxmox_power, storage_gc, storage_migration
 from app.core import asset_prefix, asset_response
+from app.core.bridge import hub
 from app.core.glb_dedup import deduplicate_glb_vertices
 from app.core.storage import build_asset_url, get_storage
 from app.api.routes.assets import to_asset_read
@@ -352,12 +353,18 @@ def _is_agent(request: Request) -> bool:
     return (request.headers.get(AGENT_ACTOR_HEADER) or "").lower() == "agent"
 
 
+def _power_overview(*, config=None, status=None) -> dict:
+    return {
+        "config": config or proxmox_power.get_config(),
+        "status": status or proxmox_power.power_manager.get_status(),
+        "pcs": [{"id": c.id, "device_id": c.device_id, "name": c.name}
+                for c in hub.clients() if c.app == "pc" and "pc_control" in c.features],
+    }
+
+
 @router.get("/power")
 async def get_power_status():
-    return {
-        "config": proxmox_power.get_config(),
-        "status": proxmox_power.power_manager.get_status(),
-    }
+    return _power_overview()
 
 
 @router.put("/power/config")
@@ -376,7 +383,7 @@ async def update_power_config(payload: PowerConfigUpdate, request: Request):
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"config": cfg, "status": proxmox_power.power_manager.get_status()}
+    return _power_overview(config=cfg)
 
 
 @router.post("/power/test")
@@ -396,7 +403,7 @@ async def schedule_power_shutdown(payload: PowerShutdownRequest, request: Reques
         chat_id=payload.chat_id,
         immediate=payload.immediate,
     )
-    return {"config": proxmox_power.get_config(), "status": status}
+    return _power_overview(status=status)
 
 
 @router.post("/power/cancel")
@@ -405,7 +412,7 @@ async def cancel_power_shutdown(request: Request, payload: PowerCancelRequest | 
     default_reason = "Cancelled by agent" if is_agent else "Cancelled by user"
     reason = payload.reason.strip() if payload and payload.reason.strip() else default_reason
     status = await proxmox_power.power_manager.cancel(reason=reason)
-    return {"config": proxmox_power.get_config(), "status": status}
+    return _power_overview(status=status)
 
 
 # ---------- Cloud backup & 1-click restore (OneDrive + Google Drive) ----------

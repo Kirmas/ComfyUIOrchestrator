@@ -30,7 +30,7 @@ Live view (`features` has "view"): the page opens its own socket for one client
 and the hub joins the two -- commands and state as {"type":"view","op":..},
 pictures as binary frames. One page per client; a newer one takes over.
 
-The "pc" app is the companion program: Claude on the person's PC, driven from
+The "pc" app is the companion program: agents on the person's PC, driven from
 the Agent tab (agent_runner/pc_link.py). It takes no imports; `pc` in its hello
 says which folders it offers, {"type":"agent"} tells it to ask for work.
 """
@@ -86,6 +86,8 @@ class BridgeClient:
             "features": self.features,
             "host": self.ws.client.host if self.ws.client else None,
             **({"folders": self.pc["folders"], "projects": self.pc.get("projects", []), "problem": self.pc["problem"],
+                "providers": self.pc.get("providers", ["claude"]),
+                "autostart": self.pc.get("autostart"),
                 "desktop_hidden": self.pc.get("desktop_hidden", 0)} if self.pc else {}),
             "connected_at": self.connected_at.isoformat(),
             "busy": len(self.pending),
@@ -116,7 +118,7 @@ class BridgeHub:
         self._clients.pop(client.id, None)
         for fut in client.pending.values():
             if not fut.done():
-                fut.set_exception(BridgeError(f"{client.app} '{client.name}' disconnected during the import"))
+                fut.set_exception(BridgeError(f"{client.app} '{client.name}' disconnected before replying"))
         client.pending.clear()
         log.info("bridge: %s '%s' disconnected (%s)", client.app, client.name, client.id)
 
@@ -172,21 +174,25 @@ class BridgeHub:
         """Hand one asset to a plugin and wait for its verdict. A timeout is not
         a failure -- a 300 MB FBX can take a while in Unreal -- so the caller
         gets `pending` and the import carries on over there."""
-        request_id = uuid.uuid4().hex
         self.offered.setdefault(client.device_id, set()).add(str(asset["id"]))
+        try:
+            return await self.request(client, {"type": "import", "asset": asset}, timeout_s)
+        except asyncio.TimeoutError:
+            return {"ok": True, "pending": True, "message": "still importing"}
+
+    async def request(self, client: BridgeClient, message: dict, timeout_s: float) -> dict:
+        """One request on this socket only. Never resend it on reconnect."""
+        request_id = uuid.uuid4().hex
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         client.pending[request_id] = fut
         try:
-            await client.ws.send_text(json.dumps({"type": "import", "request_id": request_id, "asset": asset}))
-        except Exception as exc:  # socket died between listing and sending
+            try:
+                await client.ws.send_text(json.dumps({**message, "request_id": request_id}))
+            except Exception as exc:
+                raise BridgeError(f"{client.app} '{client.name}' is not reachable: {exc}") from exc
+            return await asyncio.wait_for(fut, timeout_s)
+        finally:
             client.pending.pop(request_id, None)
-            raise BridgeError(f"{client.app} '{client.name}' is not reachable: {exc}") from exc
-        try:
-            return await asyncio.wait_for(asyncio.shield(fut), timeout_s)
-        except asyncio.TimeoutError:
-            # Nobody is waiting any more: a late result is simply dropped.
-            client.pending.pop(request_id, None)
-            return {"ok": True, "pending": True, "message": "still importing"}
 
 
 @dataclass

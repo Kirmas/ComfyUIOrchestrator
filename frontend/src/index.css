@@ -1087,6 +1087,9 @@ input, select, textarea {
 
 .power-modal {
   width: min(360px, 92vw);
+  max-height: 90dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1134,6 +1137,11 @@ input, select, textarea {
 .power-modal-actions button {
   width: 100%;
   padding: 8px 12px;
+}
+
+.power-pc-title {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
 }
 
 .node-type-card {
@@ -3200,6 +3208,14 @@ th, td {
 
 .agent-pc-project button {
   min-height: 32px;
+}
+
+.agent-pc-startup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  cursor: pointer;
 }
 
 .agent-pc-project .agent-pc-project-name {

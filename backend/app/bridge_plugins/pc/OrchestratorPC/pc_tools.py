@@ -1,5 +1,4 @@
-"""The `pc` tools Claude has in a chat on this PC: a small MCP server over
-stdin/stdout, started by Claude itself (see companion.py `_command`).
+"""Local PC tools for Claude and Codex, served over MCP on stdin/stdout.
 
     pc_tools.py <data folder> <chat id> <working folder>
 """
@@ -54,6 +53,10 @@ def screenshot(window: str = "") -> list:
         raise ValueError("Screenshots work only on Windows")
     import win_capture
 
+    # Claude already asks via its permission prompt. Codex delegates this
+    # decision to the page even when it reviews shell commands automatically.
+    if sys.argv[4:] == ["codex"]:
+        call(CFG, "POST", f"{API}/screenshot-approval", {"window": window}, timeout=630)
     png = win_capture.capture(window or None, max_side=1600)
     INBOX.mkdir(parents=True, exist_ok=True)
     target = INBOX / f"screenshot_{time.strftime('%H%M%S')}.png"

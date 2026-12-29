@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { systemApi } from "../api/endpoints";
+import { bridgeApi, systemApi } from "../api/endpoints";
 import { useT } from "../i18n";
 import type { PowerOverview, PowerStatus, PowerTestResult } from "../types";
 
@@ -160,7 +160,8 @@ export function PowerButton({ onOpen }: { onOpen?: () => void } = {}) {
     return () => window.removeEventListener("keydown", onKey);
   }, [open]);
 
-  if (!overview?.config.configured) return null;
+  const pcs = overview?.pcs ?? [];
+  if (!overview || (!overview.config.configured && !pcs.length)) return null;
 
   const { config, status } = overview;
   const scheduled = status.state === "waiting_idle" || status.state === "countdown";
@@ -179,6 +180,7 @@ export function PowerButton({ onOpen }: { onOpen?: () => void } = {}) {
 
   const openModal = () => {
     setError(null);
+    runPoll();
     setOpen(true);
     onOpen?.();
   };
@@ -213,6 +215,21 @@ export function PowerButton({ onOpen }: { onOpen?: () => void } = {}) {
     }
   };
 
+  const shutdownPc = async (pc: (typeof pcs)[number]) => {
+    if (!window.confirm(t("power.confirmPc", { name: pc.name }))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await bridgeApi.pcControl(pc, "shutdown");
+      setOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      runPoll();
+      setBusy(false);
+    }
+  };
+
   const cancel = async () => {
     setBusy(true);
     setError(null);
@@ -229,7 +246,7 @@ export function PowerButton({ onOpen }: { onOpen?: () => void } = {}) {
 
   return (
     <>
-      <button className={btnClass} onClick={openModal} title={config.node || t("power.title")}>
+      <button className={btnClass} onClick={openModal} title={config.configured ? config.node || t("power.title") : t("power.pcTitle")}>
         {label}
       </button>
       {open &&
@@ -238,28 +255,28 @@ export function PowerButton({ onOpen }: { onOpen?: () => void } = {}) {
             <div className="power-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
               <div className="power-modal-header">
                 <div className="power-modal-title">
-                  <strong>{t("power.title")}</strong>
-                  {config.node && <span className="power-modal-node">{config.node}</span>}
+                  <strong>{t(config.configured ? "power.title" : "power.pcTitle")}</strong>
+                  {config.configured && config.node && <span className="power-modal-node">{config.node}</span>}
                 </div>
                 <button type="button" aria-label={t("power.close")} onClick={() => setOpen(false)}>
                   ✕
                 </button>
               </div>
 
-              {status.state !== "idle" && (
+              {config.configured && status.state !== "idle" && (
                 <div className="power-modal-status">
                   <div>{describeStatus(status, t)}</div>
                   {status.reason && <div style={{ color: "var(--text-dim)", fontSize: 12 }}>{status.reason}</div>}
                 </div>
               )}
 
-              {status.state === "idle" && status.last_cancelled_reason && (
+              {config.configured && status.state === "idle" && status.last_cancelled_reason && (
                 <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
                   {t("power.lastCancelled", { reason: status.last_cancelled_reason })}
                 </div>
               )}
 
-              <div className="power-modal-actions">
+              {config.configured && <div className="power-modal-actions">
                 {!scheduled && status.state !== "shutting_down" && (
                   <>
                     <button className="primary" disabled={busy} onClick={scheduleIdle}>
@@ -275,7 +292,18 @@ export function PowerButton({ onOpen }: { onOpen?: () => void } = {}) {
                     {t("power.cancel")}
                   </button>
                 )}
-              </div>
+              </div>}
+
+              {pcs.length > 0 && (
+                <div className="power-modal-actions">
+                  {config.configured && <strong className="power-pc-title">{t("power.pcTitle")}</strong>}
+                  {pcs.map((pc) => (
+                    <button type="button" key={pc.id} disabled={busy} style={{ color: "var(--danger)" }} onClick={() => shutdownPc(pc)}>
+                      ⏻ {t("power.shutdownPc", { name: pc.name })}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {error && <div className="error-text">{error}</div>}
             </div>

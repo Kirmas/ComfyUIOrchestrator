@@ -18,6 +18,7 @@ stopped while the agent kept working in the runner the whole time.
 import asyncio
 import io
 import base64
+import json
 import re
 import uuid
 from urllib.parse import quote
@@ -63,10 +64,11 @@ class AgentChatCreate(BaseModel):
 
 
 class PcTaskCreate(BaseModel):
-    """scripts/pc_task.py: a folder and a brief for Claude on the person's PC."""
+    """scripts/pc_task.py: a folder and a brief for the agent on the person's PC."""
+    provider: str | None = None
     pc_client_id: str | None = None  # None = the only one connected
     chat_id: str | None = None  # the next round of an earlier task
-    from_chat: str | None = None  # gets the result as a message
+    from_chat: str = Field(pattern=r"^(?:[0-9a-f]{12}|[0-9a-fA-F-]{36})$")  # source of provider and recipient of result
     name: str = Field(default="", max_length=80)
     root: str
     brief: str = Field(min_length=1, max_length=50000)
@@ -432,7 +434,7 @@ async def create_chat(payload: AgentChatCreate, db: AsyncSession = Depends(get_d
     if payload.kind == "pc":
         from app.api.routes.bridge import pc_for_chat  # bridge.py imports this module
 
-        body["pc"] = pc_for_chat(payload.pc_client_id, payload.folder)
+        body["pc"] = pc_for_chat(payload.pc_client_id, payload.folder, provider=payload.provider or "claude")
     # Any other kind goes through as-is: the runner owns the list of kinds
     # and refuses what it doesn't offer (e.g. "dev" when not enabled there).
     return await _call("POST", "/chats", json=body)
@@ -442,7 +444,22 @@ async def create_chat(payload: AgentChatCreate, db: AsyncSession = Depends(get_d
 async def create_pc_task(payload: PcTaskCreate):
     from app.api.routes.bridge import pc_for_chat  # bridge.py imports this module
 
+    origin = await _call("GET", f"/chats/{payload.from_chat}")
+    if origin.status_code != 200:
+        return origin
+    provider = json.loads(origin.body).get("provider") or "claude"
+    if payload.provider and payload.provider != provider:
+        raise HTTPException(403, "PC tasks must use the requesting chat's provider")
+    # Older runners ignore the provider field and always start Claude.
+    if provider != "claude":
+        result = await list_models()
+        if result.status_code != 200:
+            return result
+        models = json.loads(result.body)
+        if not any(p["id"] == provider and p.get("pc_modes") for p in models["providers"]):
+            raise HTTPException(409, "The agent runner does not yet support this provider on PC. Restart the runner.")
     body = payload.model_dump(exclude={"pc_client_id"}) | _self_check()
+    body["provider"] = provider
     if not payload.chat_id:
         client_id = payload.pc_client_id
         if client_id is None:
@@ -452,7 +469,8 @@ async def create_pc_task(payload: PcTaskCreate):
             client_id = pcs[0].id if pcs else None
         # The PC keeps one folder per task name, so the next round of the same
         # plugin still has its build cache.
-        body["pc"] = pc_for_chat(client_id, None, task=re.sub(r"[^A-Za-z0-9_-]+", "-", payload.name).strip("-")[:60] or "task")
+        body["pc"] = pc_for_chat(client_id, None, task=re.sub(r"[^A-Za-z0-9_-]+", "-", payload.name).strip("-")[:60] or "task",
+                                 provider=provider)
     return await _call("POST", "/pc-tasks", json=body, timeout=120.0)
 
 
