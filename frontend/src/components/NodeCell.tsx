@@ -36,6 +36,9 @@ import { TRIPO_PLANS, refreshTripoBalance, useTripoBalance, useTripoPlan } from 
 import { refreshGoogleAccount, useGoogleAccount, usd } from "./GoogleAccount";
 import { ReferencePicker } from "./ReferencePicker";
 import { ZoomableImage } from "./ZoomableImage";
+import { ImageMarkup } from "./ImageMarkup";
+import { captureVideoFrame, describeImageCapture, describeVideoCapture, withMarkedRegion } from "../previewCapture";
+import { attachPreviewCaptureToAgent, getActiveProjectId } from "../state/agentDock";
 
 function MeshRefThumb({ asset }: { asset: Asset }) {
   const url = useMeshStill(asset);
@@ -562,6 +565,8 @@ function AssetFaceView({
 export function FullSizeModal({
   url,
   asset,
+  mediaKind,
+  onAttachToChat,
   onClose,
   onSelect,
   onDiscard,
@@ -570,6 +575,10 @@ export function FullSizeModal({
   // The asset being shown when the caller has it. Only its kind matters here:
   // a mesh gets the 3D viewer, anything else the zoomable picture.
   asset?: Asset;
+  /** Used when the caller only has a URL (e.g. a video shown in a chat message). */
+  mediaKind?: "image" | "video" | "audio" | "mesh";
+  /** Attaches the annotated snapshot directly to the open chat instead of the dock store. */
+  onAttachToChat?: (file: File, note: string) => void | Promise<void>;
   onClose: () => void;
   onSelect?: () => void;
   onDiscard?: () => void;
@@ -577,17 +586,66 @@ export function FullSizeModal({
   const t = useT();
   const backdropRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const meshCaptureRef = useRef<(() => { url: string; note: string } | null) | null>(null);
+  const [meshReady, setMeshReady] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [markupShot, setMarkupShot] = useState<{ url: string; name: string; note: string; revoke?: () => void } | null>(null);
+  const markupShotRef = useRef(markupShot);
+  markupShotRef.current = markupShot;
   const downOnEmptyRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const effectiveKind = asset?.kind ?? mediaKind ?? "image";
+  const canSendToAgent = effectiveKind !== "audio" && Boolean(onAttachToChat || getActiveProjectId());
+  const sendLabel =
+    effectiveKind === "video"
+      ? t("preview.sendFrameToAgent")
+      : effectiveKind === "mesh"
+        ? t("preview.sendAngleToAgent")
+        : t("preview.sendToAgent");
+
+  useEffect(() => () => markupShotRef.current?.revoke?.(), []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
+      if (e.key === "Escape" && !markupShotRef.current) onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const openMarkup = async () => {
+    if (capturing) return;
+    if (effectiveKind === "image") {
+      const markupUrl = asset?.fit_url ? resolveAssetUrl(asset.fit_url) : url;
+      setMarkupShot({ url: markupUrl, name: asset?.name || "image", note: describeImageCapture(asset) });
+      return;
+    }
+    setCapturing(true);
+    try {
+      if (effectiveKind === "video") {
+        const video = videoRef.current;
+        if (!video) throw new Error("Missing video element");
+        const shot = await captureVideoFrame(video);
+        setMarkupShot({
+          url: shot.url,
+          name: asset?.name || "video-frame",
+          note: describeVideoCapture(shot.time, asset),
+          revoke: shot.revoke,
+        });
+      } else if (effectiveKind === "mesh") {
+        const shot = meshCaptureRef.current?.();
+        if (!shot) throw new Error("3D view is not ready");
+        setMarkupShot({ url: shot.url, name: asset?.name || "3d-view", note: shot.note });
+      }
+    } catch {
+      alert(t("preview.captureFailed"));
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   return createPortal(
     <div
@@ -605,23 +663,38 @@ export function FullSizeModal({
       }}
     >
       <div ref={contentRef} className="image-modal-content image-modal-fullscreen">
-        <CopyLinkButton url={url} variant="modal" />
+        <div className="image-modal-top-left" onClick={(e) => e.stopPropagation()}>
+          <CopyLinkButton url={url} variant="modal" />
+          {canSendToAgent && (
+            <button
+              type="button"
+              className="image-modal-send-agent"
+              disabled={capturing || (effectiveKind === "mesh" && !meshReady)}
+              onClick={() => void openMarkup()}
+              title={sendLabel}
+            >
+              ✏️ {sendLabel}
+            </button>
+          )}
+        </div>
         <button type="button" className="image-modal-close" onClick={onClose} title={t("cell.closeFullSize")}>
           ×
         </button>
         {asset && <BridgeSendButton asset={asset} />}
-        {asset?.kind === "mesh" ? (
-          <MeshViewer url={meshViewUrl(asset)} asset={asset} />
-        ) : asset?.kind === "video" ? (
+        {effectiveKind === "mesh" && asset ? (
+          <MeshViewer url={meshViewUrl(asset)} asset={asset} captureRef={meshCaptureRef} onReadyChange={setMeshReady} />
+        ) : effectiveKind === "video" ? (
           <video
+            ref={videoRef}
             src={url}
+            crossOrigin="anonymous"
             controls
             autoPlay
             playsInline
             loop
             className="fullsize-video"
           />
-        ) : asset?.kind === "audio" ? (
+        ) : effectiveKind === "audio" ? (
           <div
             style={{
               display: "flex",
@@ -655,6 +728,29 @@ export function FullSizeModal({
           </div>
         )}
       </div>
+      {markupShot && (
+        <ImageMarkup
+          url={markupShot.url}
+          name={markupShot.name}
+          allowPlain
+          onDone={async (file, meta) => {
+            const finalNote = withMarkedRegion(markupShot.note, meta?.markedRegion, Boolean(asset && effectiveKind === "image"));
+            if (onAttachToChat) {
+              await onAttachToChat(file, finalNote);
+            } else if (!attachPreviewCaptureToAgent(file, finalNote)) {
+              alert(t("agentDock.noActiveProject"));
+              return;
+            }
+            markupShot.revoke?.();
+            setMarkupShot(null);
+            onClose();
+          }}
+          onClose={() => {
+            markupShot.revoke?.();
+            setMarkupShot(null);
+          }}
+        />
+      )}
     </div>,
     document.body,
   );

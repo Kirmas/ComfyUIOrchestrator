@@ -4,6 +4,7 @@ import { AgentDock } from "./components/AgentDock";
 import { OPEN_AGENT_EVENT } from "./agentNav";
 import { OPEN_NODE_EVENT, useNodeFocus, type PlaceKind } from "./nodeNav";
 import { storeNavStack, useProjectStore } from "./state/projectStore";
+import { useAgentDock } from "./state/agentDock";
 import { ApiError, getApiToken } from "./api/client";
 import { dashboardsApi, designDocApi, nodesApi, projectsApi, scenesApi } from "./api/endpoints";
 import type { DesignDocSummary, Project } from "./types";
@@ -66,6 +67,10 @@ export default function App() {
   // connected". A saved token is only a claim until something authenticated
   // actually succeeds against it.
   const [authStatus, setAuthStatus] = useState<AuthStatus>(getApiToken() ? "checking" : "unauthenticated");
+
+  useEffect(() => {
+    useAgentDock.getState().setActiveProjectId(projectId);
+  }, [projectId]);
 
   useEffect(() => {
     if (!getApiToken()) return;

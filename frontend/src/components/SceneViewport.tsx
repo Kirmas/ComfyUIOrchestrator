@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { scenesApi } from "../api/endpoints";
 import { useT } from "../i18n";
 import { useAgentDock } from "../state/agentDock";
+import { ImageMarkup } from "./ImageMarkup";
 import type { SceneAnimation, SceneInfo, SceneSummary } from "../types";
 
 const DRAG_SIZE = 320; // small while the camera moves, sharp once it stops
@@ -33,7 +34,13 @@ export function SceneViewport({ scene, onClose }: { scene: SceneSummary; onClose
   });
   const [camReady, setCamReady] = useState(false);
   const [panMode, setPanMode] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [markupShot, setMarkupShot] = useState<{ url: string; revoke: () => void } | null>(null);
+  const markupShotRef = useRef(markupShot);
+  markupShotRef.current = markupShot;
   const stage = useRef<HTMLDivElement>(null);
+
+  useEffect(() => () => markupShotRef.current?.revoke(), []);
   const [picked, setPicked] = useState<string[]>([]);
   const [hair, setHair] = useState(0.1);
   const [textures, setTextures] = useState(true);
@@ -222,23 +229,19 @@ export function SceneViewport({ scene, onClose }: { scene: SceneSummary; onClose
   const toggle = (name: string) => setPicked((p) => (p.includes(name) ? p.filter((n) => n !== name) : [...p, name]));
 
   const send = async () => {
+    if (capturing) return;
+    setCapturing(true);
     try {
       const url = scenesApi.viewUrl(scene.id, { ...cam, select: picked, only: true, frame, hair, textures, anim: anims, size: 1024 });
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(await resp.text());
-      useAgentDock.getState().setSceneView({
-        sceneId: scene.id,
-        sceneName: scene.name,
-        ...cam,
-        only: true,
-        frame,
-        actions: anims,
-        objects: picked,
-        image: await resp.blob(),
-      });
-      onClose();
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      setMarkupShot({ url: objUrl, revoke: () => URL.revokeObjectURL(objUrl) });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCapturing(false);
     }
   };
 
@@ -317,7 +320,7 @@ export function SceneViewport({ scene, onClose }: { scene: SceneSummary; onClose
                 />
               </label>
             )}
-            <button className="primary" onClick={send} title={t("viewport.sendTitle")}>
+            <button className="primary" disabled={capturing} onClick={send} title={t("viewport.sendTitle")}>
               {t("viewport.send")}
             </button>
             <button onClick={onClose}>{t("common.close")}</button>
@@ -393,6 +396,32 @@ export function SceneViewport({ scene, onClose }: { scene: SceneSummary; onClose
           </div>
         </div>
       </div>
+      {markupShot && (
+        <ImageMarkup
+          url={markupShot.url}
+          name={scene.name}
+          allowPlain
+          onDone={(file) => {
+            useAgentDock.getState().setSceneView({
+              sceneId: scene.id,
+              sceneName: scene.name,
+              ...cam,
+              only: true,
+              frame,
+              actions: anims,
+              objects: picked,
+              image: file,
+            });
+            markupShot.revoke();
+            setMarkupShot(null);
+            onClose();
+          }}
+          onClose={() => {
+            markupShot.revoke();
+            setMarkupShot(null);
+          }}
+        />
+      )}
     </div>,
     document.body,
   );

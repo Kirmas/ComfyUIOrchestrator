@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { resolveAssetUrl } from "../api/client";
 import { scenesApi } from "../api/endpoints";
 import { useT } from "../i18n";
+import { FullSizeModal } from "./NodeCell";
 import { SceneViewport } from "./SceneViewport";
 import type { SceneInfo, SceneListing, SceneSummary } from "../types";
 import { cx, formatBytes } from "../utils";
@@ -146,18 +146,9 @@ export function Scenes({ projectId }: { projectId: string | null }) {
         <p className="scenes-note">{t("scenes.keptNote")}</p>
       </div>
       {viewing && <SceneViewport scene={viewing} onClose={() => setViewing(null)} />}
-      {zoom?.render_url &&
-        createPortal(
-          <div className="image-modal-backdrop" onClick={() => setZoom(null)}>
-            <div className="image-modal-content" onClick={(e) => e.stopPropagation()}>
-              <img src={resolveAssetUrl(zoom.render_url)} alt={zoom.name} style={{ maxWidth: "100%", maxHeight: "85vh", display: "block" }} />
-              <button style={{ position: "absolute", top: 6, right: 6 }} onClick={() => setZoom(null)}>
-                {t("common.close")}
-              </button>
-            </div>
-          </div>,
-          document.body,
-        )}
+      {zoom?.render_url && (
+        <FullSizeModal url={resolveAssetUrl(zoom.render_url)} onClose={() => setZoom(null)} />
+      )}
     </div>
   );
 }

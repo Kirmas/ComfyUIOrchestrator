@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type { CSSProperties, ElementType, PointerEvent as ReactPointerEvent } from "react";
+import type { CSSProperties, ElementType, MutableRefObject, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { BufferAttribute, LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
 import { CopyLinkButton } from "./CopyLinkButton";
+import { ImageMarkup } from "./ImageMarkup";
 import { MeshUvLayout } from "./MeshUvLayout";
+import { captureModelViewer, captureSplitComparison, describeCompareCapture, describeMeshCapture, withMarkedRegion } from "../previewCapture";
+import { attachPreviewCaptureToAgent, getActiveProjectId } from "../state/agentDock";
 import { assetsApi } from "../api/endpoints";
 import { assetDownloadUrl, resolveAssetUrl } from "../api/client";
 import { useT } from "../i18n";
@@ -763,10 +766,21 @@ function MeshAnimationBar({ anim }: { anim: ReturnType<typeof useMeshAnimation> 
 /** The fullscreen body for a mesh asset -- FullSizeModal renders this in place
  * of the zoomable picture, so it keeps the same backdrop, close button and
  * candidate actions. Orbit, zoom and pan are model-viewer's own controls. */
-export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
+export function MeshViewer({
+  url,
+  asset,
+  captureRef,
+  onReadyChange,
+}: {
+  url: string;
+  asset: Asset;
+  captureRef?: MutableRefObject<(() => { url: string; note: string } | null) | null>;
+  onReadyChange?: (ready: boolean) => void;
+}) {
   const t = useT();
   const ready = useModelViewerReady();
   const viewerRef = useRef<ModelViewerElement | null>(null);
+  const uvCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [showUv, setShowUv] = useState(false);
   const [wireframe, setWireframe] = useState(false);
@@ -802,6 +816,37 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
     const o = viewer.getCameraOrbit();
     void saveFrontAs([o.theta, o.phi, o.radius]);
   };
+
+  useEffect(() => {
+    onReadyChange?.(loaded);
+  }, [loaded, onReadyChange]);
+
+  useEffect(() => {
+    if (!captureRef) return;
+    captureRef.current = () => {
+      const viewer = viewerRef.current;
+      if (!viewer || !loaded) return null;
+      if (!showUv && anim.hasClips && !viewer.paused) viewer.pause();
+      const capturedUrl = captureModelViewer(viewer, showUv ? uvCanvasRef.current : null);
+      const orbit = viewer.getCameraOrbit();
+      const target = viewer.getCameraTarget();
+      const note = describeMeshCapture(asset, {
+        uv: showUv,
+        wireframe,
+        normals,
+        bones,
+        part: anim.part,
+        clip: anim.clip,
+        time: anim.hasClips ? viewer.currentTime : undefined,
+        orbit,
+        target,
+      });
+      return { url: capturedUrl, note };
+    };
+    return () => {
+      captureRef.current = null;
+    };
+  });
 
   // A new src (the in-place rendition) is a new model: it has to load, and be
   // shaded, again.
@@ -923,7 +968,7 @@ export function MeshViewer({ url, asset }: { url: string; asset: Asset }) {
           style={{ width: "100%", height: "100%" }}
         />
       )}
-      {loaded && showUv && <MeshUvLayout scene={viewerRef.current && threeSceneOf(viewerRef.current)} />}
+      {loaded && showUv && <MeshUvLayout scene={viewerRef.current && threeSceneOf(viewerRef.current)} canvasRef={uvCanvasRef} />}
       <div className="mesh-viewer-toolbar" onClick={(e) => e.stopPropagation()}>
         <button type="button" className={cx("mesh-tool", showUv && "active")}
           disabled={!loaded} aria-pressed={showUv} onClick={() => setShowUv(v => !v)}>
@@ -1011,6 +1056,32 @@ export function MeshCompareModal({ left, right, onClose }: { left: Asset; right:
   const leftFront = orbitAttr(useFront(left));
   // Fraction of the stage width that shows the left model.
   const [split, setSplit] = useState(0.5);
+  const [capturing, setCapturing] = useState(false);
+  const [markupShot, setMarkupShot] = useState<{ url: string; note: string; revoke: () => void } | null>(null);
+  const markupShotRef = useRef(markupShot);
+  markupShotRef.current = markupShot;
+  const canSendToAgent = Boolean(getActiveProjectId());
+
+  useEffect(() => () => markupShotRef.current?.revoke(), []);
+
+  const openMarkup = async () => {
+    const a = leftRef.current;
+    const b = rightRef.current;
+    if (!a || !b || capturing) return;
+    setCapturing(true);
+    try {
+      const leftUrl = captureModelViewer(a);
+      const rightUrl = captureModelViewer(b);
+      const shot = await captureSplitComparison(leftUrl, rightUrl, split);
+      const o = a.getCameraOrbit();
+      const extra = `orbit=(theta=${Math.round((o.theta * 180) / Math.PI)}°, phi=${Math.round((o.phi * 180) / Math.PI)}°, r=${o.radius.toFixed(3)}m)`;
+      setMarkupShot({ url: shot.url, note: describeCompareCapture("mesh", left, right, split, extra), revoke: shot.revoke });
+    } catch {
+      alert(t("preview.captureFailed"));
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   useEffect(() => {
     const a = leftRef.current;
@@ -1112,10 +1183,35 @@ export function MeshCompareModal({ left, right, onClose }: { left: Asset; right:
           <button type="button" className="mesh-tool" onClick={resetView}>
             {t("mesh.frontView")}
           </button>
+          {canSendToAgent && (
+            <button type="button" className="mesh-tool" disabled={!ready || capturing} onClick={() => void openMarkup()} title={t("preview.sendAngleToAgent")}>
+              ✏️ {t("preview.sendAngleToAgent")}
+            </button>
+          )}
           <span className="mesh-viewer-stats">{t("mesh.compareHint")}</span>
         </div>
         {!ready && <div className="mesh-viewer-loading">{t("mesh.loading")}</div>}
       </div>
+      {markupShot && (
+        <ImageMarkup
+          url={markupShot.url}
+          name="mesh-compare"
+          allowPlain
+          onDone={(file, meta) => {
+            if (attachPreviewCaptureToAgent(file, withMarkedRegion(markupShot.note, meta?.markedRegion))) {
+              markupShot.revoke();
+              setMarkupShot(null);
+              onClose();
+            } else {
+              alert(t("agentDock.noActiveProject"));
+            }
+          }}
+          onClose={() => {
+            markupShot.revoke();
+            setMarkupShot(null);
+          }}
+        />
+      )}
     </div>,
     document.body,
   );

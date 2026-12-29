@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { Mesh, MeshStandardMaterial, Object3D } from "three";
 import { useT } from "../i18n";
 
@@ -90,9 +90,10 @@ function drawUvLayout(ctx: CanvasRenderingContext2D, material: MeshStandardMater
   }
 }
 
-export function MeshUvLayout({ scene }: { scene: Object3D | null }) {
+export function MeshUvLayout({ scene, canvasRef }: { scene: Object3D | null; canvasRef?: MutableRefObject<HTMLCanvasElement | null> }) {
   const t = useT();
-  const ref = useRef<HTMLCanvasElement>(null);
+  const internalRef = useRef<HTMLCanvasElement>(null);
+  const ref = canvasRef ?? internalRef;
   const materials = useMemo(() => collectMaterials(scene), [scene]);
   const [selected, setSelected] = useState("");
   const active = materials.find(([material]) => material.uuid === selected) ?? materials[0];

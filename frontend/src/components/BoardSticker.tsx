@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { resolveAssetUrl } from "../api/client";
 import { assetsApi } from "../api/endpoints";
 import { useT } from "../i18n";
 import { renderMarkdown } from "../markdown";
-import type { BoardItem } from "../types";
+import type { Asset, BoardItem } from "../types";
 import { cx } from "../utils";
 import { STICKER_COLORS } from "./Board";
 import { MeshAssetPreview } from "./MeshAssetPreview";
+import { FullSizeModal } from "./NodeCell";
+
+const stop = (e: SyntheticEvent) => e.stopPropagation();
 
 // Floors for the resize handle. A card can't go below the size of its own
 // action bar and handle; a drawn mark has neither, and a small doodle would be
@@ -50,6 +53,8 @@ interface Props {
    * already in it -- creating a note and then having to discover how to type
    * into it is a step nobody should have to take. */
   autoEdit: boolean;
+  agentPicking?: boolean;
+  onAttachToAgent?: (item: BoardItem) => void;
   onSelect: (additive: boolean) => void;
   onLive: (id: string, data: Partial<BoardItem>) => void;
   onPatch: (id: string, data: Partial<BoardItem>) => Promise<void>;
@@ -64,6 +69,8 @@ export function BoardSticker({
   selected,
   interactive,
   autoEdit,
+  agentPicking = false,
+  onAttachToAgent,
   onSelect,
   onLive,
   onPatch,
@@ -74,6 +81,8 @@ export function BoardSticker({
   const [editing, setEditing] = useState(autoEdit);
   const [draft, setDraft] = useState(item.text);
   const [showMeta, setShowMeta] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewAsset, setPreviewAsset] = useState<Asset | null>(null);
   const dragRef = useRef<{
     startX: number;
     startY: number;
@@ -83,6 +92,20 @@ export function BoardSticker({
   const resizeRef = useRef<{ startX: number; startY: number; originW: number; originH: number } | null>(null);
 
   useEffect(() => setDraft(item.text), [item.text]);
+
+  useEffect(() => {
+    if (!previewOpen || !item.asset_id) return;
+    let alive = true;
+    assetsApi
+      .get(item.asset_id)
+      .then((a) => {
+        if (alive) setPreviewAsset(a);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [previewOpen, item.asset_id]);
 
   const isMark = item.kind === "frame" || item.kind === "ink";
 
@@ -94,6 +117,11 @@ export function BoardSticker({
     // pressing a button or clicking into a textarea would otherwise also start
     // a pan and slide the board out from under it.
     e.stopPropagation();
+    if (agentPicking && !isMark && onAttachToAgent) {
+      e.preventDefault();
+      onAttachToAgent(item);
+      return;
+    }
     // No `editing` guard here. There used to be one, and since a freshly
     // created note opens straight into its editor, it left every new note
     // completely undraggable and unselectable until you clicked away. It was
@@ -195,6 +223,7 @@ export function BoardSticker({
   }
 
   return (
+    <>
     <div
       // "board-kind-<kind>", NOT "board-sticker-<kind>": for a text note the
       // latter produces "board-sticker-text" -- the exact class the note's own
@@ -203,8 +232,15 @@ export function BoardSticker({
       // could not be dragged or selected from anywhere on it while media
       // stickers were fine. A modifier namespace that can collide with a child's
       // class is a trap; this one can't.
-      className={cx("board-sticker", `board-kind-${item.kind}`, selected && "selected", item.source === "agent" && "from-agent")}
+      className={cx("board-sticker", `board-kind-${item.kind}`, selected && "selected", item.source === "agent" && "from-agent", agentPicking && "agent-pickable")}
       style={{ left: item.x, top: item.y, width: item.w, minHeight: item.h, background: item.color ?? undefined, zIndex: item.z }}
+      onClickCapture={(e) => {
+        if (agentPicking && onAttachToAgent) {
+          e.preventDefault();
+          e.stopPropagation();
+          onAttachToAgent(item);
+        }
+      }}
       onPointerDown={startDrag}
       onPointerMove={onDrag}
       onPointerUp={endDrag}
@@ -223,6 +259,16 @@ export function BoardSticker({
           </span>
         )}
         <span className="board-sticker-actions">
+          {(item.kind === "image" || item.kind === "video") && url && (
+            <button onClick={() => setPreviewOpen(true)} title={t("preview.openFullSize")}>
+              🔍
+            </button>
+          )}
+          {onAttachToAgent && (
+            <button onClick={() => onAttachToAgent(item)} title={t("sticker.attachToAgent")}>
+              💬
+            </button>
+          )}
           <button onClick={() => setShowMeta((v) => !v)} title={t("sticker.metaTitle")}>
             ⋯
           </button>
@@ -305,7 +351,17 @@ export function BoardSticker({
           />
         ))}
 
-      {item.kind === "image" && url && <img src={imageUrl} alt="" draggable={false} />}
+      {item.kind === "image" && url && (
+        <img
+          src={imageUrl}
+          alt=""
+          draggable={false}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (!agentPicking) setPreviewOpen(true);
+          }}
+        />
+      )}
       {item.kind === "audio" && url && <audio src={url} controls />}
       {item.kind === "video" && url && <video src={url} controls />}
       {item.kind === "mesh" && item.asset_id && <MeshAssetPreview assetId={item.asset_id} />}
@@ -331,5 +387,16 @@ export function BoardSticker({
         </div>
       )}
     </div>
+    {previewOpen && (item.kind === "image" || item.kind === "video") && url && (
+      <span onPointerDown={stop} onPointerMove={stop} onPointerUp={stop} onDoubleClick={stop} onClick={stop}>
+        <FullSizeModal
+          url={url}
+          asset={previewAsset ?? undefined}
+          mediaKind={item.kind}
+          onClose={() => setPreviewOpen(false)}
+        />
+      </span>
+    )}
+    </>
   );
 }

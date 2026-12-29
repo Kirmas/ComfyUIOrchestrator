@@ -5,6 +5,9 @@ import { resolveAssetUrl } from "../api/client";
 import { useT } from "../i18n";
 import { cx } from "../utils";
 import { usePinchPan } from "../usePinchPan";
+import { ImageMarkup } from "./ImageMarkup";
+import { captureSplitComparison, describeCompareCapture, withMarkedRegion } from "../previewCapture";
+import { attachPreviewCaptureToAgent, getActiveProjectId } from "../state/agentDock";
 
 type Dims = { w: number; h: number };
 // Two images only compare cleanly if they share an aspect ratio -- otherwise
@@ -71,8 +74,28 @@ export function CompareModal({
   // zoomed image spill past the letterbox to fill the screen.
   const [metrics, setMetrics] = useState({ contW: 0, iw: 0 });
   const [dims, setDims] = useState<{ l?: Dims; r?: Dims }>({});
+  const [capturing, setCapturing] = useState(false);
+  const [markupShot, setMarkupShot] = useState<{ url: string; note: string; revoke: () => void } | null>(null);
+  const markupShotRef = useRef(markupShot);
+  markupShotRef.current = markupShot;
   const draggingRef = useRef(false);
   const stageRef = useRef<HTMLDivElement>(null);
+  const canSendToAgent = Boolean(getActiveProjectId());
+
+  useEffect(() => () => markupShotRef.current?.revoke(), []);
+
+  const openMarkup = async () => {
+    if (capturing) return;
+    setCapturing(true);
+    try {
+      const shot = await captureSplitComparison(resolveAssetUrl(left.url), resolveAssetUrl(right.url), u);
+      setMarkupShot({ url: shot.url, note: describeCompareCapture("image", left, right, u), revoke: shot.revoke });
+    } catch {
+      alert(t("preview.captureFailed"));
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   const { view, grabbing, handlers } = usePinchPan(containerRef, mode === "zoom");
 
@@ -215,17 +238,33 @@ export function CompareModal({
         {/* Rendered last (and stopping their own pointer events) so they stay
             on top of the slider and its full-screen zoomed image, which was
             swallowing taps on them in zoom mode. */}
-        <button
-          type="button"
-          className="compare-mode-toggle"
-          onClick={toggleMode}
+        <div
+          className="compare-top-left"
           onPointerDown={(e) => e.stopPropagation()}
           onPointerUp={(e) => e.stopPropagation()}
-          title={zoomMode ? t("compare.backTitle") : t("compare.zoomTitle")}
-          disabled={mismatch}
+          onClick={(e) => e.stopPropagation()}
         >
-          {zoomMode ? t("compare.compare") : t("compare.zoom")}
-        </button>
+          <button
+            type="button"
+            className="compare-mode-toggle"
+            onClick={toggleMode}
+            title={zoomMode ? t("compare.backTitle") : t("compare.zoomTitle")}
+            disabled={mismatch}
+          >
+            {zoomMode ? t("compare.compare") : t("compare.zoom")}
+          </button>
+          {!mismatch && canSendToAgent && (
+            <button
+              type="button"
+              className="image-modal-send-agent"
+              disabled={capturing}
+              onClick={() => void openMarkup()}
+              title={t("preview.sendToAgent")}
+            >
+              ✏️ {t("preview.sendToAgent")}
+            </button>
+          )}
+        </div>
         {/* Only present when `left` is an asset.select candidate (Grid.tsx
             gates this) -- same "keep this one" / "reject this one" actions
             CandidatesGrid offers in the grid itself, so a candidate can be
@@ -269,6 +308,26 @@ export function CompareModal({
           ×
         </button>
       </div>
+      {markupShot && (
+        <ImageMarkup
+          url={markupShot.url}
+          name="compare"
+          allowPlain
+          onDone={(file, meta) => {
+            if (attachPreviewCaptureToAgent(file, withMarkedRegion(markupShot.note, meta?.markedRegion))) {
+              markupShot.revoke();
+              setMarkupShot(null);
+              onClose();
+            } else {
+              alert(t("agentDock.noActiveProject"));
+            }
+          }}
+          onClose={() => {
+            markupShot.revoke();
+            setMarkupShot(null);
+          }}
+        />
+      )}
     </div>,
     document.body,
   );

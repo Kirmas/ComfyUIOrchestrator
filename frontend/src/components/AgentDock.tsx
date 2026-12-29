@@ -34,8 +34,24 @@ export function AgentDock({
   onExpand: () => void;
 }) {
   const t = useT();
-  const { open, picking, refs: allRefs, sceneView, setSceneView, setOpen, setPicking, removeRef, clearRefs } = useAgentDock();
+  const {
+    open,
+    picking,
+    refs: allRefs,
+    boardRefs: allBoardRefs,
+    captures: allCaptures,
+    sceneView,
+    setSceneView,
+    setOpen,
+    setPicking,
+    removeRef,
+    clearRefs,
+    removeBoardRef,
+    clearBoardRefs,
+  } = useAgentDock();
   const refs = allRefs.filter((r) => r.projectId === projectId);
+  const boardRefs = allBoardRefs.filter((r) => r.projectId === projectId);
+  const captures = allCaptures.filter((c) => c.projectId === projectId);
   const [referencePickerChat, setReferencePickerChat] = useState<string | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
   const [providers, setProviders] = useState<AgentProviderInfo[]>([]);
@@ -92,10 +108,12 @@ export function AgentDock({
     return `[Sent from the in-page agent panel while the person was on ${where} of project "${projectName ?? ""}" (project_id=${projectId}).]`;
   };
 
+  const badgeCount = refs.length + boardRefs.length + captures.length + (sceneView ? 1 : 0);
+
   if (picking) {
     return (
       <div className="agent-dock-pickbar">
-        <span>🎯 {t("agentDock.pickHint")}</span>
+        <span>🎯 {view === "board" ? t("agentDock.pickBoardHint") : t("agentDock.pickHint")}</span>
         <button onClick={() => setPicking(false)}>{t("common.cancel")}</button>
       </div>
     );
@@ -107,7 +125,7 @@ export function AgentDock({
       <button className="agent-dock-bubble" title={t("agentDock.open")} onClick={() => setOpen(true)}>
         💬
         {status && SIGNAL.has(status) && <span className={cx("agent-status-dot", `agent-status-${status}`)} />}
-        {refs.length + (sceneView ? 1 : 0) > 0 && <span className="agent-dock-badge">{refs.length + (sceneView ? 1 : 0)}</span>}
+        {badgeCount > 0 && <span className="agent-dock-badge">{badgeCount}</span>}
       </button>
     );
   }
@@ -151,7 +169,11 @@ export function AgentDock({
       {chat ? (
         <div className="agent-dock-chat">
           {referencePickerChat === chat.id && (
-            <AgentReferencePicker projectId={projectId} onClose={() => setReferencePickerChat(null)} />
+            <AgentReferencePicker
+              projectId={projectId}
+              initialTab={view === "board" ? "board" : view === "grid" ? "grid" : "board"}
+              onClose={() => setReferencePickerChat(null)}
+            />
           )}
           <ChatView
             key={chat.id}
@@ -169,20 +191,31 @@ export function AgentDock({
               origin,
               refs,
               onRemoveRef: (nodeId) => removeRef(projectId, nodeId),
+              boardRefs,
+              onRemoveBoardRef: (itemId) => removeBoardRef(projectId, itemId),
               onPickOtherProject: () => setReferencePickerChat(chat.id),
               sceneView,
               onRemoveSceneView: () => setSceneView(null),
               onSent: () => {
                 clearRefs(projectId);
+                clearBoardRefs(projectId);
                 setSceneView(null);
               },
-              // Picking on the board or in the doc would have nothing to tap.
-              onPick: () => (view === "grid" ? setPicking(true) : alert(t("agentDock.pickGridOnly"))),
+              // Picking on the doc/scenes would have nothing to tap.
+              onPick: () => (view === "grid" || view === "board" ? setPicking(true) : alert(t("agentDock.pickGridOnly"))),
             }}
           />
         </div>
       ) : (
-        <div className="agent-empty">{t("agentDock.createHint")}</div>
+        <div className="agent-empty">
+          {(captures.length > 0 || refs.length > 0 || boardRefs.length > 0) && (
+            <div style={{ marginBottom: 8 }}>
+              {captures.length > 0 && <div>{t("agentDock.pendingCaptures", { n: captures.length })}</div>}
+              {refs.length + boardRefs.length > 0 && <div>{t("agentDock.pendingRefs", { n: refs.length + boardRefs.length })}</div>}
+            </div>
+          )}
+          {t("agentDock.createHint")}
+        </div>
       )}
     </div>
   );

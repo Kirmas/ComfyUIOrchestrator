@@ -49,10 +49,16 @@ are also reachable from the grid, board and design doc through a 💬 bubble
 `ChatView` (a `dock` prop, not a copy), and lists project chats only, never
 dev chats. Every message sent from it starts with an English line
 saying which view it came from. That line can't be switched off, by the
-user's choice: to send without it, use the Agent tab. Grid cells attach via 🎯 pick-mode or the
-selection bar, and go as node_id/dashboard_id text plus the face picture.
-Unsent text/pictures persist per chat in IndexedDB (`chatDrafts.ts`),
-attached cells per project in localStorage.
+user's choice: to send without it, use the Agent tab. Grid cells and idea board
+stickers attach via 🎯 pick-mode, the selection bar, the sticker action, or the
+reference picker (in both the dock and project chats in the Agent tab); grid
+cells go as node_id/dashboard_id text plus the face picture, board stickers as
+board_id/board_item_id/asset_id text plus image preview. Full-size previews
+(3D angles, video frames, images, compares, and `SceneViewport`) open
+`ImageMarkup` and attach the annotated result inline to the active project
+chat's unsent draft without creating an Orchestrator asset or sending
+immediately. Unsent text/pictures persist per chat in IndexedDB (`chatDrafts.ts`),
+attached cells and board stickers per project in localStorage.
 **Night mode** (`agent_runner/night.py`): while the person has it switched on,
 agents can file bugs in this app with the MCP tool `report_bug`; a dev agent
 works each one unattended, refuses non-bugs with reasons, fixes real ones, and

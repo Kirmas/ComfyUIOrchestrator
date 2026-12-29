@@ -812,7 +812,26 @@ input, select, textarea {
   z-index: 10;
 }
 
-.image-modal-copy-link {
+.image-modal-top-left,
+.compare-top-left {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  max-width: calc(100% - 108px);
+}
+
+.image-modal-top-left .image-modal-copy-link,
+.compare-top-left .compare-mode-toggle {
+  position: static;
+}
+
+.image-modal-copy-link,
+.image-modal-send-agent {
   position: absolute;
   top: 10px;
   left: 10px;
@@ -826,8 +845,19 @@ input, select, textarea {
   line-height: 1.2;
 }
 
-.image-modal-copy-link:hover {
+.image-modal-top-left .image-modal-send-agent,
+.compare-top-left .image-modal-send-agent {
+  position: static;
+}
+
+.image-modal-copy-link:hover,
+.image-modal-send-agent:hover:not(:disabled) {
   background: rgba(0, 0, 0, 0.9);
+}
+
+.image-modal-send-agent:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* Send to Unreal / Blender (BridgeSend.tsx), just left of the close button. */
@@ -1987,8 +2017,14 @@ th, td {
   transition: opacity 0.1s;
 }
 
-.board-sticker:hover .board-sticker-actions {
+.board-sticker:hover .board-sticker-actions,
+.board-sticker.selected .board-sticker-actions {
   opacity: 1;
+}
+
+.board-sticker.agent-pickable {
+  cursor: crosshair;
+  outline: 2px dashed var(--accent);
 }
 
 .board-sticker-actions button {
@@ -2436,7 +2472,8 @@ th, td {
 
 /* The full-size modal puts its copy-link button in the same top-left corner:
    the toolbar starts a row below it. */
-.image-modal-copy-link ~ .mesh-viewer .mesh-viewer-toolbar {
+.image-modal-copy-link ~ .mesh-viewer .mesh-viewer-toolbar,
+.image-modal-top-left ~ .mesh-viewer .mesh-viewer-toolbar {
   top: 46px;
 }
 
@@ -5312,6 +5349,69 @@ button.scene-danger { color: var(--danger); border-color: var(--danger); }
   white-space: normal;
 }
 
+.agent-reference-tabs,
+.agent-reference-subtabs {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+
+.agent-reference-subtabs {
+  padding: 0;
+}
+
+.agent-reference-tabs button,
+.agent-reference-subtabs button {
+  flex: 1;
+  min-height: 32px;
+}
+
+.agent-reference-tabs button.active,
+.agent-reference-subtabs button.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.agent-reference-board-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  width: 100%;
+}
+
+.agent-reference-thumb {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  object-fit: cover;
+  background: var(--panel);
+}
+
+.agent-reference-icon {
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+}
+
+.agent-reference-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.agent-reference-snippet {
+  font-size: 11px;
+  color: var(--text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .projection-editor { width: 100%; min-width: 0; }
 .projection-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .5rem; }
 .projection-tools label { display: inline-flex; align-items: center; gap: .25rem; }
@@ -5334,6 +5434,7 @@ button.scene-danger { color: var(--danger); border-color: var(--danger); }
 
 /* Drawing over a picture (ImageMarkup.tsx) */
 .image-modal-backdrop.markup {
+  z-index: 1100;
   display: flex;
   flex-direction: column;
   align-items: stretch;

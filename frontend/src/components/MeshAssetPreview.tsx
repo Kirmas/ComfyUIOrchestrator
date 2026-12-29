@@ -18,7 +18,13 @@ const stop = (e: SyntheticEvent) => e.stopPropagation();
  * start moving it, capturing the pointer away from the orbit controls) and a
  * double-click would reach the board canvas (and drop a new note). The
  * wrapper below cuts that off for everything inside the modal. */
-export function MeshAssetPreview({ assetId }: { assetId: string }) {
+export function MeshAssetPreview({
+  assetId,
+  onAttachToChat,
+}: {
+  assetId: string;
+  onAttachToChat?: (file: File, note: string) => void | Promise<void>;
+}) {
   const [asset, setAsset] = useState<Asset | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
@@ -47,7 +53,7 @@ export function MeshAssetPreview({ assetId }: { assetId: string }) {
       <MeshThumb asset={asset} onOpen={() => setOpen(true)} />
       {open && (
         <span onPointerDown={stop} onPointerMove={stop} onPointerUp={stop} onDoubleClick={stop} onClick={stop}>
-          <FullSizeModal url={resolveAssetUrl(asset.url)} asset={asset} onClose={() => setOpen(false)} />
+          <FullSizeModal url={resolveAssetUrl(asset.url)} asset={asset} onAttachToChat={onAttachToChat} onClose={() => setOpen(false)} />
         </span>
       )}
     </div>

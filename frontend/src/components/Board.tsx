@@ -5,6 +5,7 @@ import type { Board as BoardType, BoardItem, BoardItemKind } from "../types";
 import { useT } from "../i18n";
 import { usePinchPan } from "../usePinchPan";
 import { cx } from "../utils";
+import { attachBoardItemToAgent, useAgentDock } from "../state/agentDock";
 import { BoardSticker } from "./BoardSticker";
 
 /** The idea board: pre-production, the half of the pipeline the grid can't hold.
@@ -29,6 +30,7 @@ export const STICKER_COLORS = ["#f6d36b", "#8fd6a0", "#8fc4f0", "#e39ad4", "#f0a
 type Tool = "select" | "pen" | "circle" | "erase";
 
 const DRAWING_TOOLS: Tool[] = ["pen", "circle", "erase"];
+const ATTACHABLE_KINDS = new Set<BoardItemKind>(["text", "image", "video", "audio", "mesh"]);
 
 interface Props {
   projectId: string;
@@ -36,6 +38,7 @@ interface Props {
 
 export function Board({ projectId }: Props) {
   const t = useT();
+  const agentPicking = useAgentDock((s) => s.picking);
   const [board, setBoard] = useState<BoardType | null>(null);
   const [items, setItems] = useState<BoardItem[]>([]);
   const [tool, setTool] = useState<Tool>("select");
@@ -269,6 +272,10 @@ export function Board({ projectId }: Props) {
   };
 
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+  const attachableSelected = useMemo(
+    () => selectedIds.map((id) => byId.get(id)).filter((i): i is BoardItem => Boolean(i && ATTACHABLE_KINDS.has(i.kind))),
+    [selectedIds, byId],
+  );
 
   // Connectors are drawn straight from stored coordinates. Deliberately NOT via
   // ArrowsOverlay: that one measures the DOM and re-polls on a 500ms interval,
@@ -379,6 +386,17 @@ export function Board({ projectId }: Props) {
         />
         {selectedIds.length === 2 && <button onClick={connectSelected}>{t("board.connect")}</button>}
         {selectedIds.length === 1 && <button onClick={commentOnSelected}>{t("board.comment")}</button>}
+        {attachableSelected.length > 0 && (
+          <button
+            onClick={() => {
+              for (const item of attachableSelected) attachBoardItemToAgent(item, { projectId });
+              setSelectedIds([]);
+            }}
+            title={t("agentDock.attachSelectionTitle")}
+          >
+            💬 {t("agentDock.attachSelection")}
+          </button>
+        )}
         {selectedIds.length > 0 && <button onClick={() => setSelectedIds([])}>{t("board.clearSelection", { n: selectedIds.length })}</button>}
 
         <span className="board-toolbar-sep" />
@@ -534,6 +552,10 @@ export function Board({ projectId }: Props) {
               selected={selectedIds.includes(item.id)}
               autoEdit={item.id === autoEditId}
               interactive={tool === "select"}
+              agentPicking={agentPicking}
+              onAttachToAgent={(sticker) => {
+                attachBoardItemToAgent(sticker, { projectId });
+              }}
               onSelect={(additive) => toggleSelected(item.id, additive)}
               onLive={live}
               onPatch={patch}

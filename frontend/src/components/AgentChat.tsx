@@ -29,9 +29,10 @@ import type {
   PermissionDecision,
 } from "../types";
 import { loadChatDraft, saveChatDraft } from "../chatDrafts";
-import type { AgentNodeRef, AgentSceneView } from "../state/agentDock";
+import { useAgentDock, type AgentBoardRef, type AgentNodeRef, type AgentSceneView } from "../state/agentDock";
 import { copyTextToClipboard, cx, toAbsoluteUrl } from "../utils";
 import { groupPcChats, type PcGroup, type PcProject } from "../pcProjects";
+import { AgentReferencePicker } from "./AgentReferencePicker";
 import { MeshAssetPreview } from "./MeshAssetPreview";
 import { ImageMarkup } from "./ImageMarkup";
 import { LiveViewButton, splitPictureNotes, withPictureNotes } from "./LiveView";
@@ -1552,6 +1553,7 @@ function ChatMedia({
   caption = "",
   onQuote,
   onMarkup,
+  onAttachToChat,
 }: {
   items: ChatMediaItem[];
   large?: boolean;
@@ -1559,6 +1561,8 @@ function ChatMedia({
   onQuote?: (item: ChatMediaItem) => void;
   /** Takes the picture with the person's drawing on it. */
   onMarkup?: (file: File) => Promise<void>;
+  /** Takes an annotated snapshot captured from any full-size preview (image, video frame, 3D angle). */
+  onAttachToChat?: (file: File, note: string) => void | Promise<void>;
 }) {
   const t = useT();
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -1599,7 +1603,7 @@ function ChatMedia({
             ) : item.mimeType.startsWith("audio/") ? (
               <audio src={item.url} controls preload="metadata" />
             ) : item.mimeType.startsWith("model/") && item.assetId ? (
-              <MeshAssetPreview assetId={item.assetId} />
+              <MeshAssetPreview assetId={item.assetId} onAttachToChat={onAttachToChat} />
             ) : null}
             {isTextPreviewType(item.mimeType) && <ChatTextPreview key={item.url} url={item.url} />}
             <div className="agent-media-actions">
@@ -1607,6 +1611,16 @@ function ChatMedia({
                 <a className="agent-media-download" href={item.downloadUrl} download={item.name || true}>
                   ↓ {t("agent.downloadFile")}{item.name ? ` · ${item.name}` : ""}
                 </a>
+              )}
+              {item.mimeType.startsWith("video/") && (
+                <button
+                  type="button"
+                  className="agent-media-action"
+                  title={t("preview.openFullSize")}
+                  onClick={() => setPreviewItem(item)}
+                >
+                  🔍 {t("preview.openShort")}
+                </button>
               )}
               {onMarkup && item.mimeType.startsWith("image/") && (
                 <button type="button" className="agent-media-action" onClick={() => setMarkupItem(item)}>
@@ -1636,7 +1650,14 @@ function ChatMedia({
         ))}
       </div>
       {caption && <div className="agent-media-caption">{caption}</div>}
-      {previewItem && <FullSizeModal url={previewItem.url} onClose={() => setPreviewItem(null)} />}
+      {previewItem && (
+        <FullSizeModal
+          url={previewItem.url}
+          mediaKind={previewItem.mimeType.startsWith("video/") ? "video" : "image"}
+          onAttachToChat={onAttachToChat}
+          onClose={() => setPreviewItem(null)}
+        />
+      )}
       {markupItem && onMarkup && (
         <ImageMarkup url={markupItem.url} name={markupItem.name} onDone={onMarkup} onClose={() => setMarkupItem(null)} />
       )}
@@ -1650,6 +1671,7 @@ function ChatImages({
   generated = false,
   onQuote,
   onMarkup,
+  onAttachToChat,
 }: {
   chatId: string;
   images: string[];
@@ -1657,12 +1679,14 @@ function ChatImages({
   onQuote?: (item: ChatMediaItem) => void;
   /** Takes the picture with the person's drawing on it. */
   onMarkup?: (file: File) => Promise<void>;
+  onAttachToChat?: (file: File, note: string) => void | Promise<void>;
 }) {
   return (
     <ChatMedia
       large={generated}
       onQuote={onQuote}
       onMarkup={onMarkup}
+      onAttachToChat={onAttachToChat}
       items={images.map((name) => {
         const url = agentChatsApi.attachmentUrl(chatId, name);
         return {
@@ -1679,12 +1703,14 @@ function ChatImages({
 }
 
 /** What the agent dock (AgentDock.tsx) adds to a chat: every message says
- * where it was sent from, and grid cells can ride along with it. */
+ * where it was sent from, and grid cells / board stickers can ride along with it. */
 export type ChatDockExtras = {
   /** One line of English service text naming the view the message came from. */
   origin: () => string;
   refs: AgentNodeRef[];
   onRemoveRef: (nodeId: string) => void;
+  boardRefs: AgentBoardRef[];
+  onRemoveBoardRef: (itemId: string) => void;
   /** A Blender-scene viewport screenshot waiting to go with the message (Scenes page). */
   sceneView: AgentSceneView | null;
   onRemoveSceneView: () => void;
@@ -1692,6 +1718,32 @@ export type ChatDockExtras = {
   onPick: () => void;
   onPickOtherProject: () => void;
 };
+
+const BOARD_REF_ICON: Record<string, string> = {
+  text: "📝",
+  video: "🎬",
+  audio: "🔊",
+  mesh: "🧊",
+};
+
+function describeBoardRefs(boardRefs: AgentBoardRef[]): string {
+  if (!boardRefs.length) return "";
+  const lines = boardRefs.map((r) => {
+    const ids = [
+      `project_id=${r.sourceProjectId ?? r.projectId}`,
+      `board_id=${r.boardId}`,
+      `board_item_id=${r.itemId}`,
+      `kind=${r.kind}`,
+    ];
+    if (r.assetId) ids.push(`asset_id=${r.assetId}`);
+    if (r.tag) ids.push(`tag={${r.tag}}`);
+    if (r.assetTags.length) ids.push(`tags=${JSON.stringify(r.assetTags)}`);
+    const role = r.sourceProjectId ? "Board sticker from another project" : "Idea board sticker";
+    const snippet = r.textSnippet ? ` — ${JSON.stringify(r.textSnippet)}` : "";
+    return `- ${role} (${ids.join(", ")}): ${r.label}${snippet}`;
+  });
+  return `Attached idea board items:\n${lines.join("\n")}`;
+}
 
 function describeRefs(refs: AgentNodeRef[]): string {
   if (!refs.length) return "";
@@ -1730,7 +1782,7 @@ function describeSceneView(v: AgentSceneView | null): string {
     ...(acts.length ? [`actions=${JSON.stringify(v.actions)}`] : []),
   ].join(", ");
   return (
-    `Attached Blender scene viewport screenshot: scene_id=${v.sceneId} ("${v.sceneName}"). Camera: ${cam}. ${objs}${anim}\n` +
+    `Attached Blender scene viewport screenshot: scene_id=${v.sceneId} ("${v.sceneName}"). Camera: ${cam}. ${objs}${anim} Any drawings/notes on the image highlight what the person wants to point out.\n` +
     `To look at the same view yourself: scene_view(${call}).`
   );
 }
@@ -1778,6 +1830,7 @@ export function ChatView({
   const [readingFiles, setReadingFiles] = useState(0);
   const [sending, setSending] = useState(false);
   const [compactMenuOpen, setCompactMenuOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
   const eligibleProviders = useMemo(
     () => (providers ?? []).filter((p) => chat.kind === "pc" || (p.available && (chat.kind !== "project" || p.supports_project))),
@@ -1869,6 +1922,14 @@ export function ChatView({
     chat.accepts_images && !isFrozen
       ? async (file: File) => {
           await attach([file]);
+          textareaRef.current?.focus();
+        }
+      : undefined;
+
+  const onAttachToChat =
+    chat.accepts_images && !isFrozen
+      ? async (file: File, note: string) => {
+          await attach([file], note);
           textareaRef.current?.focus();
         }
       : undefined;
@@ -2020,16 +2081,30 @@ export function ChatView({
   useEffect(followBottom, [events]);
 
   // Unsent text and pictures survive a reload (chatDrafts.ts). Loaded once;
-  // anything typed before the load finishes wins over the stored copy.
+  // anything typed before the load finishes is preserved alongside saved data.
   const draftLoaded = useRef(false);
+  const [draftReady, setDraftReady] = useState(false);
+  const absorbingRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    loadChatDraft(chat.id).then((saved) => {
-      if (saved) {
-        setDraft((d) => d || saved.text);
-        setAttachments((a) => (a.length ? a : saved.attachments));
-      }
-      draftLoaded.current = true;
-    });
+    let alive = true;
+    draftLoaded.current = false;
+    setDraftReady(false);
+    loadChatDraft(chat.id)
+      .then((saved) => {
+        if (!alive) return;
+        if (saved) {
+          setDraft((d) => d || saved.text);
+          setAttachments((a) => (a.length ? [...saved.attachments, ...a] : saved.attachments));
+        }
+      })
+      .finally(() => {
+        if (!alive) return;
+        draftLoaded.current = true;
+        setDraftReady(true);
+      });
+    return () => {
+      alive = false;
+    };
   }, [chat.id]);
   useEffect(() => {
     if (!draftLoaded.current) return;
@@ -2037,9 +2112,41 @@ export function ChatView({
     return () => clearTimeout(id);
   }, [chat.id, draft, attachments]);
 
-  const refs = dock?.refs ?? [];
-  const sceneView = dock?.sceneView ?? null;
+  const projectChatProjectId = chat.kind === "project" ? chat.project_id : null;
+  const dockStoreRefs = useAgentDock((s) => s.refs);
+  const dockStoreBoardRefs = useAgentDock((s) => s.boardRefs);
+  const dockStoreCaptures = useAgentDock((s) => s.captures);
+  const dockStoreSceneView = useAgentDock((s) => s.sceneView);
+
+  const refs = dock ? dock.refs : projectChatProjectId ? dockStoreRefs.filter((r) => r.projectId === projectChatProjectId) : [];
+  const boardRefs = dock
+    ? dock.boardRefs
+    : projectChatProjectId
+      ? dockStoreBoardRefs.filter((r) => r.projectId === projectChatProjectId)
+      : [];
+  const sceneView = dock ? dock.sceneView : projectChatProjectId ? dockStoreSceneView : null;
+  const pendingCaptures = useMemo(
+    () => (projectChatProjectId ? dockStoreCaptures.filter((c) => c.projectId === projectChatProjectId) : []),
+    [dockStoreCaptures, projectChatProjectId],
+  );
   const canAttach = !!(chat.accepts_images || chat.accepts_files);
+
+  useEffect(() => {
+    if (!draftReady || isFrozen || !projectChatProjectId || !pendingCaptures.length) return;
+    const fresh = pendingCaptures.filter((c) => !absorbingRef.current.has(c.id));
+    if (!fresh.length) return;
+    for (const c of fresh) absorbingRef.current.add(c.id);
+    useAgentDock.getState().consumeCaptures(projectChatProjectId, fresh.map((c) => c.id));
+    if (!chat.accepts_images) {
+      alert(t("preview.chatNoImages"));
+      return;
+    }
+    void (async () => {
+      for (const c of fresh) await attach([c.file], c.note);
+      textareaRef.current?.focus();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftReady, isFrozen, projectChatProjectId, pendingCaptures, chat.accepts_images]);
 
   useEffect(() => {
     agentChatsApi.ttsStatus().then((r) => setGoogleTtsAvailable(r.available)).catch(() => {});
@@ -2257,17 +2364,22 @@ export function ChatView({
       setListening(false);
     }
     const text = draft.trim();
-    if ((!text && !attachments.length && !fileAttachments.length && !refs.length && !sceneView) || sending || isFrozen) return;
+    if ((!text && !attachments.length && !fileAttachments.length && !refs.length && !boardRefs.length && !sceneView) || sending || isFrozen) return;
     setSending(true);
     try {
       const images = attachments.map(({ media_type, data }) => ({ media_type, data }));
+      const hasDockContext = Boolean(dock || refs.length || boardRefs.length || sceneView);
       let body = text;
-      if (dock) {
-        body = [dock.origin(), describeRefs(refs), describeSceneView(sceneView), text].filter(Boolean).join("\n\n");
-        // A cell's picture goes along so the agent sees it without a tool
-        // call; one that fails to load still leaves its id in the text.
+      if (hasDockContext) {
+        body = [dock ? dock.origin() : "", describeRefs(refs), describeBoardRefs(boardRefs), describeSceneView(sceneView), text]
+          .filter(Boolean)
+          .join("\n\n");
+        // A cell's or board image's picture goes along so the agent sees it
+        // without a tool call; one that fails to load still leaves its id in text.
         if (chat.accepts_images && sceneView) {
-          const { media_type, data } = await readAttachment(new File([sceneView.image], "scene-view.jpg", { type: "image/jpeg" }));
+          const mime = sceneView.image.type || "image/png";
+          const ext = mime === "image/jpeg" ? "jpg" : "png";
+          const { media_type, data } = await readAttachment(new File([sceneView.image], `scene-view.${ext}`, { type: mime }));
           images.push({ media_type, data });
         }
         if (chat.accepts_images) {
@@ -2281,6 +2393,18 @@ export function ChatView({
               images.push({ media_type, data });
             } catch (err) {
               console.warn("Could not attach cell preview", err);
+            }
+          }
+          for (const br of boardRefs) {
+            if (!br.previewUrl) continue;
+            try {
+              const resp = await fetch(br.previewUrl);
+              if (!resp.ok) continue;
+              const blob = await resp.blob();
+              const { media_type, data } = await readAttachment(new File([blob], "board-item", { type: blob.type || "image/png" }));
+              images.push({ media_type, data });
+            } catch (err) {
+              console.warn("Could not attach board preview", err);
             }
           }
         }
@@ -2297,7 +2421,14 @@ export function ChatView({
       setDraft("");
       setAttachments([]);
       setFileAttachments([]);
-      dock?.onSent();
+      if (dock) {
+        dock.onSent();
+      } else if (projectChatProjectId) {
+        const st = useAgentDock.getState();
+        st.clearRefs(projectChatProjectId);
+        st.clearBoardRefs(projectChatProjectId);
+        if (st.sceneView) st.setSceneView(null);
+      }
       onChanged();
     } catch (err) {
       alert(err instanceof Error ? err.message : String(err));
@@ -2662,7 +2793,7 @@ export function ChatView({
               return (
                 <div key={e.seq} className="agent-msg agent-msg-user">
                   {e.images && e.images.length > 0 && (
-                    <ChatImages chatId={chat.id} images={e.images} onQuote={quoteMedia} onMarkup={onMarkup} />
+                    <ChatImages chatId={chat.id} images={e.images} onQuote={quoteMedia} onMarkup={onMarkup} onAttachToChat={onAttachToChat} />
                   )}
                   {e.files?.map((f, i) => (
                     <div key={i} className="agent-file-chip">📎 {f.name} · {formatSize(f.size)}</div>
@@ -2691,6 +2822,7 @@ export function ChatView({
                     caption={e.caption}
                     onQuote={quoteMedia}
                     onMarkup={onMarkup}
+                    onAttachToChat={onAttachToChat}
                     items={[{
                       id: e.asset_id, assetId: e.asset_id, name: e.name, mimeType: e.mime_type,
                       url: agentChatsApi.assetMediaUrl(e.asset_id),
@@ -2703,7 +2835,7 @@ export function ChatView({
             case "image":
               return (
                 <div key={e.seq} className="agent-msg agent-msg-assistant">
-                  <ChatImages chatId={chat.id} images={e.images} generated onQuote={quoteMedia} onMarkup={onMarkup} />
+                  <ChatImages chatId={chat.id} images={e.images} generated onQuote={quoteMedia} onMarkup={onMarkup} onAttachToChat={onAttachToChat} />
                 </div>
               );
             case "text":
@@ -3020,31 +3152,64 @@ export function ChatView({
           ))}
         </div>
       )}
-      {dock && sceneView && (
+      {sceneView && (
         <div className="agent-dock-refs">
           <span className="agent-dock-ref">
             <span className="agent-dock-ref-label">
               🧊 {sceneView.sceneName}
               {sceneView.objects.length ? ` · ${sceneView.objects.length}` : ""}
             </span>
-            <button title={t("agent.removeImage")} onClick={dock.onRemoveSceneView}>
+            <button
+              title={t("agent.removeImage")}
+              onClick={() => (dock ? dock.onRemoveSceneView() : useAgentDock.getState().setSceneView(null))}
+            >
               ✕
             </button>
           </span>
         </div>
       )}
-      {dock && refs.length > 0 && (
+      {refs.length > 0 && (
         <div className="agent-dock-refs">
           {refs.map((r) => (
             <span key={r.nodeId} className="agent-dock-ref">
               {r.previewUrl ? <img src={r.previewUrl} alt="" /> : <span>🔗</span>}
               <span className="agent-dock-ref-label">{r.label}</span>
-              <button title={t("agent.removeImage")} disabled={sending} onClick={() => dock.onRemoveRef(r.nodeId)}>
+              <button
+                title={t("agent.removeImage")}
+                disabled={sending}
+                onClick={() =>
+                  dock ? dock.onRemoveRef(r.nodeId) : projectChatProjectId && useAgentDock.getState().removeRef(projectChatProjectId, r.nodeId)
+                }
+              >
                 ×
               </button>
             </span>
           ))}
         </div>
+      )}
+      {boardRefs.length > 0 && (
+        <div className="agent-dock-refs">
+          {boardRefs.map((r) => (
+            <span key={r.itemId} className="agent-dock-ref">
+              {r.previewUrl ? <img src={r.previewUrl} alt="" /> : <span>{BOARD_REF_ICON[r.kind] ?? "📌"}</span>}
+              <span className="agent-dock-ref-label">{r.label}</span>
+              <button
+                title={t("agent.removeImage")}
+                disabled={sending}
+                onClick={() =>
+                  dock
+                    ? dock.onRemoveBoardRef(r.itemId)
+                    : projectChatProjectId && useAgentDock.getState().removeBoardRef(projectChatProjectId, r.itemId)
+                }
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {!dock && pickerOpen && projectChatProjectId && (
+        <AgentReferencePicker projectId={projectChatProjectId} onClose={() => setPickerOpen(false)} />
       )}
       {transferOpen && eligibleProviders.length > 0 && (
         <div className="agent-transfer-panel" style={{ padding: "8px 12px", borderTop: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8, background: "var(--bg-elevated, var(--bg))" }}>
@@ -3159,13 +3324,13 @@ export function ChatView({
             🎯
           </button>
         )}
-        {dock && (
+        {(dock || projectChatProjectId) && (
           <button
             className="agent-attach"
-            title={t("agentDock.otherProject")}
-            aria-label={t("agentDock.otherProject")}
+            title={t("agentDock.pickerTitle")}
+            aria-label={t("agentDock.pickerTitle")}
             disabled={isFrozen || sending}
-            onClick={dock.onPickOtherProject}
+            onClick={() => (dock ? dock.onPickOtherProject() : setPickerOpen(true))}
           >
             ↗
           </button>
@@ -3291,7 +3456,7 @@ export function ChatView({
               {t("agent.stop")}
             </button>
           )}
-          <button className="primary" onClick={send} disabled={(!draft.trim() && !attachments.length && !fileAttachments.length && !refs.length && !sceneView) || sending || isFrozen}>
+          <button className="primary" onClick={send} disabled={(!draft.trim() && !attachments.length && !fileAttachments.length && !refs.length && !boardRefs.length && !sceneView) || sending || isFrozen}>
             {running ? t("agent.queueAdd") : t("agent.send")}
           </button>
         </div>

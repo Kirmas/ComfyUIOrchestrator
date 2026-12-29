@@ -22,6 +22,43 @@ type Shape =
 
 const COLORS = ["#ff3b30", "#ffd60a", "#30d158", "#0a84ff", "#ffffff", "#000000"];
 const MAX_ZOOM = 12;
+const EXPORT_MAX_SIDE = 1568;
+
+export type MarkupResultMeta = {
+  /** Normalized [left, top, right, bottom] bounds (0..1) of all drawn shapes, or null when plain. */
+  markedRegion: [number, number, number, number] | null;
+};
+
+function markedRegionOf(shapes: Shape[], width: number, height: number): [number, number, number, number] | null {
+  if (!shapes.length || width <= 0 || height <= 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const include = (x0: number, y0: number, x1: number, y1: number) => {
+    if (x0 < minX) minX = x0;
+    if (y0 < minY) minY = y0;
+    if (x1 > maxX) maxX = x1;
+    if (y1 > maxY) maxY = y1;
+  };
+  for (const s of shapes) {
+    if (s.kind === "pen") {
+      const r = s.width / 2;
+      for (const p of s.points) include(p.x - r, p.y - r, p.x + r, p.y + r);
+    } else if (s.kind === "arrow") {
+      const r = s.width * 2;
+      include(Math.min(s.from.x, s.to.x) - r, Math.min(s.from.y, s.to.y) - r, Math.max(s.from.x, s.to.x) + r, Math.max(s.from.y, s.to.y) + r);
+    } else {
+      const hx = Math.max(s.size * 2, s.text.length * s.size * 0.35);
+      const hy = s.size * 0.7;
+      include(s.at.x - hx, s.at.y - hy, s.at.x + hx, s.at.y + hy);
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) return null;
+  const pad = 0.03;
+  const clamp = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000;
+  return [clamp(minX / width - pad), clamp(minY / height - pad), clamp(maxX / width + pad), clamp(maxY / height + pad)];
+}
 
 function paint(ctx: CanvasRenderingContext2D, shape: Shape) {
   ctx.strokeStyle = ctx.fillStyle = shape.color;
@@ -68,7 +105,7 @@ export function ImageMarkup({
   name?: string;
   /** The picture is worth sending even with nothing drawn on it (a fresh still). */
   allowPlain?: boolean;
-  onDone: (file: File) => void | Promise<void>;
+  onDone: (file: File, meta?: MarkupResultMeta) => void | Promise<void>;
   onClose: () => void;
 }) {
   const t = useT();
@@ -232,15 +269,23 @@ export function ImageMarkup({
     if (!image) return;
     setSaving(true);
     try {
+      const scale = Math.min(1, EXPORT_MAX_SIDE / Math.max(image.width, image.height));
       const out = document.createElement("canvas");
-      out.width = image.width;
-      out.height = image.height;
+      out.width = Math.max(1, Math.round(image.width * scale));
+      out.height = Math.max(1, Math.round(image.height * scale));
       const ctx = out.getContext("2d")!;
+      // Dark backdrop keeps transparent WebGL / PNG captures readable when saved as JPEG.
+      ctx.fillStyle = "#1a1d24";
+      ctx.fillRect(0, 0, out.width, out.height);
+      ctx.scale(scale, scale);
       ctx.drawImage(image, 0, 0);
       shapes.forEach((s) => paint(ctx, s));
-      const blob = await new Promise<Blob | null>((ok) => out.toBlob(ok, "image/png"));
+      const jpegBlob = await new Promise<Blob | null>((ok) => out.toBlob(ok, "image/jpeg", 0.88));
+      const blob = jpegBlob ?? (await new Promise<Blob | null>((ok) => out.toBlob(ok, "image/png")));
       if (!blob) throw new Error(t("markup.failed"));
-      await onDone(new File([blob], `${name.replace(/\.[^.]+$/, "")}-markup.png`, { type: "image/png" }));
+      const ext = blob.type === "image/png" ? "png" : "jpg";
+      const markedRegion = markedRegionOf(shapes, image.width, image.height);
+      await onDone(new File([blob], `${name.replace(/\.[^.]+$/, "")}-markup.${ext}`, { type: blob.type || "image/jpeg" }), { markedRegion });
       onClose();
     } catch (e) {
       window.alert(e instanceof Error ? e.message : String(e));

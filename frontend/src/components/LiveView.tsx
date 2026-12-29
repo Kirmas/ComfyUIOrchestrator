@@ -584,13 +584,19 @@ export function LiveView({
 /** What the PC says about a picture goes to the agent under this line; the
  * page folds it away (splitPictureNotes), the person needs only the picture. */
 const NOTE_MARK = "\n\n[From the person's PC] ";
+const PREVIEW_NOTE_PREFIX = "[Preview snapshot] ";
 
 export function withPictureNotes(text: string, notes: string[]): string {
-  return text + notes.map((n) => NOTE_MARK + n).join("");
+  return (
+    text +
+    notes
+      .map((n) => (n.startsWith(PREVIEW_NOTE_PREFIX) ? `\n\n${n}` : NOTE_MARK + n))
+      .join("")
+  );
 }
 
 export function splitPictureNotes(text: string): { text: string; notes: string[] } {
-  const [own, ...notes] = text.split(NOTE_MARK);
+  const [own, ...notes] = text.split(/\n\n(?:\[From the person's PC\] |\[Preview snapshot\] )/);
   return { text: own, notes };
 }
 
