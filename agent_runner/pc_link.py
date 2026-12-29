@@ -40,7 +40,11 @@ POLL_S = 20
 LOST_AFTER_S = 600
 # A PC that never picked the turn up is not worth ten minutes of waiting.
 PICKUP_S = 60
-MODES = {"claude": ["default", "acceptEdits", "auto"], "codex": ["desktop"]}
+MODES = {
+    "claude": ["default", "acceptEdits", "auto"],
+    "codex": ["desktop"],
+    "agy": ["default", "acceptEdits", "auto", "plan"],
+}
 
 PC_PROMPT = """You are working on the person's own Windows PC, in the folder {folder},
 started from ComfyUI Orchestrator's web page ("Agent" tab). They read you there,

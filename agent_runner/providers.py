@@ -215,6 +215,11 @@ class Provider:
     def context_window(self, model: str) -> int:
         return 200_000
 
+    def get_context_window(self, chat) -> int:
+        if chat.meta.get("context_model") == self.model_for(chat.meta) and chat.meta.get("context_window"):
+            return chat.meta["context_window"]
+        return self.context_window(self.model_for(chat.meta))
+
     def get_context_tokens(self, chat) -> int | None:
         return None
 
@@ -1046,6 +1051,11 @@ class CodexProvider(Provider):
             chat.meta["context_window"] = window
         return tokens
 
+    def get_context_window(self, chat) -> int:
+        if chat.meta.get("context_model") == self.model_for(chat.meta) and chat.meta.get("context_window"):
+            return chat.meta["context_window"]
+        return self.context_window(self.model_for(chat.meta))
+
     def get_context_tokens(self, chat) -> int | None:
         # Backfill pre-upgrade chats from only their own recent rollout tail.
         from uuid import UUID
@@ -1601,6 +1611,7 @@ class AgyProvider(Provider):
     efforts = ["low", "medium", "high", "xhigh", "max"]
     supports_fast = False
     supports_compact = True
+    ACP_MODES = {"default": "default", "acceptEdits": "accept-edits", "auto": "auto", "plan": "plan"}
     SETTINGS = Path.home() / ".gemini/antigravity-cli/settings.json"
     MCP_RULE = "mcp(orchestrator/*)"
     # One fixed folder for every project chat (they share the same MCP
@@ -1699,6 +1710,11 @@ class AgyProvider(Provider):
         if "gpt" in base:
             return 128_000
         return 1_048_576
+
+    def get_context_window(self, chat) -> int:
+        if chat.meta.get("context_model") == self.model_for(chat.meta) and chat.meta.get("context_window"):
+            return chat.meta["context_window"]
+        return self.context_window(self.model_for(chat.meta))
 
     def get_context_tokens(self, chat) -> int | None:
         session_id = chat.meta.get("session_id")
@@ -1979,7 +1995,264 @@ class AgyProvider(Provider):
                     return
         raise RuntimeError("Antigravity returned no usage limits; previous reading retained.")
 
+    async def begin(self, chat, proc, spec, text, images):
+        if not spec.remote:
+            await super().begin(chat, proc, spec, text, images)
+            return
+        chat.turn_state["remote"] = True
+        chat.turn_state["expects_result"] = True
+        prompt_blocks: list[dict] = []
+        if text or not images:
+            prompt_blocks.append({"type": "text", "text": text})
+        for path in images:
+            mime, encoded = inline_image(path)
+            prompt_blocks.append({"type": "image", "data": encoded, "mimeType": mime})
+        chat.turn_state["rpc_input"] = prompt_blocks
+        model = self.model_for(chat.meta)
+        orch_model = self.orchestrator_model(model) if self.orchestrator_for(chat.meta) else None
+        target_model = orch_model or re.sub(r"-(low|medium|high|xhigh|max)$", "", model)
+        effort = None if orch_model else self.effort_for(chat.meta)
+        acp_mode = self.ACP_MODES.get(chat.meta.get("permission_mode") or "default", "default")
+        cfg_steps: list[list[str]] = [["model", target_model]]
+        if effort:
+            cfg_steps.append(["thought_level", effort])
+        cfg_steps.append(["mode", acp_mode])
+        chat.turn_state["acp_config"] = cfg_steps
+        send_line(proc, {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {
+            "protocolVersion": 1, "clientCapabilities": {},
+            "clientInfo": {"name": "comfy_orchestrator", "version": "1"},
+        }})
+        await proc.stdin.drain()
+
+    async def answer_request(self, proc, req_id, request, answer):
+        if "acp_id" in request:
+            options = request.get("acp_options") or {}
+            if answer.get("behavior") != "allow":
+                choice = options.get("deny")
+            elif "updatedPermissions" in answer and "allow_session" in options:
+                choice = options["allow_session"]
+            else:
+                choice = options.get("allow") or options.get("allow_session")
+            if choice is None:
+                send_line(proc, {"jsonrpc": "2.0", "id": request["acp_id"], "result": {"outcome": {"outcome": "cancelled"}}})
+            else:
+                send_line(proc, {"jsonrpc": "2.0", "id": request["acp_id"], "result": {"outcome": {"outcome": "selected", "optionId": choice}}})
+            await proc.stdin.drain()
+            return
+        await super().answer_request(proc, req_id, request, answer)
+
+    async def switch_mode(self, proc, mode):
+        sid = getattr(proc, "_acp_session_id", None)
+        acp_mode = self.ACP_MODES.get(mode)
+        if not sid or not acp_mode or not proc.stdin or proc.stdin.is_closing():
+            return
+        import uuid
+
+        send_line(proc, {
+            "jsonrpc": "2.0", "id": f"mode-{uuid.uuid4().hex[:8]}",
+            "method": "session/set_config_option",
+            "params": {"sessionId": sid, "configId": "mode", "value": acp_mode},
+        })
+        await proc.stdin.drain()
+
+    async def _flush_acp_text(self, chat) -> None:
+        buf = chat.turn_state.pop("acp_text", "")
+        chat.turn_state.pop("acp_message_id", None)
+        if buf and buf.strip():
+            await chat.emit({"type": "text", "text": buf})
+
+    @staticmethod
+    def _acp_tool_output(update: dict) -> str:
+        raw = update.get("rawOutput")
+        if raw is not None:
+            return snippet(raw)
+        content = update.get("content")
+        if isinstance(content, list):
+            parts = []
+            for c in content:
+                if isinstance(c, dict):
+                    inner = c.get("content") if isinstance(c.get("content"), dict) else c
+                    if inner.get("type") == "text" and inner.get("text"):
+                        parts.append(str(inner["text"]))
+            if parts:
+                return snippet("\n".join(parts))
+        return str(update.get("status") or "done")
+
+    async def _send_next_acp_step(self, chat, proc) -> None:
+        state = chat.turn_state
+        sid = state.get("acp_session_id") or chat.meta.get("session_id")
+        cfg_steps = state.get("acp_config") or []
+        if cfg_steps:
+            config_id, value = cfg_steps.pop(0)
+            send_line(proc, {
+                "jsonrpc": "2.0", "id": f"cfg:{config_id}",
+                "method": "session/set_config_option",
+                "params": {"sessionId": sid, "configId": config_id, "value": value},
+            })
+        else:
+            blocks = state.pop("rpc_input", None) or []
+            send_line(proc, {
+                "jsonrpc": "2.0", "id": "prompt",
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": blocks},
+            })
+        await proc.stdin.drain()
+
+    async def _on_acp_event(self, chat, proc, e, ask) -> None:
+        state: dict = chat.turn_state
+        method, params = e.get("method"), e.get("params") or {}
+        if method and "id" in e:
+            if method == "session/request_permission":
+                await self._flush_acp_text(chat)
+                tc = params.get("toolCall") or {}
+                opts = params.get("options") or []
+                option_map: dict[str, str] = {}
+                for o in opts:
+                    if not isinstance(o, dict) or not o.get("optionId"):
+                        continue
+                    kind = o.get("kind") or ""
+                    if kind == "allow_once":
+                        option_map.setdefault("allow", o["optionId"])
+                    elif kind == "allow_always":
+                        option_map.setdefault("allow_session", o["optionId"])
+                    elif kind in ("reject_once", "reject_always"):
+                        option_map.setdefault("deny", o["optionId"])
+                if "allow" not in option_map and opts and isinstance(opts[0], dict):
+                    first_id = opts[0].get("optionId")
+                    if first_id and first_id not in option_map.values():
+                        option_map["allow"] = first_id
+                allowed = [d for d in ("allow", "allow_session", "deny") if d in option_map] or ["deny"]
+                raw_input = tc.get("rawInput") if tc.get("rawInput") is not None else (tc.get("args") or {})
+                args = tc.get("args") if isinstance(tc.get("args"), dict) else (raw_input if isinstance(raw_input, dict) else {})
+                desc = str(args.get("toolSummary") or args.get("description") or tc.get("title") or "")[:2000]
+                ask(f"acp:{e['id']}", {
+                    "tool_name": tc.get("name") or tc.get("kind") or "Tool",
+                    "description": desc,
+                    "input": raw_input,
+                    "allowed_decisions": allowed,
+                    "acp_id": e["id"],
+                    "acp_options": option_map,
+                })
+            else:
+                send_line(proc, {"jsonrpc": "2.0", "id": e["id"], "error": {"code": -32601, "message": f"Unsupported client request: {method}"}})
+                await proc.stdin.drain()
+                await chat.emit({"type": "error", "text": f"Antigravity requested unsupported interaction: {method}"})
+            return
+
+        if not method and "id" in e:
+            req_id = str(e["id"])
+            if req_id.startswith("mode-"):
+                return
+            if e.get("error"):
+                if req_id == "cfg:thought_level":
+                    await self._send_next_acp_step(chat, proc)
+                    return
+                await self._flush_acp_text(chat)
+                msg = (e["error"].get("message") if isinstance(e["error"], dict) else None) or snippet(e["error"])
+                self.record_quota_error(self.model_for(chat.meta), msg)
+                state["failed"] = True
+                await chat.emit({"type": "error", "text": msg})
+                if req_id == "prompt":
+                    state["result_received"] = True
+                    await chat.emit({
+                        "type": "result", "is_error": True, "subtype": "error",
+                        "context_tokens": chat.meta.get("context_tokens"),
+                        "context_window": self.get_context_window(chat),
+                    })
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+                return
+            result = e.get("result") or {}
+            if req_id == "init":
+                send_line(proc, {
+                    "jsonrpc": "2.0", "id": "session",
+                    "method": "session/resume" if chat.meta.get("session_started") else "session/new",
+                    "params": {},
+                })
+                await proc.stdin.drain()
+            elif req_id == "session":
+                sid = result.get("sessionId")
+                self.adopt_session(chat, sid)
+                if sid:
+                    state["acp_session_id"] = sid
+                    proc._acp_session_id = sid
+                if current_model := (result.get("models") or {}).get("currentModelId"):
+                    chat.meta["model"] = current_model
+                    if hasattr(chat, "save_meta"):
+                        chat.save_meta()
+                await self._send_next_acp_step(chat, proc)
+            elif req_id.startswith("cfg:"):
+                await self._send_next_acp_step(chat, proc)
+            elif req_id == "prompt":
+                await self._flush_acp_text(chat)
+                stop_reason = result.get("stopReason") or "end_turn"
+                state["result_received"] = True
+                failed = stop_reason not in ("end_turn", "max_tokens") and not getattr(chat, "stop_requested", False)
+                if failed:
+                    state["failed"] = True
+                    await chat.emit({"type": "error", "text": f"Antigravity turn ended with stop reason: {stop_reason}"})
+                await chat.emit({
+                    "type": "result", "is_error": failed, "subtype": stop_reason,
+                    "num_turns": 1, "usage": result.get("usage"),
+                    "context_tokens": chat.meta.get("context_tokens"),
+                    "context_window": self.get_context_window(chat),
+                })
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+            return
+
+        if method == "session/update":
+            upd = params.get("update") or {}
+            kind = upd.get("sessionUpdate")
+            if kind == "agent_message_chunk":
+                content = upd.get("content") or {}
+                if content.get("type") == "text" and content.get("text"):
+                    msg_id = upd.get("messageId")
+                    if msg_id and state.get("acp_message_id") and state["acp_message_id"] != msg_id:
+                        await self._flush_acp_text(chat)
+                    if msg_id:
+                        state["acp_message_id"] = msg_id
+                    state["acp_text"] = state.get("acp_text", "") + content["text"]
+            elif kind in ("tool_call", "tool_call_update"):
+                tool_id = upd.get("toolCallId")
+                if not tool_id:
+                    return
+                seen = state.setdefault("seen_tools", set())
+                if tool_id not in seen:
+                    seen.add(tool_id)
+                    await self._flush_acp_text(chat)
+                    raw_input = upd.get("rawInput") if upd.get("rawInput") is not None else (upd.get("args") or {})
+                    await chat.emit({
+                        "type": "tool_use", "id": tool_id,
+                        "name": upd.get("name") or upd.get("kind") or "Tool",
+                        "input": snippet(raw_input),
+                    })
+                status = upd.get("status")
+                done = state.setdefault("done_tools", set())
+                if status in ("completed", "failed", "error", "cancelled") and tool_id not in done:
+                    done.add(tool_id)
+                    await chat.emit({
+                        "type": "tool_result", "tool_use_id": tool_id,
+                        "is_error": status != "completed",
+                        "content": self._acp_tool_output(upd),
+                    })
+            elif kind == "usage_update":
+                used, size = upd.get("used"), upd.get("size")
+                changed = False
+                if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                    chat.meta["context_tokens"] = used
+                    changed = True
+                if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                    chat.meta["context_window"] = size
+                    chat.meta["context_model"] = self.model_for(chat.meta)
+                    changed = True
+                if changed and hasattr(chat, "save_meta"):
+                    chat.save_meta()
+
     async def on_event(self, chat, proc, e, ask):
+        if chat.turn_state.get("remote"):
+            await self._on_acp_event(chat, proc, e, ask)
+            return
         t = e.get("event")
         state: dict = chat.turn_state
         if t == "init":

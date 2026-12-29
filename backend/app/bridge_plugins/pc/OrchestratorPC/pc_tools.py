@@ -53,9 +53,9 @@ def screenshot(window: str = "") -> list:
         raise ValueError("Screenshots work only on Windows")
     import win_capture
 
-    # Claude already asks via its permission prompt. Codex delegates this
-    # decision to the page even when it reviews shell commands automatically.
-    if sys.argv[4:] == ["codex"]:
+    # Claude already asks via its permission prompt. Codex and Antigravity
+    # delegate this decision to the page even in auto mode.
+    if sys.argv[4:] in (["codex"], ["agy"]):
         call(CFG, "POST", f"{API}/screenshot-approval", {"window": window}, timeout=630)
     png = win_capture.capture(window or None, max_side=1600)
     INBOX.mkdir(parents=True, exist_ok=True)

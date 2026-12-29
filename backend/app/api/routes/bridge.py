@@ -173,7 +173,7 @@ def _pc_info(hello: dict) -> dict:
     projects = [{"name": str(p.get("name") or "")[:200], "folders": [str(f)[:500] for f in p.get("folders") or []][:50]}
                 for p in (pc.get("projects") or [])[:50] if isinstance(p, dict) and p.get("folders")]
     return {"folders": [str(f)[:500] for f in (pc.get("folders") or [])[:50]], "projects": projects,
-            "providers": [p for p in ("claude", "codex") if isinstance(providers, list) and p in providers],
+            "providers": [p for p in ("claude", "codex", "agy") if isinstance(providers, list) and p in providers],
             "autostart": pc.get("autostart") if isinstance(pc.get("autostart"), bool) else None,
             "inbox": str(pc.get("inbox") or "")[:500], "tasks": str(pc.get("tasks") or "")[:500],
             "problem": str(pc.get("problem") or "")[:300]}
@@ -629,15 +629,15 @@ async def agent_desktop(request: Request, device_id: str = Depends(_pc_device)):
     if client is None:
         raise HTTPException(503, "not connected yet")
     body = await request.json()
-    codex = body.get("provider") == "codex"
-    if not codex:
+    provider = body.get("provider") or "claude"
+    if provider == "claude":
         client.pc["desktop_hidden"] = int(body.get("hidden") or 0)
     if "projects" in body:  # may have changed in Claude Desktop since the hello
         now = _pc_info({"pc": body})
         client.pc.update(folders=now["folders"], projects=now["projects"])
     pc = {"device_id": device_id, "name": client.name, "inbox": client.pc["inbox"]}
-    # A runner awaiting restart must not mistake Codex threads for Claude sessions.
-    endpoint = "codex-desktop" if codex else "desktop"
+    # A runner awaiting restart must not mistake Codex/Antigravity threads for Claude sessions.
+    endpoint = {"codex": "codex-desktop", "agy": "agy-desktop"}.get(provider, "desktop")
     return await _call("POST", f"/pc/{device_id}/{endpoint}", json={"chats": body["chats"], "pc": pc, **_self_check()})
 
 

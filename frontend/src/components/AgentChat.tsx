@@ -419,15 +419,16 @@ export function AgentChat({ projectId }: { projectId: string | null }) {
 
   // The companion can update before the runner. Refresh its capabilities
   // after the person restarts the runner with the page still open.
-  const waitingForPcCodex = pcs.some((pc) => pc.providers?.includes("codex")) &&
-    !providers.some((p) => p.id === "codex" && p.pc_modes?.length);
+  const waitingForPcProvider = pcs.some((pc) =>
+    (pc.providers ?? []).some((id) => !providers.some((p) => p.id === id && p.pc_modes?.length)),
+  );
   useEffect(() => {
-    if (!waitingForPcCodex) return;
+    if (!waitingForPcProvider) return;
     const id = setInterval(() => {
       agentChatsApi.providers().then((data) => setProviders(data.providers ?? [])).catch(() => {});
     }, LIST_POLL_MS);
     return () => clearInterval(id);
-  }, [waitingForPcCodex]);
+  }, [waitingForPcProvider]);
 
   const reload = () =>
     agentChatsApi
@@ -724,6 +725,12 @@ function PcSection({
               <div>{t(!pcProviders(providers, c).some((p) => p.id === "codex")
                 ? "agent.pcCodexRestart" : c.features.includes("codex_chats")
                   ? "agent.pcCodexShared" : "agent.pcCodexShare")}</div>
+            )}
+            {c.features.includes("agy") && !c.providers?.includes("agy") && <div>{t("agent.pcAgySetup")}</div>}
+            {c.providers?.includes("agy") && (
+              <div>{t(!pcProviders(providers, c).some((p) => p.id === "agy")
+                ? "agent.pcAgyRestart" : c.features.includes("agy_chats")
+                  ? "agent.pcAgyShared" : "agent.pcAgyShare")}</div>
             )}
             {!!c.desktop_hidden && <div>{t("agent.pcHiddenChats", { count: c.desktop_hidden })}</div>}
           </div>

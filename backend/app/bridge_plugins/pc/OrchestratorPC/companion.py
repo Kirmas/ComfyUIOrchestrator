@@ -1,5 +1,5 @@
-"""Orchestrator PC: runs Claude Code and Codex on this computer for the orchestrator's
-Agent tab. Standard library only.
+"""Orchestrator PC: runs Claude Code, Codex and Antigravity on this computer for
+the orchestrator's Agent tab. Standard library only.
 
 The program dials out to the orchestrator and opens no port. The server sends
 descriptions of what to run, never commands: this program builds the command
@@ -30,6 +30,8 @@ from urllib.request import urlopen
 
 # Python's embeddable build does not put the script's own folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agy_desktop  # noqa: E402
+import agy_pc  # noqa: E402
 import codex_desktop  # noqa: E402
 import codex_pc  # noqa: E402
 import desktop_chats  # noqa: E402
@@ -39,7 +41,7 @@ import windows_pc  # noqa: E402
 from common import HERE, Config, ServerError, call  # noqa: E402
 from wsclient import WSClient, WSClosed  # noqa: E402
 
-VERSION = "1.6.0"
+VERSION = "1.8.0"
 WINDOWS = os.name == "nt"
 MODES = ("default", "acceptEdits", "auto")  # auto: Claude's own safety check decides, and may still ask
 RELEASES = "https://downloads.claude.ai/claude-code-releases"
@@ -108,12 +110,15 @@ def logged_in(cfg: Config) -> bool:
 
 class Turn:
     def __init__(self, cfg: Config, spec: dict, desktop: desktop_chats.DesktopChats | None = None,
-                 codex_chats: codex_desktop.CodexChats | None = None):
+                 codex_chats: codex_desktop.CodexChats | None = None,
+                 agy_chats: agy_desktop.AgyChats | None = None):
         self.cfg, self.spec = cfg, spec
         self.provider = spec.get("provider", "claude")
         self.desktop = desktop if self.provider == "claude" else None
         self.codex_chats = codex_chats
+        self.agy_chats = agy_chats if self.provider == "agy" else None
         self.codex: codex_pc.Session | None = None
+        self.agy: agy_pc.Session | None = None
         self.path = f"{AGENT}/runs/{spec['run_id']}"
         self.out: queue.Queue = queue.Queue()
         self.proc: subprocess.Popen | None = None
@@ -139,6 +144,8 @@ class Turn:
             modes = MODES
         elif self.provider == "codex" and cfg.values.get("use_codex", WINDOWS):
             modes = codex_pc.MODES
+        elif self.provider == "agy" and cfg.values.get("use_agy", WINDOWS):
+            modes = agy_pc.MODES
         else:
             raise ValueError("This agent is not enabled on this PC (start.cmd --setup).")
         if spec["permission_mode"] not in modes:
@@ -167,6 +174,13 @@ class Turn:
                 self.codex_chats.before_turn(spec)
             self.codex = codex_pc.Session(cfg, spec, others)
             command, env = self.codex.launch()
+        elif self.provider == "agy":
+            if spec.get("in_desktop"):
+                if not self.agy_chats:
+                    raise ValueError("Sharing Antigravity chats is off on the PC. Run setup-agy.cmd.")
+                self.agy_chats.before_turn(spec)
+            self.agy = agy_pc.Session(cfg, spec, others)
+            command, env = self.agy.launch()
         else:
             command, env = self._command(inbox, others), claude_env(cfg)
             if others:  # their CLAUDE.md counts too
@@ -288,6 +302,13 @@ class Turn:
                 self.out.put(("stderr", "The PC refused an invalid Codex request.\n"))
                 self.kill()
                 return
+        elif self.agy:
+            try:
+                data = self.agy.prepare(data)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                self.out.put(("stderr", "The PC refused an invalid Antigravity request.\n"))
+                self.kill()
+                return
         else:
             for line in data.splitlines():
                 request = json.loads(line).get("request") or {}
@@ -312,6 +333,8 @@ class Turn:
             decoded = line.decode("utf-8", "replace")
             if self.codex and name == "stdout" and not self.codex.thread_id:
                 self.codex.observe(decoded)
+            elif self.agy and name == "stdout" and not self.agy.session_id:
+                self.agy.observe(decoded)
             self.out.put((name, decoded))
 
     def _finish(self, readers: list[threading.Thread]) -> None:
@@ -344,6 +367,8 @@ class Turn:
 
     def last_words(self, code: int) -> dict:
         """With how far the transcript got: the page saw this turn already."""
+        if self.agy and self.agy_chats and self.agy.session_id and not self.spec.get("task"):
+            return {"exit": code, "tail": self.agy_chats.tail(self.agy.session_id, self.spec["folder"])}
         try:
             return {"exit": code, "tail": desktop_chats.tail(self.spec["session_id"]) if self.desktop else "", "held": self.held}
         except OSError:
@@ -376,6 +401,7 @@ class Companion:
         self.desktop = (desktop_chats.DesktopChats(cfg, log)
                         if cfg.values.get("use_claude", True) and cfg.values.get("share_claude") else None)
         self.codex_chats = codex_desktop.CodexChats(cfg) if cfg.values.get("share_codex") else None
+        self.agy_chats = agy_desktop.AgyChats(cfg) if cfg.values.get("share_agy") else None
         self.sharing = False
 
     def share_chats(self, provider: str, desktop) -> None:
@@ -396,9 +422,11 @@ class Companion:
     def hello(self) -> dict:
         cfg = self.cfg
         desktop_chats.follow(cfg)
-        features = ["agent", "codex"]
+        features = ["agent", "codex", "agy"]
         if self.codex_chats:
             features.append("codex_chats")
+        if self.agy_chats:
+            features.append("agy_chats")
         if WINDOWS:
             features += ["view", "pc_control"]
         startup = None
@@ -440,7 +468,7 @@ class Companion:
             for spec in specs:
                 if spec["run_id"] in self.turns:
                     continue
-                turn = Turn(self.cfg, spec, self.desktop, self.codex_chats)
+                turn = Turn(self.cfg, spec, self.desktop, self.codex_chats, self.agy_chats)
                 self.turns[spec["run_id"]] = turn
                 if spec["started"]:
                     # Ours, from before this program was restarted: Claude went with it.
@@ -498,7 +526,7 @@ class Companion:
         delay, told = 2, False
         if not self.sharing:
             self.sharing = True
-            for provider, desktop in (("claude", self.desktop), ("codex", self.codex_chats)):
+            for provider, desktop in (("claude", self.desktop), ("codex", self.codex_chats), ("agy", self.agy_chats)):
                 if desktop:
                     threading.Thread(target=self.share_chats, args=(provider, desktop), daemon=True).start()
         while True:
@@ -517,6 +545,10 @@ class Companion:
                     self.providers.append("codex")
                 elif self.cfg.values.get("use_codex"):
                     log("Codex CLI is not ready. Run setup-codex.cmd to install or sign in.")
+                if agy_pc.ready(self.cfg):
+                    self.providers.append("agy")
+                elif self.cfg.values.get("use_agy"):
+                    log("Antigravity CLI is not ready. Run setup-agy.cmd to download or sign in.")
                 ws.send_text(json.dumps(self.hello()))
                 threading.Thread(target=self._ping, args=(ws,), daemon=True).start()
                 self._listen(ws)
@@ -649,9 +681,13 @@ def ask_projects(cfg: Config) -> None:
             print(f"  {p['name']}: " + "; ".join(p["folders"]))
     found = [p for p in desktop_chats.projects() if not all(cfg.allowed(f) for f in p["folders"])]
     if cfg.values.get("use_codex", WINDOWS) and cfg.values.get("share_codex"):
-        other = {Path(p["folders"][0]).resolve() for p in found}
+        other = {os.path.normcase(str(Path(p["folders"][0]).resolve())) for p in found}
         found += [p for p in codex_desktop.projects(cfg) if not cfg.allowed(p["folders"][0])
-                  and Path(p["folders"][0]).resolve() not in other]
+                  and os.path.normcase(str(Path(p["folders"][0]).resolve())) not in other]
+    if cfg.values.get("use_agy", WINDOWS) and cfg.values.get("share_agy"):
+        other = {os.path.normcase(str(Path(p["folders"][0]).resolve())) for p in found}
+        found += [p for p in agy_desktop.projects(cfg) if not cfg.allowed(p["folders"][0])
+                  and os.path.normcase(str(Path(p["folders"][0]).resolve())) not in other]
     if found:
         print("\nDesktop projects" + (" that are not open to the page yet:" if mine else ":"))
         for n, p in enumerate(found, 1):
@@ -695,11 +731,13 @@ def ask_claude(cfg: Config) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Claude and Codex on this PC, driven from the Orchestrator page")
+    p = argparse.ArgumentParser(description="Claude, Codex and Antigravity on this PC, driven from the Orchestrator page")
     p.add_argument("--version", action="version", version=VERSION)
     p.add_argument("--setup", action="store_true", help="change the address, the projects or enabled agents")
     p.add_argument("--setup-codex", action="store_true", help="enable Codex CLI and sign in on this PC")
     p.add_argument("--codex", help="use this Codex CLI")
+    p.add_argument("--setup-agy", action="store_true", help="enable Antigravity CLI and sign in on this PC")
+    p.add_argument("--agy", help="use this Antigravity CLI")
     p.add_argument("--data", type=Path, default=HERE / "data")
     p.add_argument("--server")
     p.add_argument("--folder", action="append", help="a folder of the project (instead of being asked), the main one first")
@@ -719,16 +757,25 @@ def main() -> None:
         sys.exit("The address is needed.")
     if a.claude:
         cfg.save(claude=shutil.which(a.claude) or a.claude, use_claude=True)
-    if a.codex or a.setup_codex:
-        cfg.save(use_codex=True, use_claude=cfg.values.get("use_claude", not fresh))
-        if a.codex:
-            cfg.save(codex=shutil.which(a.codex) or a.codex)
+    if a.codex or a.setup_codex or a.agy or a.setup_agy:
+        changes: dict = {"use_claude": cfg.values.get("use_claude", not fresh)}
+        if a.codex or a.setup_codex:
+            changes["use_codex"] = True
+            if a.codex:
+                changes["codex"] = shutil.which(a.codex) or a.codex
+        if a.agy or a.setup_agy:
+            changes["use_agy"] = True
+            if a.agy:
+                changes["agy"] = shutil.which(a.agy) or a.agy
+        cfg.save(**changes)
     elif sys.stdin.isatty() and (a.setup or fresh):
-        choice = ask("Agents: 1 = Claude, 2 = Codex, 3 = both. Enter keeps the current choice (initially Claude): ")
+        choice = ask("Agents (space-separated): 1 = Claude, 2 = Codex, 3 = Antigravity, all. Enter keeps current (initially Claude): ").lower()
         if fresh and not choice:
             choice = "1"
-        if choice in ("1", "2", "3"):
-            cfg.save(use_claude=choice != "2", use_codex=choice != "1")
+        if choice == "all":
+            cfg.save(use_claude=True, use_codex=True, use_agy=True)
+        elif picked := {w for w in choice.replace(",", " ").split() if w in ("1", "2", "3")}:
+            cfg.save(use_claude="1" in picked, use_codex="2" in picked, use_agy="3" in picked)
     use_claude = cfg.values.get("use_claude", True)
     if cfg.values.get("use_codex") and sys.stdin.isatty() and (a.setup or a.setup_codex or fresh):
         codex_pc.setup(cfg, ask)
@@ -736,17 +783,23 @@ def main() -> None:
             print("Codex uses your local profile, including its MCP servers, permissions and login.")
             share = ask("Also show existing Codex conversations in the allowed folders on the page? [Y/n]: ")
             cfg.save(share_codex=share.lower() not in ("n", "no", "н", "ні"))
+    if cfg.values.get("use_agy") and sys.stdin.isatty() and (a.setup or a.setup_agy or fresh):
+        agy_pc.setup(cfg, ask, log)
+        if agy_pc.ready(cfg):
+            print("Antigravity uses your local Google sign-in and ~/.gemini/config/ MCP servers.")
+            share = ask("Also show existing Antigravity Desktop conversations in the allowed folders on the page? [Y/n]: ")
+            cfg.save(share_agy=share.lower() not in ("n", "no", "н", "ні"))
     if use_claude:
         install_claude(cfg)
     if a.folder:
         folders = [str(Path(f).resolve()) for f in a.folder]
         cfg.save(projects=[{"name": Path(folders[0]).name, "folders": folders}])
     folders_to_project(cfg)
-    if a.setup or not cfg.projects or (a.setup_codex and cfg.values.get("share_codex")):
+    if a.setup or not cfg.projects or (a.setup_codex and cfg.values.get("share_codex")) or (a.setup_agy and cfg.values.get("share_agy")):
         ask_projects(cfg)
     if use_claude and sys.stdin.isatty() and (a.setup or "share_claude" not in cfg.values):
         ask_claude(cfg)
-    if use_claude and sys.stdin.isatty() and not a.setup_codex and (a.setup or fresh or not cfg.values.get("key")) and not logged_in(cfg):
+    if use_claude and sys.stdin.isatty() and not a.setup_codex and not a.setup_agy and (a.setup or fresh or not cfg.values.get("key")) and not logged_in(cfg):
         log("Log in to Claude (a browser window opens)...")
         subprocess.run([str(claude_path(cfg)), "auth", "login"], env=claude_env(cfg))
 

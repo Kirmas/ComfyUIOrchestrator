@@ -734,6 +734,7 @@ class PcProfile(Profile):
                 "model": provider.model_for(m),
                 "effort": provider.effort_for(m),
                 "fast": provider.fast_for(m),
+                "orchestrator_model": provider.orchestrator_model(provider.model_for(m)) if provider.orchestrator_for(m) else None,
                 "permission_mode": self.mode_for(chat, provider),
                 "session_id": m["session_id"],
                 "resume": bool(m.get("session_started")),
@@ -1019,7 +1020,7 @@ async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc
     proc = None
 
     def ask(req_id: str, request: dict, *, shown: bool = False) -> None:
-        if isinstance(proc, pc_link.RemoteProc) and provider.id == "codex":
+        if isinstance(proc, pc_link.RemoteProc) and provider.id in ("codex", "agy"):
             # The async question points back to the live turn. Restore that
             # reference on restart rather than serializing a circular object.
             chat.turn_state.setdefault("pc_questions", {})[req_id] = {k: v for k, v in request.items() if k != "codex_state"}
@@ -1031,6 +1032,8 @@ async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc
         if resumed:
             chat.proc = proc = resumed
             chat.stop_requested = resumed.stop_sent
+            if acp_sid := resumed.turn_state.get("acp_session_id"):
+                proc._acp_session_id = acp_sid
             cards = chat.open_cards()
             for req_id, request in resumed.open_asks:
                 ask(req_id, request, shown=req_id in cards)
@@ -3048,6 +3051,10 @@ async def pc_codex_list(request: Request):
     return await pc_desktop_list(request, "codex")
 
 
+async def pc_agy_list(request: Request):
+    return await pc_desktop_list(request, "agy")
+
+
 async def pc_desktop_list(request: Request, provider_id: str = "claude"):
     """A desktop client's open chats on that PC -> the same chats here. Answers how
     far each is known here, and which chats made here Desktop may lack."""
@@ -3087,7 +3094,7 @@ async def pc_desktop_list(request: Request, provider_id: str = "claude"):
             seen[m["session_id"]] = m.get("desktop_seen")
     for chat in mine:
         m = chat.meta
-        if provider_id == "claude" and m.get("desktop_id") and m["desktop_id"] not in listed and not m.get("done") and m.get("status") not in BUSY:
+        if provider_id in ("claude", "agy") and m.get("desktop_id") and m["desktop_id"] not in listed and not m.get("done") and m.get("status") not in BUSY:
             m.update(done=True, done_at=now(), desktop_archived=True)
             chat.save_meta()
     ours = [c.meta["session_id"] for c in mine if c.meta.get("session_started") and not c.meta.get("desktop_id") and not c.meta.get("done")
@@ -3104,7 +3111,7 @@ async def pc_desktop_entries(request: Request):
     if not chat:
         return JSONResponse({"detail": "Not found"}, status_code=404)
     have = chat.meta.get("desktop_seen") or ""
-    if provider_id == "codex":  # a native turn id, not a timestamp
+    if provider_id in ("codex", "agy"):  # opaque native turn id / message count, not a timestamp
         if have != (body.get("after") or ""):
             return JSONResponse({"detail": "History already changed"}, status_code=409)
         fresh = pc_desktop.to_events(body["entries"])
@@ -3127,7 +3134,8 @@ def pc_task_settings(body: dict, asker: Chat) -> dict:
     inherited = provider.effort_for(asker.meta)
     effort = body.get("effort") or (inherited if inherited in provider.efforts_for(model) else None)
     return {"provider": provider.id, "model": model, "effort": effort,
-            "fast_mode": provider.fast_for(asker.meta) and provider.fast_allowed(model)}
+            "fast_mode": provider.fast_for(asker.meta) and provider.fast_allowed(model),
+            "orchestrator_mode": provider.orchestrator_for(asker.meta)}
 
 
 async def create_pc_task(request: Request):
@@ -3163,7 +3171,8 @@ async def create_pc_task(request: Request):
             return JSONResponse({"detail": "That task is still being worked on; send it a message instead"}, status_code=409)
         if provider_of(chat) is not provider:
             return JSONResponse({"detail": "A task keeps its original provider"}, status_code=403)
-        chat.meta.update(requested_model=model, effort=effort, fast_mode=settings["fast_mode"])
+        chat.meta.update(requested_model=model, effort=effort, fast_mode=settings["fast_mode"],
+                         orchestrator_mode=settings["orchestrator_mode"])
         chat.meta["pc_task"].update(source)
     else:
         name = str(body.get("name") or root.name)[:80]
@@ -3282,6 +3291,7 @@ routes = [
     Route("/pc/{device_id}/runs/{run_id}/output", pc_output, methods=["POST"]),
     Route("/pc/{device_id}/desktop", pc_desktop_list, methods=["POST"]),
     Route("/pc/{device_id}/codex-desktop", pc_codex_list, methods=["POST"]),
+    Route("/pc/{device_id}/agy-desktop", pc_agy_list, methods=["POST"]),
     Route("/pc/{device_id}/desktop/{session_id}", pc_desktop_entries, methods=["POST"]),
     Route("/pc/{device_id}/chats/{chat_id}", pc_chat, methods=["GET"]),
     Route("/pc/{device_id}/chats/{chat_id}/files/{fid}/{name}", pc_file, methods=["GET"]),

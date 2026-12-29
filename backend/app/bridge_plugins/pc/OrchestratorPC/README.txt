@@ -1,8 +1,8 @@
-Orchestrator PC runs Claude Code and Codex on this computer from the Agent tab.
+Orchestrator PC runs Claude Code, Codex and Antigravity on this computer from the Agent tab.
 
 1. Unpack the folder somewhere permanent such as D:\OrchestratorPC.
 2. Run start.cmd. It downloads a private Python runtime on first use.
-3. Enter the Orchestrator address and choose Claude, Codex or both.
+3. Enter the Orchestrator address and choose Claude, Codex, Antigravity (any combination).
 4. Follow the sign-in prompts on this PC and select the projects the page may use.
    Check the folders before accepting. A project includes its subfolders.
 5. Approve pairing on the Orchestrator Settings page. Check the same code appears
@@ -20,6 +20,20 @@ message text for allowed folders. Both clients resume the same local Codex
 thread. Use one window at a time and reopen the chat to refresh it. This needs
 a recent Codex CLI and a common local profile. Projects in WSL and the cloud
 are separate. New chats made here are stored by Codex in its own history.
+
+To add Antigravity to an existing installation, wait for work to finish, close
+this window and run setup-agy.cmd. If Antigravity CLI (agy) is already installed
+on this PC, it is used directly without downloading a portable copy. Otherwise a
+standalone agy.exe is downloaded into data\bin\ (verified by SHA-512; nothing is
+added to PATH). Antigravity runs over `agy acp --stdio` and shares your local
+Google sign-in and %USERPROFILE%\.gemini\config\ customizations (including MCP
+servers) with Antigravity App.
+
+When you enable sharing in setup-agy.cmd, the page can list non-archived
+Antigravity Desktop chats and copy recent message text for allowed folders
+(using read-only SQLite + ACP `session/load`). Both clients resume the same
+session via `--app-data-dir antigravity`. Use one window at a time; code tasks
+stay separate in `antigravity-cli`.
 
 Claude is downloaded into this folder. You can use your own Claude and its
 memory, CLAUDE.md, skills, connectors, permissions, Desktop projects and chats,
