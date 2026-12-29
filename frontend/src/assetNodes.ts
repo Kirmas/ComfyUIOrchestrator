@@ -44,22 +44,73 @@ import type { Asset, Dashboard, NodeItem } from "./types";
 const dashboardCache = new Map<string, Promise<Dashboard | null>>();
 const assetCache = new Map<string, Promise<Asset | null>>();
 
+const MAX_CONCURRENT_DASHBOARDS = 3;
+const activeDashControllers = new Set<AbortController>();
+const dashQueue: Array<{ start: () => void; cancel: () => void }> = [];
+
+function pumpDashboardQueue(): void {
+  while (activeDashControllers.size < MAX_CONCURRENT_DASHBOARDS && dashQueue.length > 0) {
+    dashQueue.shift()!.start();
+  }
+}
+
 /** Exported for NodeCell.tsx's own "is this cell the dashboard's chosen
  * result" check -- same cache, so the two don't each hold a separate stale
- * copy of the same dashboard. */
+ * copy of the same dashboard. Bounded to MAX_CONCURRENT_DASHBOARDS in flight
+ * so a grid with dozens of subgraph cards can't exhaust HTTP/1.1 connections. */
 export function getDashboardFaceCached(id: string): Promise<Dashboard | null> {
   let entry = dashboardCache.get(id);
   if (!entry) {
-    entry = dashboardsApi.get(id).catch(() => null);
+    entry = new Promise<Dashboard | null>((resolve) => {
+      const task = {
+        start: () => {
+          const controller = new AbortController();
+          activeDashControllers.add(controller);
+          dashboardsApi
+            .get(id, controller.signal)
+            .then((d) => resolve(d))
+            .catch(() => {
+              dashboardCache.delete(id);
+              resolve(null);
+            })
+            .finally(() => {
+              activeDashControllers.delete(controller);
+              pumpDashboardQueue();
+            });
+        },
+        cancel: () => {
+          dashboardCache.delete(id);
+          resolve(null);
+        },
+      };
+      dashQueue.push(task);
+      pumpDashboardQueue();
+    });
     dashboardCache.set(id, entry);
   }
   return entry;
 }
 
+export function setDashboardFaceCached(dashboard: Dashboard): void {
+  dashboardCache.set(dashboard.id, Promise.resolve(dashboard));
+}
+
+export function resetDashboardFetchQueue(): void {
+  while (dashQueue.length > 0) {
+    dashQueue.shift()!.cancel();
+  }
+  for (const controller of Array.from(activeDashControllers)) {
+    controller.abort();
+  }
+}
+
 function getAssetCached(id: string): Promise<Asset | null> {
   let entry = assetCache.get(id);
   if (!entry) {
-    entry = assetsApi.get(id).catch(() => null);
+    entry = assetsApi.get(id).catch(() => {
+      assetCache.delete(id);
+      return null;
+    });
     assetCache.set(id, entry);
   }
   return entry;

@@ -158,13 +158,13 @@ export const projectsApi = {
   // sub-dashboard's own scope instead. Row order, spans and blocked cells only
   // mean anything within a single scope, so tracks and layout must always be
   // fetched for the same one.
-  tracks: (id: string, dashboardId?: string | null) =>
-    api.get<Track[]>(`/api/projects/${id}/tracks${dashboardId ? `?dashboard_id=${dashboardId}` : ""}`),
+  tracks: (id: string, dashboardId?: string | null, signal?: AbortSignal) =>
+    api.get<Track[]>(`/api/projects/${id}/tracks${dashboardId ? `?dashboard_id=${dashboardId}` : ""}`, signal),
   // Backend-computed derived layout: workflow row-spans + blocked cells. The
   // client renders from this instead of recomputing the span formula.
-  layout: (id: string, dashboardId?: string | null) =>
-    api.get<GridLayout>(`/api/projects/${id}/layout${dashboardId ? `?dashboard_id=${dashboardId}` : ""}`),
-  annotations: (id: string) => api.get<Annotation[]>(`/api/projects/${id}/annotations`),
+  layout: (id: string, dashboardId?: string | null, signal?: AbortSignal) =>
+    api.get<GridLayout>(`/api/projects/${id}/layout${dashboardId ? `?dashboard_id=${dashboardId}` : ""}`, signal),
+  annotations: (id: string, signal?: AbortSignal) => api.get<Annotation[]>(`/api/projects/${id}/annotations`, signal),
   setAssetOnlyView: (id: string, value: boolean) => api.patch<Project>(`/api/projects/${id}`, { asset_only_view: value }),
   remove: (id: string) => api.delete(`/api/projects/${id}`),
 };
@@ -179,7 +179,7 @@ export const projectCategoriesApi = {
 };
 
 export const dashboardsApi = {
-  get: (id: string) => api.get<Dashboard>(`/api/dashboards/${id}`),
+  get: (id: string, signal?: AbortSignal) => api.get<Dashboard>(`/api/dashboards/${id}`, signal),
   // Turns an existing empty asset cell into a smart pointer on a brand-new
   // dashboard, in one call -- a dashboard never exists without the pointer
   // that keeps it reachable.
@@ -238,7 +238,7 @@ export const tracksApi = {
   // column parity if the destination started on the other kind.
   moveToDashboard: (trackIds: string[], dashboardId: string | null) =>
     api.post<Track[]>("/api/tracks/move-to-dashboard", { track_ids: trackIds, dashboard_id: dashboardId }),
-  nodes: (id: string) => api.get<NodeItem[]>(`/api/tracks/${id}/nodes`),
+  nodes: (id: string, signal?: AbortSignal) => api.get<NodeItem[]>(`/api/tracks/${id}/nodes`, signal),
   remove: (id: string) => api.delete(`/api/tracks/${id}`),
 };
 
@@ -286,7 +286,7 @@ export const nodesApi = {
     api.post<NodeItem>(`/api/nodes/${id}/pick-candidate`, { kept_asset_id: keptAssetId }),
   pickAllCandidates: (id: string) => api.post<void>(`/api/nodes/${id}/pick-all-candidates`, {}),
   remove: (id: string) => api.delete(`/api/nodes/${id}`),
-  outputs: (id: string) => api.get<Asset[]>(`/api/nodes/${id}/outputs`),
+  outputs: (id: string, signal?: AbortSignal) => api.get<Asset[]>(`/api/nodes/${id}/outputs`, signal),
   jobs: (id: string) => api.get<Job[]>(`/api/nodes/${id}/jobs`),
   generate: (id: string) => api.post<NodeItem>(`/api/nodes/${id}/generate`),
   // Every variant still in flight; finished ones are kept.

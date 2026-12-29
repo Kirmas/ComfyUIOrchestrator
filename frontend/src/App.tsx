@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AgentChat } from "./components/AgentChat";
 import { AgentDock } from "./components/AgentDock";
 import { OPEN_AGENT_EVENT } from "./agentNav";
@@ -47,6 +47,8 @@ export default function App() {
   const t = useT();
   const [projectId, setProjectId] = useState<string | null>(() => localStorage.getItem(LAST_PROJECT_KEY));
   const [view, setView] = useState<View>(storedView);
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [globalDocId, setGlobalDocId] = useState<string | null>(() => localStorage.getItem(LAST_GLOBAL_DOC_KEY));
   const [globalDoc, setGlobalDoc] = useState<DesignDocSummary | null>(null);
   // Following a doc-to-doc link: where it asked to land (chapter + the
@@ -105,6 +107,7 @@ export default function App() {
   useEffect(() => {
     const open = async (ev: Event) => {
       const { kind, id } = (ev as CustomEvent<{ kind: PlaceKind; id: string }>).detail;
+      useProjectStore.getState().cancelPendingLoads();
       try {
         let loc: { project_id: string; dashboard_id: string | null; name: string };
         if (kind === "node") {
@@ -121,9 +124,11 @@ export default function App() {
           loc.project_id,
           loc.dashboard_id ? [{ dashboardId: null, name: "" }, { dashboardId: loc.dashboard_id, name: loc.name }] : [{ dashboardId: null, name: "" }],
         );
-        // ... one already showing this project has to be moved by hand.
+        // ... one already mounted and showing this project has to be moved by hand.
         const st = useProjectStore.getState();
-        if (st.projectId === loc.project_id && st.dashboardId !== loc.dashboard_id) await st.openScope(loc.dashboard_id, loc.name);
+        if (viewRef.current === "grid" && st.projectId === loc.project_id && st.dashboardId !== loc.dashboard_id) {
+          await st.openScope(loc.dashboard_id, loc.name);
+        }
         selectProject(loc.project_id);
         goTo("grid");
         if (kind === "node") useNodeFocus.getState().request(id);

@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { ComfyTrouble } from "./ComfyLog";
 import { createPortal } from "react-dom";
-import { api, assetDownloadUrl, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
+import { api, assetDownloadUrl, isAbortError, resolveAssetPreviewUrl, resolveAssetUrl } from "../api/client";
 import { agentChatsApi, assetsApi, dashboardsApi, nodesApi, nodeTemplatesApi } from "../api/endpoints";
 import { detectCropGroups, resolveCropImageField } from "../cropUtils";
 import { isFileDrag, UPLOAD_ACCEPT } from "../dragUtils";
 import { detectLayerMaskGroups, detectMaskGroups, resolveMaskImageField } from "../maskUtils";
 import { evaluateMathExpression } from "../mathExpr";
 import { assetClipboard, subgraphClipboard, useClipboardSlot } from "../clipboard";
-import { assetFace, getDashboardFaceCached, invalidateDashboardFace } from "../assetNodes";
+import { assetFace, getDashboardFaceCached, invalidateDashboardFace, setDashboardFaceCached } from "../assetNodes";
+import { isMeshCaptureBusy } from "../meshStills";
 import { resolveSlotAsset } from "../slotResolution";
 import { useProjectStore } from "../state/projectStore";
 import { defaultInputsForSchema, groupTemplatesByCategory, slotFields } from "../templateUtils";
@@ -2842,13 +2843,18 @@ function shuffledSlice<T>(pool: T[], size: number): T[] {
  * houses than fit the collage still cycles through all of them over time
  * rather than freezing on whichever 4 happened to load first. No rotation
  * (and no timer) once the whole pool already fits in one frame. */
-function useRandomSample<T>(pool: T[], size: number, intervalMs: number): T[] {
+function useRandomSample<T>(pool: T[], size: number, intervalMs: number, shouldRotate?: () => boolean): T[] {
   const [sample, setSample] = useState<T[]>(() => shuffledSlice(pool, size));
+  const shouldRotateRef = useRef(shouldRotate);
+  shouldRotateRef.current = shouldRotate;
 
   useEffect(() => {
     setSample(shuffledSlice(pool, size));
     if (pool.length <= size) return;
-    const id = window.setInterval(() => setSample(shuffledSlice(pool, size)), intervalMs);
+    const id = window.setInterval(() => {
+      if (shouldRotateRef.current && !shouldRotateRef.current()) return;
+      setSample(shuffledSlice(pool, size));
+    }, intervalMs);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pool, size, intervalMs]);
@@ -2948,6 +2954,8 @@ function SubgraphNodeView({ node, registerRef, compareActive, onCellClicked, onS
   const t = useT();
   const removeNode = useProjectStore((s) => s.removeNode);
   const enterDashboard = useProjectStore((s) => s.enterDashboard);
+  const navigatingTo = useProjectStore((s) => s.navigatingTo);
+  const opening = Boolean(node.subgraph_dashboard_id && navigatingTo === node.subgraph_dashboard_id);
   // The dashboard itself, for the name/counts/ownership row below only -- the
   // picture comes from the kind's own face resolution, not from this payload.
   const [info, setInfo] = useState<Dashboard | null>(null);
@@ -2958,14 +2966,18 @@ function SubgraphNodeView({ node, registerRef, compareActive, onCellClicked, onS
   // reads as dead: you press it and nothing anywhere visibly changes.
   const [pointerCopied, setPointerCopied] = useState(false);
   const face = useAssetFace(node);
-  const collageSample = useRandomSample(info?.preview_assets ?? EMPTY_PREVIEW_POOL, 4, 2000);
+  const collageSample = useRandomSample(
+    info?.preview_assets ?? EMPTY_PREVIEW_POOL,
+    4,
+    2000,
+    () => !info?.preview_assets?.some((a) => a.kind === "mesh") || !isMeshCaptureBusy(),
+  );
 
   useEffect(() => {
     if (!node.subgraph_dashboard_id) return;
     let cancelled = false;
-    dashboardsApi
-      .get(node.subgraph_dashboard_id)
-      .then((d) => !cancelled && setInfo(d))
+    getDashboardFaceCached(node.subgraph_dashboard_id)
+      .then((d) => !cancelled && d && setInfo(d))
       .catch(() => undefined);
     return () => {
       cancelled = true;
@@ -2973,14 +2985,19 @@ function SubgraphNodeView({ node, registerRef, compareActive, onCellClicked, onS
   }, [node.subgraph_dashboard_id]);
 
   const open = () => {
-    if (node.subgraph_dashboard_id) void enterDashboard(node.subgraph_dashboard_id, info?.name || t("subgraph.untitled"));
+    if (!node.subgraph_dashboard_id) return;
+    void enterDashboard(node.subgraph_dashboard_id, info?.name || t("subgraph.untitled")).catch((err) => {
+      if (!isAbortError(err)) console.error("Failed to open subgraph:", err);
+    });
   };
 
   const takeOwnership = async () => {
     if (!node.subgraph_dashboard_id || busy) return;
     setBusy(true);
     try {
-      setInfo(await dashboardsApi.transferOwnership(node.subgraph_dashboard_id, node.id));
+      const updated = await dashboardsApi.transferOwnership(node.subgraph_dashboard_id, node.id);
+      setDashboardFaceCached(updated);
+      setInfo(updated);
     } catch (err) {
       alert(err instanceof Error ? err.message : t("subgraph.takeOwnershipFailed"));
     } finally {
@@ -2992,7 +3009,9 @@ function SubgraphNodeView({ node, registerRef, compareActive, onCellClicked, onS
     if (!node.subgraph_dashboard_id) return;
     const name = prompt(t("subgraph.renamePrompt"), info?.name ?? "");
     if (name === null) return;
-    setInfo(await dashboardsApi.rename(node.subgraph_dashboard_id, name));
+    const updated = await dashboardsApi.rename(node.subgraph_dashboard_id, name);
+    setDashboardFaceCached(updated);
+    setInfo(updated);
   };
 
   const deleteCell = async () => {
@@ -3062,8 +3081,8 @@ function SubgraphNodeView({ node, registerRef, compareActive, onCellClicked, onS
       )}
 
       <div className="node-actions">
-        <button className="primary" onClick={open} title={t("subgraph.openTitle")}>
-          {t("subgraph.open")}
+        <button className="primary" onClick={open} disabled={opening} title={t("subgraph.openTitle")}>
+          {opening ? "…" : t("subgraph.open")}
         </button>
         {/* Only meaningful on an extra pointer: the owner is what guarantees the
             subgraph stays reachable, so moving that role here is how you make

@@ -78,31 +78,124 @@ export async function dropStill(assetId: string): Promise<void> {
   });
 }
 
-/** Keeps a freshly captured still and returns the URL to show it with. */
-export async function saveStill(assetId: string, dataUrl: string): Promise<string> {
-  const blob = await (await fetch(dataUrl)).blob();
+/** Keeps a freshly captured still Blob and returns the URL to show it with. */
+export async function saveStillBlob(assetId: string, blob: Blob): Promise<string> {
   await writeBlob(assetId, blob);
   const url = URL.createObjectURL(blob);
   urlByAsset.set(assetId, Promise.resolve(url));
   return url;
 }
 
-// Captures are serialized. Each one mounts a live WebGL viewer, and a page full
-// of mesh cells mounting them all at once is what a browser's context limit
-// (and a 4-core box) doesn't survive. A cell waits its turn and renders alone.
-let rendering = false;
-const waiting: (() => void)[] = [];
-
-export function acquireRenderSlot(): Promise<void> {
-  if (!rendering) {
-    rendering = true;
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => waiting.push(resolve));
+/** Keeps a freshly captured still and returns the URL to show it with. */
+export async function saveStill(assetId: string, dataUrl: string): Promise<string> {
+  const blob = await (await fetch(dataUrl)).blob();
+  return saveStillBlob(assetId, blob);
 }
 
-export function releaseRenderSlot(): void {
-  const next = waiting.shift();
-  if (next) next();
-  else rendering = false;
+// Keep at most 2 parallel Web Worker captures on desktop (1 on mobile) so at
+// least 4 of the browser's 6 HTTP/1.1 connections stay free for navigation,
+// images, and SSE at all times.
+export const WORKER_CONCURRENCY =
+  typeof navigator !== "undefined" &&
+  (navigator.hardwareConcurrency ?? 4) >= 6 &&
+  !/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
+    ? 2
+    : 1;
+
+// Captures are bounded and abortable. Each fallback capture mounts a live WebGL
+// viewer (maxConcurrent=1), while OffscreenCanvas Web Workers may run up to
+// WORKER_CONCURRENCY at once. Navigation can suspend/abort active downloads
+// immediately to free HTTP/1.1 connection slots.
+export interface RenderSlotTicket {
+  ready: Promise<AbortSignal>;
+  release: () => void;
+}
+
+interface SlotEntry {
+  maxConcurrent: number;
+  controller: AbortController;
+  released: boolean;
+  resolve: (signal: AbortSignal) => void;
+}
+
+const active = new Set<SlotEntry>();
+const waiting: SlotEntry[] = [];
+let suspendDepth = 0;
+
+function activeLimit(): number {
+  let limit = Infinity;
+  for (const entry of active) {
+    if (entry.maxConcurrent < limit) limit = entry.maxConcurrent;
+  }
+  return limit;
+}
+
+function pump(): void {
+  if (suspendDepth > 0) return;
+  let i = 0;
+  while (i < waiting.length) {
+    const entry = waiting[i];
+    if (entry.released) {
+      waiting.splice(i, 1);
+      continue;
+    }
+    const allowed = Math.min(activeLimit(), entry.maxConcurrent);
+    if (active.size < allowed) {
+      waiting.splice(i, 1);
+      active.add(entry);
+      entry.resolve(entry.controller.signal);
+      continue;
+    }
+    i += 1;
+  }
+}
+
+export function acquireRenderSlot(maxConcurrent = 1): RenderSlotTicket {
+  let resolve!: (signal: AbortSignal) => void;
+  const ready = new Promise<AbortSignal>((res) => {
+    resolve = res;
+  });
+  const entry: SlotEntry = {
+    maxConcurrent: Math.max(1, maxConcurrent),
+    controller: new AbortController(),
+    released: false,
+    resolve,
+  };
+  waiting.push(entry);
+  pump();
+
+  const release = () => {
+    if (entry.released) return;
+    entry.released = true;
+    entry.controller.abort();
+    if (active.delete(entry)) {
+      pump();
+    } else {
+      const idx = waiting.indexOf(entry);
+      if (idx !== -1) waiting.splice(idx, 1);
+      entry.resolve(entry.controller.signal);
+    }
+  };
+
+  return { ready, release };
+}
+
+export function isMeshCaptureBusy(): boolean {
+  return active.size > 0 || waiting.length > 0;
+}
+
+export function suspendMeshCaptures(): () => void {
+  suspendDepth += 1;
+  for (const entry of active) entry.controller.abort();
+  let resumed = false;
+  return () => {
+    if (resumed) return;
+    resumed = true;
+    suspendDepth = Math.max(0, suspendDepth - 1);
+    pump();
+  };
+}
+
+export function abortActiveMeshCaptures(): void {
+  for (const entry of active) entry.controller.abort();
 }

@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ElementType, MutableRefObject, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import type { BufferAttribute, LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
+import type { LineBasicMaterial, Material, Mesh, MeshNormalMaterial, Object3D } from "three";
 import { CopyLinkButton } from "./CopyLinkButton";
 import { ImageMarkup } from "./ImageMarkup";
 import { MeshUvLayout } from "./MeshUvLayout";
 import { captureModelViewer, captureSplitComparison, describeCompareCapture, describeMeshCapture, withMarkedRegion } from "../previewCapture";
 import { attachPreviewCaptureToAgent, getActiveProjectId } from "../state/agentDock";
 import { assetsApi } from "../api/endpoints";
-import { assetDownloadUrl, resolveAssetUrl } from "../api/client";
+import { assetDownloadUrl, isAbortError, resolveAssetUrl } from "../api/client";
 import { useT } from "../i18n";
 import type { TFunc } from "../i18n";
 import { orbitAttr, saveFront, useFront } from "../meshFronts";
-import { acquireRenderSlot, dropStill, loadStill, releaseRenderSlot, saveStill } from "../meshStills";
+import { HAIR_DEFAULT_PCT, applyHairRange, fixLoadedModel } from "../meshModelFixes";
+import { WORKER_CONCURRENCY, acquireRenderSlot, dropStill, loadStill, saveStill, saveStillBlob } from "../meshStills";
+import { WorkerUnsupportedError, canUseWorkerThumb, renderMeshThumbInWorker } from "../meshThumbClient";
 import type { Asset, MeshViewInfo } from "../types";
 import { cx } from "../utils";
 
@@ -61,9 +63,10 @@ export type ModelViewerElement = HTMLElement & {
 export const ModelViewer = "model-viewer" as unknown as ElementType;
 
 /** True once @google/model-viewer has registered its element. */
-export function useModelViewerReady(): boolean {
+export function useModelViewerReady(enabled = true): boolean {
   const [ready, setReady] = useState(false);
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     import("@google/model-viewer")
       .then(({ ModelViewerElement }) => {
@@ -74,7 +77,7 @@ export function useModelViewerReady(): boolean {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [enabled]);
   return ready;
 }
 
@@ -160,7 +163,6 @@ export function MeshThumb({
   onCompare?: () => void;
 }) {
   const t = useT();
-  const ready = useModelViewerReady();
   const viewUrl = meshViewUrl(asset);
   const stats = meshStats(asset, t);
   const front = useFront(asset);
@@ -168,13 +170,23 @@ export function MeshThumb({
   // undefined while the stored still is being looked up, null when there is
   // none (so one must be rendered), otherwise the still's object URL.
   const [still, setStill] = useState<string | null | undefined>(undefined);
-  const [rendering, setRendering] = useState(false);
+  const [workerFallback, setWorkerFallback] = useState(() => !canUseWorkerThumb());
+  const [capturing, setCapturing] = useState(false);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [failed, setFailed] = useState(false);
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  const thumbRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<ModelViewerElement | null>(null);
+  // Only download @google/model-viewer + three.js if Web Worker OffscreenCanvas
+  // thumbnailing is unavailable or fails as unsupported.
+  const ready = useModelViewerReady(workerFallback);
 
   useEffect(() => {
     let alive = true;
     setStill(undefined);
+    setWorkerFallback(!canUseWorkerThumb());
+    setFailed(false);
     loadStill(key).then((found) => {
       if (alive) setStill(found);
     });
@@ -183,31 +195,144 @@ export function MeshThumb({
     };
   }, [key]);
 
-  // Wait for this cell's turn to render. Released by the cleanup below, which
-  // runs once the still exists (or rendering failed), or on unmount.
   useEffect(() => {
-    if (still !== null || !ready || failed) return;
+    if (still !== null || typeof IntersectionObserver === "undefined") return;
+    const el = thumbRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setVisible(entries.some((e) => e.isIntersecting));
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [still]);
+
+  // Primary client-side multithreaded path: fetch, parse (GLTFLoader + meshopt),
+  // and render on an OffscreenCanvas inside a Web Worker pool so the UI stays
+  // responsive. Aborts immediately on scroll-away or navigation; if a blob
+  // finished right before unmount, still save it to IndexedDB for next time.
+  useEffect(() => {
+    if (still !== null || failed || !visible || workerFallback) return;
     let alive = true;
-    let held = false;
-    acquireRenderSlot().then(() => {
+    let retryTimer: number | null = null;
+    const ticket = acquireRenderSlot(WORKER_CONCURRENCY);
+
+    const scheduleRetry = () => {
+      if (!alive || retryTimer !== null) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (alive) setRetryTick((n) => n + 1);
+      }, 300);
+    };
+
+    ticket.ready.then(async (slotSignal) => {
       if (!alive) {
-        releaseRenderSlot();
+        ticket.release();
         return;
       }
-      held = true;
-      setRendering(true);
+      if (slotSignal.aborted) {
+        ticket.release();
+        scheduleRetry();
+        return;
+      }
+      setCapturing(true);
+      try {
+        const blob = await renderMeshThumbInWorker(viewUrl, front, slotSignal);
+        if (!alive) {
+          void saveStillBlob(key, blob);
+          return;
+        }
+        const captured = await saveStillBlob(key, blob);
+        if (alive) setStill(captured);
+      } catch (err) {
+        if (!alive) return;
+        if (isAbortError(err) || slotSignal.aborted) {
+          scheduleRetry();
+        } else if (err instanceof WorkerUnsupportedError) {
+          setWorkerFallback(true);
+        } else {
+          setFailed(true);
+        }
+      } finally {
+        ticket.release();
+        if (alive) setCapturing(false);
+      }
     });
+
     return () => {
       alive = false;
-      if (held) releaseRenderSlot();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ticket.release();
+      setCapturing(false);
     };
-  }, [still, ready, failed]);
+  }, [still, failed, visible, workerFallback, viewUrl, front, key, retryTick]);
+
+  // Fallback path when OffscreenCanvas Web Workers are unavailable: wait for
+  // the single-flight slot, then download via abortable fetch into a Blob URL
+  // for <model-viewer>.
+  useEffect(() => {
+    if (still !== null || !ready || failed || !visible || !workerFallback) return;
+    let alive = true;
+    let createdBlobUrl: string | null = null;
+    let retryTimer: number | null = null;
+    const ticket = acquireRenderSlot(1);
+
+    const scheduleRetry = () => {
+      if (!alive || retryTimer !== null) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (alive) setRetryTick((n) => n + 1);
+      }, 300);
+    };
+
+    ticket.ready.then(async (slotSignal) => {
+      if (!alive) {
+        ticket.release();
+        return;
+      }
+      if (slotSignal.aborted) {
+        ticket.release();
+        scheduleRetry();
+        return;
+      }
+      try {
+        const res = await fetch(viewUrl, { signal: slotSignal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (!alive || slotSignal.aborted) {
+          ticket.release();
+          scheduleRetry();
+          return;
+        }
+        createdBlobUrl = URL.createObjectURL(blob);
+        setBlobUrl(createdBlobUrl);
+      } catch (err) {
+        if (!alive) return;
+        ticket.release();
+        if (isAbortError(err) || slotSignal.aborted) {
+          scheduleRetry();
+        } else {
+          setFailed(true);
+        }
+      }
+    });
+
+    return () => {
+      alive = false;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ticket.release();
+      setBlobUrl(null);
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+    };
+  }, [still, ready, failed, visible, workerFallback, viewUrl, retryTick]);
 
   // The capture itself: once the model has loaded in this cell's viewer, its
   // current frame (the front, the viewer's own starting orbit) becomes the still.
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!rendering || !viewer) return;
+    if (!blobUrl || !viewer) return;
     let alive = true;
     const onLoad = async () => {
       try {
@@ -230,12 +355,12 @@ export function MeshThumb({
       } catch {
         if (alive) setFailed(true);
       } finally {
-        if (alive) setRendering(false);
+        if (alive) setBlobUrl(null);
       }
     };
     const onError = () => {
       if (!alive) return;
-      setRendering(false);
+      setBlobUrl(null);
       setFailed(true);
     };
     viewer.addEventListener("load", onLoad);
@@ -245,16 +370,16 @@ export function MeshThumb({
       viewer.removeEventListener("load", onLoad);
       viewer.removeEventListener("error", onError);
     };
-  }, [rendering, key]);
+  }, [blobUrl, key]);
 
   return (
-    <div className="output-thumb mesh-thumb" onDoubleClick={onOpen} title={t("mesh.doubleClickOpen")}>
+    <div ref={thumbRef} className="output-thumb mesh-thumb" onDoubleClick={onOpen} title={t("mesh.doubleClickOpen")}>
       {still ? (
         <img src={still} alt="3D" draggable={false} />
-      ) : rendering ? (
+      ) : blobUrl ? (
         <ModelViewer
           ref={viewerRef}
-          src={viewUrl}
+          src={blobUrl}
           camera-orbit={orbitAttr(front)}
           interaction-prompt="none"
           disable-zoom
@@ -305,7 +430,7 @@ export function MeshThumb({
         <button
           type="button"
           className="zoom-button refresh-button"
-          disabled={rendering}
+          disabled={capturing || Boolean(blobUrl)}
           onClick={async (e) => {
             e.stopPropagation();
             await dropStill(key);
@@ -353,126 +478,6 @@ function queueViewerRender(viewer: ModelViewerElement): void {
   else viewer.jumpCameraToGoal();
 }
 
-type SkinWeightAttr = {
-  itemSize: number;
-  count: number;
-  array: ArrayLike<number>;
-  isInterleavedBufferAttribute?: boolean;
-  getX(i: number): number;
-  getY(i: number): number;
-  getZ(i: number): number;
-  getW(i: number): number;
-  clone(): SkinWeightAttr;
-  constructor: new (array: Float32Array, itemSize: number, normalized: boolean) => unknown;
-};
-
-/** Re-normalizes quantized integer skin weights (e.g. glTF UNSIGNED_BYTE
- * WEIGHTS_0) into a Float32 BufferAttribute. Three.js GLTFLoader normalizes
- * into the original Uint8Array, leaving vertices with sum 254/255 or 256/255,
- * which tears vertices vertically when the mesh is far from the origin. */
-function fixSkinWeights(model: Object3D): boolean {
-  let changed = false;
-  model.traverse((node) => {
-    if (!(node as { isSkinnedMesh?: boolean }).isSkinnedMesh) return;
-    const geometry = (node as Mesh).geometry;
-    const attr = geometry?.attributes?.skinWeight as unknown as SkinWeightAttr | undefined;
-    if (!attr || attr.itemSize !== 4 || attr.array instanceof Float32Array) return;
-
-    const out = new Float32Array(attr.count * 4);
-    for (let i = 0; i < attr.count; i++) {
-      const x = attr.getX(i);
-      const y = attr.getY(i);
-      const z = attr.getZ(i);
-      const w = attr.getW(i);
-      const sum = Math.abs(x) + Math.abs(y) + Math.abs(z) + Math.abs(w);
-      const base = i * 4;
-      if (sum > 0) {
-        out[base] = x / sum;
-        out[base + 1] = y / sum;
-        out[base + 2] = z / sum;
-        out[base + 3] = w / sum;
-      } else {
-        out[base] = 1;
-      }
-    }
-
-    const posAttr = geometry.attributes.position as unknown as SkinWeightAttr | undefined;
-    const AttrCtor =
-      posAttr && !posAttr.isInterleavedBufferAttribute && posAttr.array instanceof Float32Array
-        ? posAttr.constructor
-        : !attr.isInterleavedBufferAttribute
-          ? attr.constructor
-          : attr.clone().constructor;
-    geometry.setAttribute("skinWeight", new AttrCtor(out, 4, false) as unknown as BufferAttribute);
-    changed = true;
-  });
-  return changed;
-}
-
-/** Detects failed translucent Modulate/blend exports (e.g. Unreal MetaHuman's
- * MI_Face_EyeShell): KHR_materials_unlit + alphaMode BLEND, yet 100% opaque
- * pure black with no textures or vertex colors. Real opaque black materials
- * (PBR or unlit) and semi-transparent/textured/vertex-colored ones are spared. */
-function isBrokenBlackUnlitBlend(mat: Material | undefined, mesh: Mesh): boolean {
-  if (!mat) return false;
-  const m = mat as Material & {
-    isMeshBasicMaterial?: boolean;
-    map?: unknown;
-    alphaMap?: unknown;
-    envMap?: unknown;
-    color?: { r: number; g: number; b: number };
-  };
-  if (m.isMeshBasicMaterial !== true) return false;
-  if (m.transparent !== true) return false;
-  if (m.opacity < 1) return false;
-  if (m.map || m.alphaMap || m.envMap || m.vertexColors || mesh.geometry?.attributes?.color) return false;
-  return Boolean(m.color && m.color.r === 0 && m.color.g === 0 && m.color.b === 0);
-}
-
-/** Hides meshes whose materials are all failed opaque-black BLEND+unlit overlays. */
-function hideBrokenUnlitOverlays(model: Object3D): boolean {
-  let changed = false;
-  model.traverse((node) => {
-    const mesh = node as Mesh;
-    if (!mesh.isMesh || !mesh.visible) return;
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    if (mats.length > 0 && mats.every((m) => isBrokenBlackUnlitBlend(m, mesh))) {
-      mesh.visible = false;
-      changed = true;
-    }
-  });
-  return changed;
-}
-
-/** Strips heavy GPU morphAttributes (avoiding huge WebGL2 TEXTURE_2D_ARRAY
- * allocations that exceed mobile MAX_ARRAY_TEXTURE_LAYERS and make heads
- * render invisible on phones). Source GLB files keep all morphs intact. */
-function stripHeavyMorphTargets(model: Object3D, hasAnimations: boolean): boolean {
-  let changed = false;
-  model.traverse((node) => {
-    const mesh = node as Mesh;
-    if (!mesh.isMesh || !mesh.geometry) return;
-    const morphAttrs = mesh.geometry.morphAttributes;
-    const morphCount = morphAttrs?.position?.length ?? morphAttrs?.normal?.length ?? 0;
-    if (morphCount === 0) return;
-    // Keep small GPU morph sets when animated clips exist.
-    if (hasAnimations && morphCount <= 64) return;
-    mesh.geometry.morphAttributes = {};
-    mesh.morphTargetInfluences = undefined;
-    mesh.morphTargetDictionary = undefined;
-    changed = true;
-  });
-  return changed;
-}
-
-/** Applies runtime viewer workarounds for loaded glTF models. */
-function fixLoadedModel(model: Object3D, opts?: { hasAnimations?: boolean }): boolean {
-  const fixedWeights = fixSkinWeights(model);
-  const hidOverlays = hideBrokenUnlitOverlays(model);
-  const strippedMorphs = stripHeavyMorphTargets(model, Boolean(opts?.hasAnimations));
-  return fixedWeights || hidOverlays || strippedMorphs;
-}
-
 /** Upgrades integer skinWeight attributes, hides broken unlit overlays, and strips heavy GPU morphs on a loaded <model-viewer> scene. */
 export function fixViewerModel(viewer: ModelViewerElement): boolean {
   const model = threeSceneOf(viewer);
@@ -496,22 +501,6 @@ function applyShading(model: Object3D, normal: MeshNormalMaterial, wireframe: bo
     const authored = mesh.userData.authoredMaterial as Material | Material[];
     mesh.material = normals ? normal : authored;
     for (const m of ([authored].flat() as (Material & { wireframe?: boolean })[])) m.wireframe = wireframe;
-  });
-}
-
-/** Share of a groom's strands drawn until the person moves the slider. */
-const HAIR_DEFAULT_PCT = 5;
-
-/** Draws only the first `pct`% of every groom's strands. The file orders them so any
- * prefix is an even sample of the head (core/blender_abc_to_glb.py), and each
- * groom's line primitive says so in its glTF extras: the draw range is all it takes. */
-function applyHairRange(model: Object3D, pct: number) {
-  model.traverse((obj) => {
-    const { strands, strand_points: per, total_strands: total } = (obj.userData ?? {}) as Record<string, number>;
-    const geometry = (obj as { geometry?: { setDrawRange(start: number, count: number): void } }).geometry;
-    if (!strands || !per || !total || !geometry) return;
-    const k = Math.min(strands, Math.max(1, Math.round((total * pct) / 100)));
-    geometry.setDrawRange(0, k * (per - 1) * 2);
   });
 }
 

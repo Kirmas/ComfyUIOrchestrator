@@ -49,6 +49,10 @@ export function resolveAssetPreviewUrl(asset: { url: string | null; preview_url?
   return resolveAssetUrl(asset.preview_url ?? asset.url);
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException || err instanceof Error) && err.name === "AbortError";
+}
+
 class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -116,7 +120,7 @@ function postWithProgress<T>(path: string, body: unknown, onProgress: (fraction:
 
 export const api = {
   postProgress: postWithProgress,
-  get: <T>(path: string) => request<T>(path),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>(path, signal ? { signal } : undefined),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: "POST", body: body !== undefined ? JSON.stringify(body) : undefined }),
   postForm: <T>(path: string, form: FormData) => request<T>(path, { method: "POST", body: form }),

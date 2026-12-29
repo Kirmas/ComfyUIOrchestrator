@@ -1,9 +1,10 @@
 import { useNodeFocus } from "../nodeNav";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { isAbortError } from "../api/client";
 import { annotationsApi, assetsApi, backendsApi, capabilitiesApi, dashboardsApi, nodeTemplatesApi, nodesApi, projectsApi, tracksApi } from "../api/endpoints";
 import { useProjectWs } from "../api/useProjectWs";
 import { assetClipboard, subgraphClipboard, useClipboardSlot } from "../clipboard";
-import { assetFace, assetNodeKind } from "../assetNodes";
+import { assetFace, assetNodeKind, getDashboardFaceCached } from "../assetNodes";
 import { useProjectStore } from "../state/projectStore";
 import { attachNodeToAgent, useAgentDock } from "../state/agentDock";
 import type { Asset, Backend, Capability, NodeItem, NodeKind, NodeTemplate, Project, Track } from "../types";
@@ -280,6 +281,13 @@ export function Grid({ projectId }: { projectId: string }) {
     useNodeFocus.getState().clear();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodeFocus, nodesById, tracks]);
+
+  useEffect(
+    () => () => {
+      useProjectStore.getState().cancelPendingLoads();
+    },
+    [],
+  );
 
   useEffect(() => {
     // Mounting fresh (initial load, F5, or switching projects) should land
@@ -1307,12 +1315,13 @@ export function Grid({ projectId }: { projectId: string }) {
   }, [navStack, nodesById, dashboardNames, moveSelection, t]);
 
   useEffect(() => {
+    if (moveSelection.size === 0) return;
     const ids = Object.values(nodesById)
       .map((n) => n.subgraph_dashboard_id)
       .filter((id): id is string => !!id && !(id in dashboardNames));
     if (!ids.length) return;
     let cancelled = false;
-    Promise.all(ids.map((id) => dashboardsApi.get(id).catch(() => null))).then((list) => {
+    Promise.all(ids.map((id) => getDashboardFaceCached(id).catch(() => null))).then((list) => {
       if (cancelled) return;
       const named: Record<string, string> = {};
       for (const d of list) if (d) named[d.id] = d.name;
@@ -1321,7 +1330,7 @@ export function Grid({ projectId }: { projectId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [nodesById, dashboardNames]);
+  }, [nodesById, dashboardNames, moveSelection.size]);
 
   const moveSelectedTracks = async (destination: string | null) => {
     const ids = sortedTracks.filter((tr) => moveSelection.has(tr.id)).map((tr) => tr.id);
@@ -1539,7 +1548,11 @@ export function Grid({ projectId }: { projectId: string }) {
               {i > 0 && <span className="crumb-sep">›</span>}
               <button
                 type="button"
-                onClick={() => void leaveDashboard(i)}
+                onClick={() =>
+                  void leaveDashboard(i).catch((err) => {
+                    if (!isAbortError(err)) console.error("Failed to leave subgraph:", err);
+                  })
+                }
                 disabled={i === navStack.length - 1}
                 title={t("subgraph.openTitle")}
               >

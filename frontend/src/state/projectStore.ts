@@ -1,6 +1,8 @@
 import { create } from "zustand";
+import { isAbortError } from "../api/client";
 import { nodesApi, projectsApi, tracksApi } from "../api/endpoints";
-import { invalidateDashboardFace } from "../assetNodes";
+import { invalidateDashboardFace, resetDashboardFetchQueue } from "../assetNodes";
+import { abortActiveMeshCaptures, suspendMeshCaptures } from "../meshStills";
 import type { Annotation, Asset, NodeItem, ProgressEvent, Track } from "../types";
 
 // The API returns tracks already in list order (backend walks the linked
@@ -17,6 +19,32 @@ function withRowIndex(tracks: Track[]): Track[] {
 // pings this; it debounces so a burst of local updates (e.g. onSelectCandidate
 // adding several nodes) coalesces into one refetch. The frontend no longer
 // computes span itself -- it just asks the backend after each change.
+const MAX_CONCURRENT_OUTPUTS = 3;
+let loadSeq = 0;
+let activeLoadController: AbortController | null = null;
+let activeOutputsController: AbortController | null = null;
+
+function abortGridFetches() {
+  if (activeLoadController) {
+    activeLoadController.abort();
+    activeLoadController = null;
+  }
+  if (activeOutputsController) {
+    activeOutputsController.abort();
+    activeOutputsController = null;
+  }
+  if (layoutTimer) {
+    clearTimeout(layoutTimer);
+    layoutTimer = null;
+  }
+  if (gridRefreshTimer) {
+    clearTimeout(gridRefreshTimer);
+    gridRefreshTimer = null;
+  }
+  resetDashboardFetchQueue();
+  abortActiveMeshCaptures();
+}
+
 let layoutTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleLayoutRefresh() {
   if (layoutTimer) clearTimeout(layoutTimer);
@@ -30,8 +58,8 @@ let gridRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleGridRefresh() {
   if (gridRefreshTimer) clearTimeout(gridRefreshTimer);
   gridRefreshTimer = setTimeout(() => {
-    const { projectId, dashboardId, loadProject } = useProjectStore.getState();
-    if (!projectId) return;
+    const { projectId, dashboardId, navigatingTo, loadProject } = useProjectStore.getState();
+    if (!projectId || navigatingTo !== null) return;
     loadProject(projectId, dashboardId)
       .then(() => useProjectStore.setState((s) => ({ gridVersion: s.gridVersion + 1 })))
       .catch(() => undefined);
@@ -96,7 +124,10 @@ interface ProjectState {
   // Bumped whenever a server-sent grid_changed reload finishes so local view
   // metadata (container name / asset_only_view toggle) re-fetches too.
   gridVersion: number;
+  // Target dashboard id (or "__root__" for main grid) while switching scopes.
+  navigatingTo: string | null;
 
+  cancelPendingLoads: () => void;
   loadProject: (projectId: string, dashboardId?: string | null) => Promise<void>;
   // Entry point for mounting a project fresh (initial load, F5, or picking a
   // project from the switcher): restores whichever scope that project's
@@ -134,59 +165,80 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   blockedCells: new Set(),
   annotations: [],
   gridVersion: 0,
+  navigatingTo: null,
+
+  cancelPendingLoads: () => {
+    loadSeq += 1;
+    abortGridFetches();
+    set({ navigatingTo: null });
+  },
 
   loadProject: async (projectId: string, dashboardId: string | null = null) => {
-    const tracks = withRowIndex(await projectsApi.tracks(projectId, dashboardId));
+    const seq = ++loadSeq;
+    abortGridFetches();
+    const resumeMeshes = suspendMeshCaptures();
+    const controller = new AbortController();
+    activeLoadController = controller;
 
-    // One parallel batch, not a waterfall: the per-track node fetches don't
-    // depend on each other (nodesById is keyed by node id, so arrival order is
-    // irrelevant) and layout/annotations don't depend on them either. Awaiting
-    // them one at a time meant ~20 sequential round-trips on every single node
-    // add/move/delete -- the wait was all latency, since each call itself takes
-    // under 15 ms.
-    const [nodesPerTrack, layout, annotations] = await Promise.all([
-      Promise.all(tracks.map((track) => tracksApi.nodes(track.id))),
-      projectsApi.layout(projectId, dashboardId).catch(() => ({ spans: {}, blocked_cells: [] as [number, number][] })),
-      projectsApi.annotations(projectId).catch(() => [] as Annotation[]),
-    ]);
+    try {
+      const tracks = withRowIndex(await projectsApi.tracks(projectId, dashboardId, controller.signal));
+      if (seq !== loadSeq || controller.signal.aborted) return;
 
-    const nodesById: Record<string, NodeItem> = {};
-    for (const nodes of nodesPerTrack) {
-      for (const node of nodes) nodesById[node.id] = node;
-    }
+      // One parallel batch, not a waterfall: the per-track node fetches don't
+      // depend on each other (nodesById is keyed by node id, so arrival order is
+      // irrelevant) and layout/annotations don't depend on them either. Awaiting
+      // them one at a time meant ~20 sequential round-trips on every single node
+      // add/move/delete -- the wait was all latency, since each call itself takes
+      // under 15 ms.
+      const [nodesPerTrack, layout, annotations] = await Promise.all([
+        Promise.all(tracks.map((track) => tracksApi.nodes(track.id, controller.signal))),
+        projectsApi.layout(projectId, dashboardId, controller.signal).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return { spans: {}, blocked_cells: [] as [number, number][] };
+        }),
+        projectsApi.annotations(projectId, controller.signal).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return [] as Annotation[];
+        }),
+      ]);
+      if (seq !== loadSeq || controller.signal.aborted) return;
 
-    // Carry the previous outputs over instead of clearing them. A bare
-    // `outputsByNode: {}` made every <img> in the grid unmount and immediately
-    // remount on each reload -- and since loadProject runs after every node
-    // add/move/delete, that re-fetched and re-decoded the project's full-size
-    // originals (300+ MB on humanChart) every single time, which is what made a
-    // move appear to hang for seconds. Entries whose node is gone -- including
-    // all of them when switching to a different project -- drop out here, and
-    // the refreshNodeOutputs pass below still overwrites whatever may have
-    // actually changed.
-    const prevOutputs = get().outputsByNode;
-    const carriedOutputs: Record<string, Asset[]> = {};
-    for (const id of Object.keys(nodesById)) {
-      if (prevOutputs[id]) carriedOutputs[id] = prevOutputs[id];
-    }
+      const nodesById: Record<string, NodeItem> = {};
+      for (const nodes of nodesPerTrack) {
+        for (const node of nodes) nodesById[node.id] = node;
+      }
 
-    set({
-      projectId,
-      dashboardId,
-      // Loading the main grid is either a project switch or a climb all the way
-      // back out; either way the trail restarts at the root. enterDashboard and
-      // leaveDashboard set the trail themselves after this returns.
-      ...(dashboardId === null ? { navStack: [{ dashboardId: null, name: "" }] } : {}),
-      tracks,
-      nodesById,
-      outputsByNode: carriedOutputs,
-      spans: layout.spans,
-      blockedCells: new Set(layout.blocked_cells.map(([r, c]) => `${r}:${c}`)),
-      annotations,
-    });
-    if (dashboardId === null) storeNavStack(projectId, [{ dashboardId: null, name: "" }]);
+      // Carry the previous outputs over instead of clearing them. A bare
+      // `outputsByNode: {}` made every <img> in the grid unmount and immediately
+      // remount on each reload -- and since loadProject runs after every node
+      // add/move/delete, that re-fetched and re-decoded the project's full-size
+      // originals (300+ MB on humanChart) every single time, which is what made a
+      // move appear to hang for seconds. Entries whose node is gone -- including
+      // all of them when switching to a different project -- drop out here, and
+      // the refreshNodeOutputs pass below still overwrites whatever may have
+      // actually changed.
+      const prevOutputs = get().outputsByNode;
+      const carriedOutputs: Record<string, Asset[]> = {};
+      for (const id of Object.keys(nodesById)) {
+        if (prevOutputs[id]) carriedOutputs[id] = prevOutputs[id];
+      }
 
-    for (const node of Object.values(nodesById)) {
+      set({
+        projectId,
+        dashboardId,
+        // Loading the main grid is either a project switch or a climb all the way
+        // back out; either way the trail restarts at the root. enterDashboard and
+        // leaveDashboard set the trail themselves after this returns.
+        ...(dashboardId === null ? { navStack: [{ dashboardId: null, name: "" }] } : {}),
+        tracks,
+        nodesById,
+        outputsByNode: carriedOutputs,
+        spans: layout.spans,
+        blockedCells: new Set(layout.blocked_cells.map(([r, c]) => `${r}:${c}`)),
+        annotations,
+      });
+      if (dashboardId === null) storeNavStack(projectId, [{ dashboardId: null, name: "" }]);
+
       // "running" as well as "done" -- a select/candidate node fed by a
       // still-in-flight multi-variant batch stays "running" (worker/tasks.py's
       // _finalize_node_if_done only flips it to "done" once every variant in
@@ -197,11 +249,35 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       // "node" WS handler in applyProgressEvent refreshed it instead (2026-08-14
       // incident) -- draft/queued/error/discarded nodes genuinely have nothing
       // to fetch yet, so they're still skipped.
-      if (node.status === "done" || node.status === "running") {
-        get()
-          .refreshNodeOutputs(node.id)
-          .catch(() => undefined);
+      const nodesToFetch = Object.values(nodesById).filter((n) => n.status === "done" || n.status === "running");
+      if (nodesToFetch.length > 0) {
+        const outController = new AbortController();
+        activeOutputsController = outController;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < nodesToFetch.length) {
+            if (seq !== loadSeq || outController.signal.aborted) return;
+            const node = nodesToFetch[cursor++];
+            try {
+              const outputs = await nodesApi.outputs(node.id, outController.signal);
+              if (seq !== loadSeq || outController.signal.aborted) return;
+              set((state) => ({ outputsByNode: { ...state.outputsByNode, [node.id]: outputs } }));
+            } catch (err) {
+              if (isAbortError(err) || seq !== loadSeq || outController.signal.aborted) return;
+            }
+          }
+        };
+        const workers = Array.from({ length: Math.min(MAX_CONCURRENT_OUTPUTS, nodesToFetch.length) }, () => worker());
+        void Promise.all(workers).finally(() => {
+          if (activeOutputsController === outController) activeOutputsController = null;
+        });
       }
+    } catch (err) {
+      if (isAbortError(err) || seq !== loadSeq || controller.signal.aborted) return;
+      throw err;
+    } finally {
+      if (activeLoadController === controller) activeLoadController = null;
+      resumeMeshes();
     }
   },
 
@@ -232,19 +308,32 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   enterDashboard: async (dashboardId: string, name: string) => {
     const { projectId, navStack } = get();
     if (!projectId) return;
-    await get().loadProject(projectId, dashboardId);
-    const next = [...navStack, { dashboardId, name }];
-    set({ navStack: next });
-    storeNavStack(projectId, next);
+    set({ navigatingTo: dashboardId });
+    try {
+      await get().loadProject(projectId, dashboardId);
+      if (get().projectId !== projectId || get().dashboardId !== dashboardId) return;
+      const next = [...navStack, { dashboardId, name }];
+      set({ navStack: next });
+      storeNavStack(projectId, next);
+    } finally {
+      if (get().navigatingTo === dashboardId) set({ navigatingTo: null });
+    }
   },
 
   openScope: async (dashboardId: string | null, name: string) => {
     const { projectId } = get();
     if (!projectId) return;
-    await get().loadProject(projectId, dashboardId);
-    const next = dashboardId === null ? [{ dashboardId: null, name: "" }] : [{ dashboardId: null, name: "" }, { dashboardId, name }];
-    set({ navStack: next });
-    storeNavStack(projectId, next);
+    const navKey = dashboardId ?? "__root__";
+    set({ navigatingTo: navKey });
+    try {
+      await get().loadProject(projectId, dashboardId);
+      if (get().projectId !== projectId || get().dashboardId !== dashboardId) return;
+      const next = dashboardId === null ? [{ dashboardId: null, name: "" }] : [{ dashboardId: null, name: "" }, { dashboardId, name }];
+      set({ navStack: next });
+      storeNavStack(projectId, next);
+    } finally {
+      if (get().navigatingTo === navKey) set({ navigatingTo: null });
+    }
   },
 
   // Jump back to an earlier entry in the trail. `toIndex` is that entry's own
@@ -254,10 +343,17 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const { projectId, navStack } = get();
     if (!projectId || toIndex < 0 || toIndex >= navStack.length) return;
     const target = navStack[toIndex];
-    await get().loadProject(projectId, target.dashboardId);
-    const next = navStack.slice(0, toIndex + 1);
-    set({ navStack: next });
-    storeNavStack(projectId, next);
+    const navKey = target.dashboardId ?? "__root__";
+    set({ navigatingTo: navKey });
+    try {
+      await get().loadProject(projectId, target.dashboardId);
+      if (get().projectId !== projectId || get().dashboardId !== target.dashboardId) return;
+      const next = navStack.slice(0, toIndex + 1);
+      set({ navStack: next });
+      storeNavStack(projectId, next);
+    } finally {
+      if (get().navigatingTo === navKey) set({ navigatingTo: null });
+    }
   },
 
   // Re-fetch just the ordered track list (nodes don't move -- their track_id
