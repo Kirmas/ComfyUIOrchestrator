@@ -1,5 +1,5 @@
 import { LAST_AGENT_CHAT_KEY } from "../agentNav";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { agentChatsApi, bridgeApi, nodesApi } from "../api/endpoints";
 import { useLangStore, useT } from "../i18n";
 import type { TKey } from "../locales/en";
@@ -274,6 +274,7 @@ const MODE_HINTS: Record<string, TKey> = {
 };
 const LIST_POLL_MS = 5000;
 const RECONNECT_MS = 3000;
+const BOTTOM_THRESHOLD_PX = 60;
 // Either the CLI is working or it is paused on a question for the person;
 // in both a new message would be refused and Stop is what's on offer.
 const BUSY = new Set(["running", "awaiting_approval"]);
@@ -1364,9 +1365,21 @@ function useChatEvents(chatId: string) {
   const lastSeq = useRef(0);
 
   useEffect(() => {
+    lastSeq.current = 0;
+    setEvents([]);
     let source: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let pending: AgentEvent[] = [];
     let disposed = false;
+
+    const flush = () => {
+      flushTimer = null;
+      if (disposed || !pending.length) return;
+      const batch = pending;
+      pending = [];
+      setEvents((es) => es.concat(batch));
+    };
 
     const open = () => {
       source = new EventSource(agentChatsApi.eventsUrl(chatId, lastSeq.current));
@@ -1375,7 +1388,8 @@ function useChatEvents(chatId: string) {
         const event = JSON.parse(msg.data) as AgentEvent;
         if (event.seq <= lastSeq.current) return;
         lastSeq.current = event.seq;
-        setEvents((es) => [...es, event]);
+        pending.push(event);
+        if (flushTimer === null) flushTimer = setTimeout(flush, 16);
       };
       source.onerror = () => {
         setConnected(false);
@@ -1389,6 +1403,7 @@ function useChatEvents(chatId: string) {
       disposed = true;
       source?.close();
       if (retry) clearTimeout(retry);
+      if (flushTimer !== null) clearTimeout(flushTimer);
     };
   }, [chatId]);
 
@@ -2070,15 +2085,53 @@ export function ChatView({
   }, [events]);
 
   // Follow the bottom unless the person scrolled up. Starts stuck, so an
-  // opened chat lands on its last message: the replay arrives one event at a
-  // time after the stream opens, so "jump once connected" used to fire while
-  // the transcript was still short and leave a long chat at its top.
+  // opened chat lands on its last message even as replay events, media, and
+  // below-transcript panels shift the layout.
+  const contentRef = useRef<HTMLDivElement>(null);
   const stuckToBottom = useRef(true);
-  const followBottom = () => {
+  const lastScrollTop = useRef(0);
+  const followBottom = useCallback(() => {
     const el = boxRef.current;
-    if (el && stuckToBottom.current) el.scrollTop = el.scrollHeight;
+    if (!el || !stuckToBottom.current) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTop.current = el.scrollTop;
+  }, []);
+  useLayoutEffect(followBottom, [events, status, followBottom]);
+  useEffect(() => {
+    stuckToBottom.current = true;
+    lastScrollTop.current = 0;
+    const box = boxRef.current;
+    const content = contentRef.current;
+    const observer = new ResizeObserver(() => followBottom());
+    if (box) observer.observe(box);
+    if (content) observer.observe(content);
+    followBottom();
+    return () => observer.disconnect();
+  }, [chat.id, followBottom]);
+
+  const handleTranscriptScroll = (e: UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const curTop = el.scrollTop;
+    const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight;
+    if (distanceFromBottom <= BOTTOM_THRESHOLD_PX) {
+      stuckToBottom.current = true;
+      if (curTop > lastScrollTop.current || distanceFromBottom <= 2) {
+        lastScrollTop.current = curTop;
+      }
+      return;
+    }
+    if (stuckToBottom.current) {
+      // Only unstick when scrollTop genuinely moved UP (user scrolled up),
+      // never because scrollHeight grew or clientHeight shrank before
+      // followBottom caught up.
+      if (curTop < lastScrollTop.current - 2) {
+        stuckToBottom.current = false;
+        lastScrollTop.current = curTop;
+      }
+    } else {
+      lastScrollTop.current = curTop;
+    }
   };
-  useEffect(followBottom, [events]);
 
   // Unsent text and pictures survive a reload (chatDrafts.ts). Loaded once;
   // anything typed before the load finishes is preserved alongside saved data.
@@ -2421,6 +2474,8 @@ export function ChatView({
       setDraft("");
       setAttachments([]);
       setFileAttachments([]);
+      stuckToBottom.current = true;
+      followBottom();
       if (dock) {
         dock.onSent();
       } else if (projectChatProjectId) {
@@ -2754,13 +2809,11 @@ export function ChatView({
       <div
         className="agent-transcript"
         ref={boxRef}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stuckToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-        }}
+        onScroll={handleTranscriptScroll}
         // Pictures load after their message is placed and push the bottom down.
         onLoadCapture={followBottom}
       >
+        <div className="agent-transcript-content" ref={contentRef}>
         {events.map((e) => {
           switch (e.type) {
             case "user": {
@@ -3052,6 +3105,7 @@ export function ChatView({
           }
         })}
         {status === "running" && <div className="agent-meta">{t("agent.working")}</div>}
+        </div>
       </div>
       {!!chat.queue?.length && (
         <div className="agent-queue">

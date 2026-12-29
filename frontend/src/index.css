@@ -3458,6 +3458,13 @@ th, td {
   gap: 8px;
 }
 
+.agent-transcript-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
 .agent-msg {
   max-width: 760px;
   padding: 8px 12px;
