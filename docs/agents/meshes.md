@@ -40,3 +40,9 @@ sends a shrunken copy of a bigger one (`fit_image`); the asset is untouched.
 `native.tripo_multiview_images` (one picture → four views) lands in an
 `asset.select` picker, not `asset.single` (`tripo_nodes.PICKER_OPS`). Studio names none of
 the four; `meta.view` comes from their order (`MULTIVIEW_RESULTS`).
+
+**Smart Retopology** (`native.tripo_smart_retopology` → Studio `smart_low_poly_model`):
+takes an HD or imported mesh (Studio rejects Smart Mesh/Nexus sources). Version labels
+P2.0/P1.0 map to `P-v4.0-20261209` / `P-v3.0-20260909` (`RETOPO_VERSIONS`), not the
+generators' Nexus ids; quads max 25000 / 10000, triangles 20000. Price and plan rules
+(`smart_uv` → Pro, P2.0 → Starter) are in `tripo_jobs.cost` / `plan_error`.

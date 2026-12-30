@@ -17,6 +17,7 @@ OPS = {
        (" · Image" if tool == "image_to_model" else " · Multiview")
        for slug, (family, tool) in GENERATORS.items()},
     "uv_unwrap": "Tripo · Smart UV",
+    "smart_retopology": "Tripo · Smart Retopology",
     "texture_model": "Tripo · Multiview Texture",
     "texture_image": "Tripo · Image Texture",
     "texture_text": "Tripo · Text Texture",
@@ -40,6 +41,14 @@ HD_VERSIONS = {
     "H3.0": ("v3.0-20250812", False, 20000, 1000000, 1000000),
     "H2.5": ("v2.5-20250123", False, 20000, 1000000, 1000000),
 }
+# Smart retopology of an existing HD/imported model (Studio tool smart_low_poly_model):
+# label -> (version id, max quads); triangles go up to RETOPO_MAX_TRI on both.
+RETOPO_VERSIONS = {
+    "P2.0": ("P-v4.0-20261209", 25000),
+    "P1.0": ("P-v3.0-20260909", 10000),
+}
+RETOPO_MAX_TRI = 20000
+RETOPO_BY_ID = {v[0]: v for v in RETOPO_VERSIONS.values()}
 PLANS = ("Basic", "Starter", "Pro", "Advanced", "Max")
 # Minimum plan per Studio credit-rules.md ("unavailable" rows only; soft/uncertain rules are not blocked).
 OPTION_MIN_PLAN = {"P2.0": "Starter"}
@@ -78,6 +87,8 @@ def provider_tool(op):
         return "texture_model"
     if op == "multiview_images":
         return "generate_multiview_images"
+    if op == "smart_retopology":
+        return "smart_low_poly_model"
     return op
 
 
@@ -110,6 +121,17 @@ def fields(op):
                  slider=dict(field="model_version", toggle="ultra", when=False, default=False, max=2000000, by=by)),
             dict(name="ultra", type="bool", label="HD detailed geometry", default=False,
                  when=dict(field="model_version", values=[k for k, (_, u, _, _, _) in HD_VERSIONS.items() if u])),
+        ])
+    if op == "smart_retopology":
+        by = {k: {"max": RETOPO_MAX_TRI, "toggleMax": max_quad} for k, (_, max_quad) in RETOPO_VERSIONS.items()}
+        result.extend([
+            dict(name="model_version", type="enum", label="Model", options=list(RETOPO_VERSIONS), default="P2.0",
+                 option_min_plan=OPTION_MIN_PLAN),
+            dict(name="face_limit", type="int", label="Retopology polygon count", default=10000, min=500, max=25000,
+                 slider=dict(field="model_version", toggle="quad", when=True, default=True, max=25000, by=by)),
+            dict(name="quad", type="bool", label="Quads", default=True),
+            dict(name="do_bake", type="bool", label="Bake high-poly details", default=True),
+            dict(name="smart_uv", type="bool", label="Smart UV (Pro)", default=False),
         ])
     if op in TEXTURERS:
         result.extend([
@@ -152,6 +174,18 @@ def arguments(op, values, with_assets=True):
             args.update(family=family, model_version=version, texture=False, quad=False, face_limit=face_limit)
             if has_ultra:
                 args["geometry_quality"] = "detailed" if ultra else "standard"
+    if op == "smart_retopology":
+        spec = RETOPO_VERSIONS.get(params["model_version"]) or RETOPO_BY_ID.get(params["model_version"])
+        if not spec:
+            raise ValueError("Unknown Smart Retopology model version")
+        version, max_quad = spec
+        quad = bool(params["quad"])
+        max_faces = max_quad if quad else RETOPO_MAX_TRI
+        face_limit = params["face_limit"]
+        if not 500 <= face_limit <= max_faces:
+            raise ValueError(f"Smart Retopology allows 500–{max_faces} {'quads' if quad else 'triangles'}")
+        args.update(model_version=version, face_limit=face_limit, quad=quad,
+                    do_bake=bool(params["do_bake"]), smart_uv=bool(params["smart_uv"]))
     if op in TEXTURERS:
         args.update(texture_quality={"2K": "standard", "4K": "detailed", "8K": "extreme"}[params["texture_quality"]],
                     delight=bool(params["delight"]))
