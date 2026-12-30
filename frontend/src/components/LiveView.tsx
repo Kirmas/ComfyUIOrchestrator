@@ -79,6 +79,7 @@ export function LiveView({
   const t = useT();
   const live = client.features.includes("live");
   const input = client.features.includes("input");
+  const canAutoStream = client.app === "unreal" && client.features.includes("stream");
   const [hasMouse] = useState(() => window.matchMedia("(any-pointer: fine)").matches);
   // A mouse acts as in Blender itself; a touchpad without a middle button may prefer the buttons below.
   const [likeBlender, setLikeBlender] = useState(input && hasMouse);
@@ -91,6 +92,9 @@ export function LiveView({
   const [waiting, setWaiting] = useState(false);
   const [stream, setStream] = useState(false);
   const [streamPort, setStreamPort] = useState(() => localStorage.getItem(STREAM_PORT_KEY) || "80");
+  const [streamMode, setStreamMode] = useState<"full" | "level">("full");
+  const [streamStarting, setStreamStarting] = useState(false);
+  const wantStream = useRef(false);
   const [windows, setWindows] = useState<string[]>([]);
   const [finger, setFinger] = useState<Finger>("turn");
   const [how, setHow] = useState<How>("set");
@@ -138,8 +142,22 @@ export function LiveView({
         else if (msg.op === "windows") setWindows(msg.windows ?? []);
         else if (msg.op === "context") context.current = msg.context;
         else if (msg.op === "note") setNote(`✓ ${msg.message}`);
-        else if (msg.op === "error") {
+        else if (msg.op === "stream") {
+          if (msg.port) setStreamPort(String(msg.port));
+          if (msg.mode === "full" || msg.mode === "level") setStreamMode(msg.mode);
+          if (msg.active) {
+            if (wantStream.current) {
+              setStreamStarting(false);
+              setStream(true);
+            }
+          } else {
+            setStreamStarting(false);
+            if (!wantStream.current) setStream(false);
+          }
+        } else if (msg.op === "error") {
           setWaiting(false);
+          setStreamStarting(false);
+          wantStream.current = false;
           setNote(msg.message);
         }
         return;
@@ -390,6 +408,20 @@ export function LiveView({
     send("still", args);
   };
 
+  const startStream = (mode: "full" | "level") => {
+    wantStream.current = true;
+    setStreamMode(mode);
+    setStreamStarting(true);
+    send("stream_start", { mode });
+  };
+
+  const stopStream = () => {
+    wantStream.current = false;
+    setStreamStarting(false);
+    setStream(false);
+    if (canAutoStream) send("stream_stop");
+  };
+
   const attach = async (file: File) => {
     await onAttach(file, still?.text ?? "");
     onClose();
@@ -468,7 +500,12 @@ export function LiveView({
         )}
         {stream && !status && (
           // Epic's own player page, served by the editor on that PC.
-          <iframe className="live-view-stream" title="Pixel Streaming" src={`http://${client.host}:${streamPort}/`} allow="autoplay; fullscreen" />
+          <iframe
+            className="live-view-stream"
+            title="Pixel Streaming"
+            src={`http://${client.host}:${streamPort}/?AutoConnect=true&AutoPlayVideo=true&StartVideoMuted=true&HoveringMouse=true`}
+            allow="autoplay; fullscreen; pointer-lock"
+          />
         )}
         {!live && !status && !stream && (
           <div className="live-view-message">
@@ -482,25 +519,36 @@ export function LiveView({
               </button>
             ))}
             {client.app === "unreal" && client.host && (
-              <>
-                <p>{t("liveView.streamHint")}</p>
+              canAutoStream ? (
                 <span className="live-view-stream-port">
-                  <button type="button" onClick={() => setStream(true)}>
-                    ▶ {t("liveView.stream")}
+                  <button type="button" className="primary" disabled={waiting || streamStarting} onClick={() => startStream("full")}>
+                    ▶ {t("liveView.streamFull")}
                   </button>
-                  <input
-                    inputMode="numeric"
-                    aria-label={t("liveView.streamPort")}
-                    title={t("liveView.streamPort")}
-                    value={streamPort}
-                    onChange={(e) => {
-                      const port = e.target.value.replace(/\D/g, "");
-                      setStreamPort(port);
-                      localStorage.setItem(STREAM_PORT_KEY, port);
-                    }}
-                  />
+                  <button type="button" disabled={waiting || streamStarting} onClick={() => startStream("level")}>
+                    ▶ {t("liveView.streamLevel")}
+                  </button>
                 </span>
-              </>
+              ) : (
+                <>
+                  <p>{t("liveView.streamHint")}</p>
+                  <span className="live-view-stream-port">
+                    <button type="button" onClick={() => setStream(true)}>
+                      ▶ {t("liveView.stream")}
+                    </button>
+                    <input
+                      inputMode="numeric"
+                      aria-label={t("liveView.streamPort")}
+                      title={t("liveView.streamPort")}
+                      value={streamPort}
+                      onChange={(e) => {
+                        const port = e.target.value.replace(/\D/g, "");
+                        setStreamPort(port);
+                        localStorage.setItem(STREAM_PORT_KEY, port);
+                      }}
+                    />
+                  </span>
+                </>
+              )
             )}
           </div>
         )}
@@ -509,8 +557,10 @@ export function LiveView({
             {t(`liveView.transform.${state.transform.kind}`)} {state.transform.axis} {state.transform.value}
           </div>
         )}
-        {!state?.transform && (note || state?.error || state?.cycles || waiting) && (
-          <div className="live-view-note">{waiting ? t("liveView.waiting") : note ?? state?.error ?? t("liveView.cycles")}</div>
+        {!state?.transform && (note || state?.error || state?.cycles || waiting || streamStarting) && (
+          <div className="live-view-note">
+            {waiting ? t("liveView.waiting") : streamStarting ? t("liveView.streamStarting") : note ?? state?.error ?? t("liveView.cycles")}
+          </div>
         )}
       </div>
       {live && (
@@ -566,9 +616,15 @@ export function LiveView({
       )}
       {stream && (
         <div className="live-view-bar">
-          <button type="button" onClick={() => setStream(false)}>
+          <button type="button" onClick={stopStream}>
             ← {t("liveView.streamStop")}
           </button>
+          {canAutoStream && (
+            <>
+              {toggle(streamMode === "full", t("liveView.streamFullShort"), () => startStream("full"))}
+              {toggle(streamMode === "level", t("liveView.streamLevelShort"), () => startStream("level"))}
+            </>
+          )}
           <span className="live-view-title" />
           <button type="button" className="primary" disabled={waiting} onClick={() => freeze()}>
             📷 {t("liveView.viewportShot")}

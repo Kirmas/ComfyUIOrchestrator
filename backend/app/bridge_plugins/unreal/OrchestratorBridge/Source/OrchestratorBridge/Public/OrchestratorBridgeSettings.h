@@ -56,4 +56,18 @@ public:
 	/** Last selected graph/container id in "Send to Orchestrator" (empty = Main). */
 	UPROPERTY(config)
 	FString LastGraphId;
+
+	/**
+	 * Viewer HTTP port for Live View's embedded Pixel Streaming 2 server (0 = use Epic's port: 80 on Windows, 8080 on Linux,
+	 * with automatic fallback to 8080 if port 80 is busy).
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Live View", meta = (ClampMin = 0, ClampMax = 65535))
+	int32 StreamViewerPort = 0;
+
+	/**
+	 * Allowed Origins for the embedded Pixel Streaming 2 signalling server while Live View streams
+	 * ("*" = allow LAN/VPN browsers; Epic's default "http://127.0.0.1,https://127.0.0.1" rejects remote devices).
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Live View")
+	FString StreamAllowedOrigins = TEXT("*");
 };

@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 11,
-	"VersionName": "1.5.0",
+	"Version": 12,
+	"VersionName": "1.6.0",
 	"FriendlyName": "ComfyUI Orchestrator Bridge",
 	"Description": "Send assets between ComfyUI Orchestrator and the Unreal Editor (two-way).",
 	"Category": "Editor",
@@ -25,6 +25,16 @@
 		{
 			"Name": "HairStrands",
 			"Enabled": true
+		},
+		{
+			"Name": "PixelStreaming2",
+			"Enabled": false,
+			"Optional": true
+		},
+		{
+			"Name": "PixelCapture",
+			"Enabled": false,
+			"Optional": true
 		}
 	]
 }

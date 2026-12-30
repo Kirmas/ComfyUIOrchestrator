@@ -1,5 +1,6 @@
 #include "OrchestratorBridgeSettings.h"
 #include "OrchestratorConnection.h"
+#include "OrchestratorStream.h"
 #include "SOrchestratorSendDialog.h"
 
 #include "ContentBrowserMenuContexts.h"
@@ -23,9 +24,16 @@ public:
 	{
 		Connection = MakeShared<FOrchestratorConnection>();
 		UOrchestratorBridgeSettings* Settings = GetMutableDefault<UOrchestratorBridgeSettings>();
-		SettingsHandle = Settings->OnSettingChanged().AddLambda([this](UObject*, FPropertyChangedEvent&)
+		SettingsHandle = Settings->OnSettingChanged().AddLambda([this](UObject*, FPropertyChangedEvent& Event)
 		{
-			Connection->Restart();
+			const FName Name = Event.GetPropertyName();
+			if (Name.IsNone()
+				|| Name == GET_MEMBER_NAME_CHECKED(UOrchestratorBridgeSettings, ServerUrl)
+				|| Name == GET_MEMBER_NAME_CHECKED(UOrchestratorBridgeSettings, ClientName)
+				|| Name == GET_MEMBER_NAME_CHECKED(UOrchestratorBridgeSettings, bAutoConnect))
+			{
+				Connection->Restart();
+			}
 		});
 		if (Settings->bAutoConnect)
 		{
@@ -42,6 +50,7 @@ public:
 		{
 			GetMutableDefault<UOrchestratorBridgeSettings>()->OnSettingChanged().Remove(SettingsHandle);
 		}
+		OrchestratorStream::Shutdown();
 		if (Connection.IsValid())
 		{
 			Connection->Stop();

@@ -1,6 +1,7 @@
 #include "OrchestratorConnection.h"
 
 #include "OrchestratorBridgeSettings.h"
+#include "OrchestratorStream.h"
 #include "OrchestratorUtils.h"
 #include "OrchestratorView.h"
 
@@ -22,7 +23,7 @@
 #include "WebSocketsModule.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
-static const TCHAR* BridgeVersion = TEXT("1.5.0");
+static const TCHAR* BridgeVersion = TEXT("1.6.0");
 
 FOrchestratorConnection::~FOrchestratorConnection()
 {
@@ -319,6 +320,10 @@ void FOrchestratorConnection::Connect()
 		Hello->SetStringField(TEXT("version"), FString::Printf(TEXT("%s / UE %s"), BridgeVersion, *FEngineVersion::Current().ToString(EVersionComponent::Patch)));
 		TArray<TSharedPtr<FJsonValue>> Features;
 		Features.Add(MakeShared<FJsonValueString>(TEXT("view")));
+		if (OrchestratorStream::IsAvailable())
+		{
+			Features.Add(MakeShared<FJsonValueString>(TEXT("stream")));
+		}
 		Hello->SetArrayField(TEXT("features"), Features);
 		Self->SendJson(Hello);
 	});
@@ -433,6 +438,27 @@ void FOrchestratorConnection::OnMessage(const FString& Text)
 	}
 }
 
+static TSharedRef<FJsonObject> MakeStreamReply(const OrchestratorStream::FState& State)
+{
+	TSharedRef<FJsonObject> Out = MakeShared<FJsonObject>();
+	Out->SetStringField(TEXT("type"), TEXT("view"));
+	Out->SetStringField(TEXT("op"), TEXT("stream"));
+	Out->SetBoolField(TEXT("active"), State.bActive);
+	if (State.bActive || !State.Mode.IsEmpty())
+	{
+		Out->SetStringField(TEXT("mode"), State.Mode);
+	}
+	else
+	{
+		Out->SetStringField(TEXT("mode"), TEXT(""));
+	}
+	if (State.Port > 0)
+	{
+		Out->SetNumberField(TEXT("port"), State.Port);
+	}
+	return Out;
+}
+
 void FOrchestratorConnection::HandleView(const TSharedPtr<FJsonObject>& Msg)
 {
 	FString Op;
@@ -449,6 +475,10 @@ void FOrchestratorConnection::HandleView(const TSharedPtr<FJsonObject>& Msg)
 		Reply->SetStringField(TEXT("op"), TEXT("windows"));
 		Reply->SetArrayField(TEXT("windows"), Titles);
 		SendJson(Reply);
+		if (OrchestratorStream::IsAvailable())
+		{
+			SendJson(MakeStreamReply(OrchestratorStream::GetState()));
+		}
 	}
 	else if (Op == TEXT("still"))
 	{
@@ -474,6 +504,39 @@ void FOrchestratorConnection::HandleView(const TSharedPtr<FJsonObject>& Msg)
 			Png[0] = 1;  // 1 = a still (core/bridge.py)
 			Socket->Send(Png.GetData(), Png.Num(), /*bIsBinary=*/true);
 		}
+	}
+	else if (Op == TEXT("stream_start"))
+	{
+		FString Mode;
+		Msg->TryGetStringField(TEXT("mode"), Mode);
+		TWeakPtr<FOrchestratorConnection> Weak = AsShared();
+		OrchestratorStream::Start(Mode, [Weak](bool bOk, const FString& Error)
+		{
+			TSharedPtr<FOrchestratorConnection> Self = Weak.Pin();
+			if (!Self.IsValid())
+			{
+				return;
+			}
+			if (!bOk)
+			{
+				TSharedRef<FJsonObject> Err = MakeShared<FJsonObject>();
+				Err->SetStringField(TEXT("type"), TEXT("view"));
+				Err->SetStringField(TEXT("op"), TEXT("error"));
+				Err->SetStringField(TEXT("message"), Error);
+				Self->SendJson(Err);
+				return;
+			}
+			Self->SendJson(MakeStreamReply(OrchestratorStream::GetState()));
+		});
+	}
+	else if (Op == TEXT("stream_stop"))
+	{
+		OrchestratorStream::Stop();
+		SendJson(MakeStreamReply(OrchestratorStream::GetState()));
+	}
+	else if (Op == TEXT("stop"))
+	{
+		OrchestratorStream::Stop();
 	}
 }
 
