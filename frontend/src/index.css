@@ -3154,12 +3154,13 @@ th, td {
 }
 
 .agent-msg-handoff {
-  background: var(--panel);
-  border: 1px solid var(--border);
+  align-self: center;
+  max-width: min(680px, 90%);
+  background: var(--native-dim);
+  border: 1px solid color-mix(in srgb, var(--native) 40%, var(--border));
   border-radius: 8px;
   padding: 8px 12px;
   font-size: 12px;
-  max-width: 760px;
 }
 
 .agent-handoff-summary {
@@ -3492,6 +3493,22 @@ th, td {
   align-self: flex-start;
   background: var(--panel);
   border: 1px solid var(--border);
+}
+
+.agent-msg-system {
+  align-self: center;
+  max-width: min(680px, 90%);
+  background: color-mix(in srgb, var(--warning) 13%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border));
+  white-space: pre-wrap;
+}
+
+.agent-msg-other-agent {
+  align-self: center;
+  max-width: min(680px, 90%);
+  background: var(--native-dim);
+  border: 1px solid color-mix(in srgb, var(--native) 40%, var(--border));
+  white-space: pre-wrap;
 }
 
 .agent-msg-error {
@@ -3942,6 +3959,14 @@ th, td {
   .agent-tool {
     max-width: 100%;
   }
+
+  .agent-msg-system,
+  .agent-msg-other-agent,
+  .agent-msg-report,
+  .agent-msg-handoff,
+  .agent-msg-night {
+    max-width: 92%;
+  }
 }
 
 .agent-header-controls {
@@ -4244,17 +4269,21 @@ th, td {
 /* --- Night mode (NightPanel.tsx) -------------------------------------- */
 
 .agent-msg-report {
-  align-self: flex-start;
-  border: 1px dashed var(--border);
+  align-self: center;
+  max-width: min(680px, 90%);
+  background: var(--native-dim);
+  border: 1px dashed color-mix(in srgb, var(--native) 50%, var(--border));
   white-space: pre-wrap;
 }
 
 .agent-msg-night {
-  align-self: flex-start;
+  align-self: center;
+  max-width: min(680px, 90%);
   font-size: 12px;
   color: var(--text-dim);
+  background: color-mix(in srgb, var(--warning) 10%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
   white-space: pre-wrap;
-  padding: 2px 0;
 }
 
 .night-panel {
@@ -5053,6 +5082,14 @@ th, td {
 .agent-dock-chat .agent-msg,
 .agent-dock-chat .agent-tool {
   max-width: 100%;
+}
+
+.agent-dock-chat .agent-msg-system,
+.agent-dock-chat .agent-msg-other-agent,
+.agent-dock-chat .agent-msg-report,
+.agent-dock-chat .agent-msg-handoff,
+.agent-dock-chat .agent-msg-night {
+  max-width: 92%;
 }
 
 .agent-dock-refs {

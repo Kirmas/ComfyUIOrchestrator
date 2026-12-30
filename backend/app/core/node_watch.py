@@ -37,6 +37,6 @@ async def notify_finished(
     text += " (You subscribed to this node; no need to poll.)"
     for chat_id in chats:
         try:
-            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": text})
+            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": text, "origin": "system"})
         except Exception:  # noqa: BLE001 -- a dead chat must not break the worker
             log.warning("could not notify chat %s about node %s", chat_id, node_id, exc_info=True)

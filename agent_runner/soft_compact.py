@@ -41,8 +41,17 @@ def _collect_transcript(
     pictures = 0
     for e in events:
         t = e.get("type")
-        if t == "user" and e.get("text") and e.get("origin") != "system":
-            messages.append(("Person", e["text"]))
+        if t == "user" and e.get("text"):
+            origin = e.get("origin")
+            if origin == "system" and 'finish_task(task_id="' not in e["text"]:
+                continue
+            if origin in ("agent", "other_agent", "handoff"):
+                who = "Other agent"
+            elif origin == "system":
+                who = "System"
+            else:
+                who = "Person"
+            messages.append((who, e["text"]))
             pictures += len(e.get("images") or [])
         elif t == "text" and e.get("text") and e.get("origin") != "system":
             messages.append(("Agent", e["text"]))
@@ -54,7 +63,7 @@ def _collect_transcript(
             pictures += len(e.get("images") or [])
     if drop_last_user:
         for i in range(len(messages) - 1, -1, -1):
-            if messages[i][0] == "Person":
+            if messages[i][0] != "Agent":
                 del messages[i]
                 break
     return messages, media, tools, pictures

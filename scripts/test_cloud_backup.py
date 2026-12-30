@@ -173,6 +173,23 @@ def test_helpers() -> None:
 
     nxt = cloud_backup.compute_next_run(6, 3, datetime(2026, 12, 25, 12, 0).astimezone())
     assert nxt.weekday() == 6 and nxt.hour == 3
+
+    # Connected provider with an empty in-memory cache (e.g. right after server restart)
+    # must still return a list for `backups`, never None.
+    rclone_conf = _CB_DIR / "rclone.conf"
+    rclone_conf.write_text("[onedrive]\ntype = local\n", encoding="utf-8")
+    os.chmod(rclone_conf, 0o600)
+    cloud_backup._provider_cache.clear()
+    try:
+        ov = cloud_backup.get_overview()
+        od = ov["providers"]["onedrive"]
+        assert od["connected"] is True, od
+        assert od["backups"] == [], f"Expected empty list, got {od['backups']!r}"
+        assert ov["providers"]["gdrive"]["backups"] == []
+    finally:
+        rclone_conf.unlink(missing_ok=True)
+        cloud_backup._provider_cache.clear()
+
     print("   OK")
 
 

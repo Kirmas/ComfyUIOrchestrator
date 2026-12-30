@@ -542,6 +542,8 @@ export const uk: Record<TKey, string> = {
   "agent.modeSwitched": "Режим змінено на «{mode}»",
   "agent.fromAgent": "Баг-репорт від іншого агента (нічний режим)",
   "agent.reportFromAgent": "Баг-репорт від агента",
+  "agent.fromOtherAgent": "Від іншого агента",
+  "agent.systemMessage": "Система",
   "agent.permission.decided.deny_unattended": "Відхилено автоматично: під час нічного репорту немає кого спитати",
   "night.title": "Нічний режим",
   "night.busy": "працює в dev-копії",

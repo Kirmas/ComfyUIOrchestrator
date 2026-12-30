@@ -79,6 +79,7 @@ function ProviderCard({
   const authCmd = AUTH_COMMANDS[provider.id];
   const quotaFree = provider.quota?.free;
   const quotaTotal = provider.quota?.total;
+  const backups = provider.backups ?? [];
   const recommendedFree = mediaBytes > 0 ? mediaBytes * 2 : 0;
   const lowSpace = typeof quotaFree === "number" && recommendedFree > 0 && quotaFree < recommendedFree;
 
@@ -217,10 +218,10 @@ function ProviderCard({
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {provider.backups.length === 0 ? (
+          {backups.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--text-dim)" }}>{t("cloudBackup.noBackups")}</div>
           ) : (
-            provider.backups.map((entry) => (
+            backups.map((entry) => (
               <div
                 key={entry.filename}
                 style={{
@@ -307,11 +308,42 @@ export function CloudBackupSection() {
   );
 
   useEffect(() => {
-    load(true);
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await systemApi.cloudBackup();
+        if (cancelled) return;
+        setOverview(data);
+        syncFormFromOverview(data, true);
+        setError(null);
+        const needsRefresh =
+          data.rclone_available &&
+          !ACTIVE_STATUSES.includes(data.operation.status) &&
+          PROVIDER_ORDER.some((p) => data.providers[p]?.connected && data.providers[p]?.refreshed_at == null);
+        if (needsRefresh) {
+          setRefreshing(true);
+          try {
+            const refreshed = await systemApi.refreshCloudBackup();
+            if (!cancelled) setOverview(refreshed);
+          } catch {
+            // Non-fatal; user can click Refresh manually.
+          } finally {
+            if (!cancelled) setRefreshing(false);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
     systemApi
       .storage()
-      .then((s) => setMediaBytes(s.size_bytes))
+      .then((s) => {
+        if (!cancelled) setMediaBytes(s.size_bytes);
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const op = overview?.operation;

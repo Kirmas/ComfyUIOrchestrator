@@ -724,8 +724,8 @@ export interface AgentFileUpload {
 
 export type AgentEvent = { seq: number; ts: number } & (
   // images: attachment names, served by agentChatsApi.attachmentUrl.
-  | { type: "user"; text: string; origin?: "agent" | "handoff" | "system"; images?: string[]; injected?: boolean; files?: { name: string; size: number }[] }
-  | { type: "text"; text: string }
+  | { type: "user"; text: string; origin?: "agent" | "other_agent" | "handoff" | "system"; from_chat?: string; from_chat_title?: string; images?: string[]; injected?: boolean; files?: { name: string; size: number }[] }
+  | { type: "text"; text: string; origin?: "system" }
   | { type: "image"; images: string[] }
   | { type: "media"; asset_id: string; mime_type: string; name: string; caption: string }
   | { type: "tool_use"; id: string; name: string; input: string }

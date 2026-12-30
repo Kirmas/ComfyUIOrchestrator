@@ -545,6 +545,8 @@ export const en = {
   "agent.modeSwitched": "Mode switched to {mode}",
   "agent.fromAgent": "Bug report from another agent (night mode)",
   "agent.reportFromAgent": "Bug report from an agent",
+  "agent.fromOtherAgent": "From another agent",
+  "agent.systemMessage": "System",
   "agent.permission.decided.deny_unattended": "Denied automatically: nobody to ask during a night report",
   "night.title": "Night mode",
   "night.busy": "working in the dev copy",

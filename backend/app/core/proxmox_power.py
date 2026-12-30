@@ -603,7 +603,7 @@ class PowerManager:
                     headers={"Authorization": f"Bearer {s.api_token}"},
                     timeout=httpx.Timeout(10.0),
                 ) as client:
-                    await client.post(f"/chats/{cid}/messages", json={"text": notice})
+                    await client.post(f"/chats/{cid}/messages", json={"text": notice, "origin": "system"})
             except Exception:  # noqa: BLE001
                 logger.warning("Could not notify chat %s about cancelled shutdown", cid, exc_info=True)
 

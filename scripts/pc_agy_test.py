@@ -295,20 +295,21 @@ async def test_acp_flow_and_restore(cfg, pc):
     }
     questions = chat.turn_state["pc_questions"] = {}
     await provider.on_event(chat, proc, perm, questions.__setitem__)
-    assert "acp:p1" in questions
-    q = questions["acp:p1"]
+    perm_req_id = f"acp:{proc.run.id}:p1"
+    assert perm_req_id in questions
+    q = questions[perm_req_id]
     assert q["description"] == "List files"
     assert q["allowed_decisions"] == ["allow", "allow_session", "deny"]
 
-    await provider.answer_request(proc, "acp:p1", q, {"behavior": "allow"})
+    await provider.answer_request(proc, perm_req_id, q, {"behavior": "allow"})
     assert json.loads(client.prepare(proc.run.inputs[-1]["data"]))["result"] == {
         "outcome": {"outcome": "selected", "optionId": "opt_allow"}
     }
-    await provider.answer_request(proc, "acp:p1", q, {"behavior": "allow", "updatedPermissions": []})
+    await provider.answer_request(proc, perm_req_id, q, {"behavior": "allow", "updatedPermissions": []})
     assert json.loads(client.prepare(proc.run.inputs[-1]["data"]))["result"] == {
         "outcome": {"outcome": "selected", "optionId": "opt_always"}
     }
-    await provider.answer_request(proc, "acp:p1", q, {"behavior": "deny"})
+    await provider.answer_request(proc, perm_req_id, q, {"behavior": "deny"})
     assert json.loads(client.prepare(proc.run.inputs[-1]["data"]))["result"] == {
         "outcome": {"outcome": "selected", "optionId": "opt_deny"}
     }
@@ -324,7 +325,7 @@ async def test_acp_flow_and_restore(cfg, pc):
     proc.finish(0)
     restored = pc_link.restore(chat)
     assert restored.turn_state["seen_tools"] == {"tc1"}
-    assert restored.open_asks[0][0] == "acp:p1"
+    assert restored.open_asks[0][0] == perm_req_id
     restored.finish(0)
 
     # 9. End turn & orchestrator_mode skips thought_level on resume
@@ -348,6 +349,11 @@ async def test_acp_flow_and_restore(cfg, pc):
     md2 = json.loads(client2.prepare(proc2.run.inputs[-1]["data"]))
     assert md2["params"]["configId"] == "mode"
     await provider.on_event(chat, proc2, {"jsonrpc": "2.0", "id": "cfg:mode", "result": {}}, None)
+    # Reused JSON-RPC permission id on a new turn gets a distinct request_id.
+    questions2 = chat.turn_state["pc_questions"] = {}
+    await provider.on_event(chat, proc2, perm, questions2.__setitem__)
+    perm_req_id_2 = f"acp:{proc2.run.id}:p1"
+    assert perm_req_id_2 in questions2 and perm_req_id_2 != perm_req_id
     await provider.on_event(chat, proc2, {"jsonrpc": "2.0", "id": "prompt", "result": {"stopReason": "end_turn"}}, None)
     assert emitted[-1]["type"] == "result" and not emitted[-1]["is_error"]
     proc2.finish(0)

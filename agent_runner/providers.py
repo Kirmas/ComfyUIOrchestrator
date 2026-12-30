@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -411,7 +412,7 @@ class Provider:
     # turn, because this CLI has no hook the runner can rely on (see edit_lock).
     lease_mode = "tool"
 
-    async def inject(self, chat, proc: asyncio.subprocess.Process, text: str) -> bool:
+    async def inject(self, chat, proc: asyncio.subprocess.Process, text: str, meta: dict | None = None) -> bool:
         """Hand a message to the turn that is running right now, so the agent
         reads it before its next step (between tool calls). False = this CLI
         can't, or the turn is already over; the caller queues it instead."""
@@ -916,7 +917,7 @@ class ClaudeProvider(Provider):
         send_line(proc, {"type": "control_request", "request_id": f"mode-{uuid.uuid4().hex[:8]}", "request": {"subtype": "set_permission_mode", "mode": mode}})
         await proc.stdin.drain()
 
-    async def inject(self, chat, proc, text):
+    async def inject(self, chat, proc, text, meta=None):
         """stream-json stdin is read all turn long: a user line written while
         tools run is queued by the CLI and read after the current tool result
         (verified 2026-11-27 against a live `claude -p`: `sleep 12` running,
@@ -1253,10 +1254,14 @@ class CodexProvider(Provider):
         if not method and str(e.get("id", "")).startswith("steer:"):
             # A refused steer (the turn ended a moment ago) must not fail the
             # turn: the text just waits in the chat's queue for the next one.
-            text = state.get("steering", {}).pop(e["id"], None)
+            entry = state.get("steering", {}).pop(e["id"], None)
+            if isinstance(entry, tuple):
+                text, steer_meta = entry
+            else:
+                text, steer_meta = entry, {}
             if e.get("error") and text:
                 chat.meta.setdefault("queue", []).append(
-                    {"id": e["id"][6:], "text": text, "images": [], "files": [], "ts": time.time()})
+                    {"id": e["id"][6:], "text": text, "images": [], "files": [], "ts": time.time(), **(steer_meta or {})})
                 chat.save_meta()
             return
         if not method and "id" in e:
@@ -1392,7 +1397,7 @@ class CodexProvider(Provider):
                              "context_window": self.get_context_window(chat)})
             proc.stdin.close()
 
-    async def inject(self, chat, proc, text):
+    async def inject(self, chat, proc, text, meta=None):
         """turn/steer appends input to the turn in flight; the app-server
         refuses it when expectedTurnId is not the active turn."""
         state = chat.turn_state
@@ -1401,7 +1406,7 @@ class CodexProvider(Provider):
         import uuid
 
         rpc_id = f"steer:{uuid.uuid4().hex[:8]}"
-        state.setdefault("steering", {})[rpc_id] = text
+        state.setdefault("steering", {})[rpc_id] = (text, dict(meta) if meta else {})
         try:
             send_line(proc, {"id": rpc_id, "method": "turn/steer", "params": {
                 "threadId": chat.meta["session_id"], "expectedTurnId": state["turn_id"],
@@ -2125,7 +2130,8 @@ class AgyProvider(Provider):
                 raw_input = tc.get("rawInput") if tc.get("rawInput") is not None else (tc.get("args") or {})
                 args = tc.get("args") if isinstance(tc.get("args"), dict) else (raw_input if isinstance(raw_input, dict) else {})
                 desc = str(args.get("toolSummary") or args.get("description") or tc.get("title") or "")[:2000]
-                ask(f"acp:{e['id']}", {
+                turn_id = getattr(getattr(proc, "run", None), "id", None) or state.setdefault("acp_turn_id", uuid.uuid4().hex[:12])
+                ask(f"acp:{turn_id}:{e['id']}", {
                     "tool_name": tc.get("name") or tc.get("kind") or "Tool",
                     "description": desc,
                     "input": raw_input,

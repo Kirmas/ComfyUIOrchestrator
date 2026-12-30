@@ -835,7 +835,7 @@ def get_overview() -> dict[str, Any]:
             "connected": connected,
             "account": accounts.get(p),
             "quota": cached.get("quota") if connected else None,
-            "backups": cached.get("backups") if connected else [],
+            "backups": list(cached.get("backups") or []) if connected else [],
             "error": cached.get("error") if connected else None,
             "refreshed_at": cached.get("refreshed_at") if connected else None,
         }

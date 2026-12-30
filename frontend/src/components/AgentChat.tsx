@@ -278,6 +278,32 @@ const BOTTOM_THRESHOLD_PX = 60;
 // Either the CLI is working or it is paused on a question for the person;
 // in both a new message would be refused and Stop is what's on offer.
 const BUSY = new Set(["running", "awaiting_approval"]);
+
+function effectiveUserOrigin(
+  e: Extract<AgentEvent, { type: "user" }>,
+  chat: Chat,
+  firstUserSeq: number | null,
+): "person" | "system" | "other_agent" | "agent" | "handoff" {
+  if (e.origin) return e.origin;
+  const text = e.text || "";
+  if (text.startsWith('[PC task "')) return "other_agent";
+  if (
+    text.startsWith("[orchestrator] Node ") ||
+    text.startsWith("[runner] ") ||
+    text.startsWith("[System] ") ||
+    (text.startsWith("[orchestrator] Note: a scheduled server shutdown") && !text.includes("\n\n")) ||
+    text.startsWith("The node's task was updated. Continue in this chat using these latest instructions.") ||
+    text.startsWith("You stopped without calling finish_task.") ||
+    text.startsWith("The orchestrator server restarted while you were working,") ||
+    (text.startsWith("Task: ") && text.includes("\n\nThis is an unattended TASK started from a node in the project "))
+  ) {
+    return "system";
+  }
+  if (chat.pc_task && e.seq === firstUserSeq && !e.images?.length && !e.files?.length) {
+    return "other_agent";
+  }
+  return "person";
+}
 const DECIDED: Record<string, TKey> = {
   allow: "agent.permission.decided.allow",
   allow_session: "agent.permission.decided.allow_session",
@@ -1825,6 +1851,9 @@ export function ChatView({
   const uiLang = useLangStore((s) => s.lang);
   const { events, connected } = useChatEvents(chat.id);
   const isNodeId = useKnownNodeIds(events.flatMap((e) => (e.type === "text" || e.type === "user" ? [e.text] : [])));
+  const firstUserSeq = useMemo(() => events.find((ev) => ev.type === "user")?.seq ?? null, [events]);
+  const renderTextWithNodeLinks = (text: string) =>
+    linkNodeIds(text, isNodeId) !== text ? <ChatMarkdown text={text} isNodeId={isNodeId} /> : text;
   const [draft, setDraft] = useState("");
   const [listening, setListening] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(() => localStorage.getItem(AUTO_SPEAK_KEY) === "1");
@@ -2053,27 +2082,38 @@ export function ChatView({
     }
   };
 
-  const decisions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const e of events) if (e.type === "permission_decision") map.set(e.request_id, e.decision);
-    return map;
+  const { decisions: decisionsBySeq, questionAnswers: questionAnswersBySeq } = useMemo(() => {
+    const decisions = new Map<number, string>();
+    const questionAnswers = new Map<number, Record<string, string> | "cancelled">();
+    const openPerms = new Map<string, number[]>();
+    const openQuestions = new Map<string, number[]>();
+    for (const e of events) {
+      if (e.type === "permission_request") {
+        const list = openPerms.get(e.request_id);
+        if (list) list.push(e.seq);
+        else openPerms.set(e.request_id, [e.seq]);
+      } else if (e.type === "ask_user_question") {
+        const list = openQuestions.get(e.request_id);
+        if (list) list.push(e.seq);
+        else openQuestions.set(e.request_id, [e.seq]);
+      } else if (e.type === "permission_decision") {
+        const permSeq = openPerms.get(e.request_id)?.shift();
+        if (permSeq !== undefined) {
+          decisions.set(permSeq, e.decision);
+        } else if (e.decision === "cancelled") {
+          const qSeq = openQuestions.get(e.request_id)?.shift();
+          if (qSeq !== undefined) questionAnswers.set(qSeq, "cancelled");
+        }
+      } else if (e.type === "ask_user_answer") {
+        const qSeq = openQuestions.get(e.request_id)?.shift();
+        if (qSeq !== undefined) questionAnswers.set(qSeq, e.answers);
+      }
+    }
+    return { decisions, questionAnswers };
   }, [events]);
 
   const decide = (requestId: string, decision: PermissionDecision) =>
     agentChatsApi.decide(chat.id, requestId, decision).then(onChanged, (err) => alert(err instanceof Error ? err.message : String(err)));
-
-  // "cancelled" shares the generic permission_decision event (the turn-end
-  // cleanup in runner.py doesn't know which kind of question a pending
-  // request_id was) -- the !map.has guard just means a real answer, which
-  // can't coexist with a cancellation for the same request_id, always wins.
-  const questionAnswers = useMemo(() => {
-    const map = new Map<string, Record<string, string> | "cancelled">();
-    for (const e of events) {
-      if (e.type === "ask_user_answer") map.set(e.request_id, e.answers);
-      else if (e.type === "permission_decision" && e.decision === "cancelled" && !map.has(e.request_id)) map.set(e.request_id, "cancelled");
-    }
-    return map;
-  }, [events]);
 
   const answerQuestion = (requestId: string, answers: Record<string, string>) =>
     agentChatsApi.answerQuestion(chat.id, requestId, answers).then(onChanged, (err) => alert(err instanceof Error ? err.message : String(err)));
@@ -2817,15 +2857,27 @@ export function ChatView({
         {events.map((e) => {
           switch (e.type) {
             case "user": {
-              if (e.origin === "agent") {
+              const origin = effectiveUserOrigin(e, chat, firstUserSeq);
+              if (origin === "agent") {
                 return (
                   <div key={e.seq} className="agent-msg agent-msg-report">
                     <div className="agent-meta">🤖 {t("agent.reportFromAgent")}</div>
-                    {e.text}
+                    {renderTextWithNodeLinks(e.text)}
                   </div>
                 );
               }
-              if (e.origin === "handoff") {
+              if (origin === "other_agent") {
+                return (
+                  <div key={e.seq} className="agent-msg agent-msg-other-agent">
+                    <div className="agent-meta">
+                      🤖 {t("agent.fromOtherAgent")}
+                      {e.from_chat_title ? ` · ${e.from_chat_title}` : ""}
+                    </div>
+                    {renderTextWithNodeLinks(e.text)}
+                  </div>
+                );
+              }
+              if (origin === "handoff") {
                 return (
                   <details key={e.seq} className="agent-msg agent-msg-handoff" open={false}>
                     <summary className="agent-handoff-summary">
@@ -2835,10 +2887,11 @@ export function ChatView({
                   </details>
                 );
               }
-              if (e.origin === "system") {
+              if (origin === "system") {
                 return (
                   <div key={e.seq} className="agent-msg agent-msg-system">
-                    {e.text}
+                    <div className="agent-meta">⚙️ {t("agent.systemMessage")}</div>
+                    {renderTextWithNodeLinks(e.text)}
                   </div>
                 );
               }
@@ -2851,13 +2904,7 @@ export function ChatView({
                   {e.files?.map((f, i) => (
                     <div key={i} className="agent-file-chip">📎 {f.name} · {formatSize(f.size)}</div>
                   ))}
-                  {linkNodeIds(own, isNodeId) !== own ? (
-                    // Service messages ("[orchestrator] Node ... finished") carry
-                    // a node:<id> link; renderMarkdown escapes before it formats.
-                    <ChatMarkdown text={own} isNodeId={isNodeId} />
-                  ) : (
-                    own
-                  )}
+                  {renderTextWithNodeLinks(own)}
                   {notes.map((n, i) => (
                     <details key={i} className="agent-picture-note">
                       <summary>🖥 {t("agent.pictureNote")}</summary>
@@ -2892,6 +2939,14 @@ export function ChatView({
                 </div>
               );
             case "text":
+              if (e.origin === "system") {
+                return (
+                  <div key={e.seq} className="agent-msg agent-msg-system">
+                    <div className="agent-meta">⚙️ {t("agent.systemMessage")}</div>
+                    {renderTextWithNodeLinks(e.text)}
+                  </div>
+                );
+              }
               return (
                 <div key={e.seq} className="agent-msg agent-msg-assistant">
                   <ChatMarkdown text={e.text} isNodeId={isNodeId} />
@@ -2967,7 +3022,7 @@ export function ChatView({
               );
             }
             case "permission_request": {
-              const decision = decisions.get(e.request_id);
+              const decision = decisionsBySeq.get(e.seq);
               const { summary, detail } = describeRequest(e.input, e.description);
               return (
                 <div key={e.seq} className={cx("agent-permission", !decision && "pending")}>
@@ -2998,7 +3053,7 @@ export function ChatView({
             case "permission_decision":
               return null;
             case "ask_user_question": {
-              const resolved = questionAnswers.get(e.request_id);
+              const resolved = questionAnswersBySeq.get(e.seq);
               return (
                 <div key={e.seq} className={cx("agent-permission", "agent-question-card", !resolved && "pending")}>
                   <strong>{t("agent.permission.asks", { tool: "AskUserQuestion" })}</strong>

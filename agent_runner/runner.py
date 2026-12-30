@@ -1144,7 +1144,7 @@ async def run_turn(chat: Chat, text: str, images: list[str] = (), *, resumed: pc
     else:
         chat.meta.pop("quota_empty_resumes", None)
         chat.meta.pop("quota_reset_at", None)
-        if chat.meta["kind"] == "dev" and chat.turn_origin == "person":
+        if chat.meta["kind"] == "dev" and chat.turn_origin != "agent":
             await attach_local_deliverables(chat)
         await chat.set_status("idle")
         await drain_queue(chat)
@@ -1956,6 +1956,11 @@ async def post_message(request: Request):
     if not text and not images and not files:
         return JSONResponse({"detail": "Empty message"}, status_code=400)
     task_update = bool(body.get("task_update"))
+    raw_origin = body.get("origin")
+    origin = raw_origin if raw_origin in ("person", "system", "other_agent") else ("system" if task_update else "person")
+    from_chat = (body.get("from_chat") or "").strip() or None if origin != "person" else None
+    from_chat_title = (body.get("from_chat_title") or "").strip() or None if origin != "person" else None
+    origin_meta = _origin_meta(origin, from_chat, from_chat_title)
     if task_update:
         previous = chat.meta.get("task_prompt_digest")
         if previous is None:
@@ -1995,8 +2000,8 @@ async def post_message(request: Request):
     if not task_update and busy and text and not names and not saved and chat.meta.get("status") == "running" and chat.proc is not None:
         # Plain text can reach the agent between its tool calls; pictures and
         # files can't (the CLIs take them only at the start of a turn).
-        if await provider_of(chat).inject(chat, chat.proc, text):
-            await chat.emit({"type": "user", "text": text, "injected": True})
+        if await provider_of(chat).inject(chat, chat.proc, text, origin_meta or None):
+            await chat.emit({"type": "user", "text": text, "injected": True, **origin_meta})
             return JSONResponse(public_meta(chat), status_code=202)
     quota_paused = chat.meta.get("status") == "error" and chat.meta.get("quota_reset_at") is not None
     if task_update:
@@ -2005,6 +2010,7 @@ async def post_message(request: Request):
     if busy or (task_update and quota_paused):
         chat.meta.setdefault("queue", []).append(
             {"id": uuid.uuid4().hex[:8], "text": text, "images": names, "files": saved, "ts": now(),
+             **origin_meta,
              **({"task_update": True} if task_update else {})})
         chat.save_meta()
         await chat.emit({"type": "queue", "count": len(chat.meta["queue"])})
@@ -2017,7 +2023,7 @@ async def post_message(request: Request):
             chat.save_meta()
             await chat.emit({"type": "queue", "count": len(chat.meta["queue"])})
             text = "\n\n".join([text, *updates])
-    await start_turn(chat, text, names, saved)
+    await start_turn(chat, text, names, saved, origin=origin, from_chat=from_chat, from_chat_title=from_chat_title)
     return JSONResponse({**public_meta(chat), "task_updated": True} if task_update else public_meta(chat), status_code=202)
 
 
@@ -2057,14 +2063,26 @@ def release_lease(chat: Chat) -> None:
         asyncio.create_task(wake_waiters(chat, waiting))
 
 
-async def deliver(chat: Chat, text: str) -> None:
-    """Put a system message in front of a chat: into the turn if it is running,
-    else as the next turn."""
+def _origin_meta(origin: str, from_chat: str | None = None, from_chat_title: str | None = None) -> dict:
+    if origin == "person":
+        return {}
+    return {
+        "origin": origin,
+        **({"from_chat": from_chat} if from_chat else {}),
+        **({"from_chat_title": from_chat_title} if from_chat_title else {}),
+    }
+
+
+async def deliver(chat: Chat, text: str, *, origin: str = "system",
+                  from_chat: str | None = None, from_chat_title: str | None = None) -> None:
+    """Put a system or cross-agent message in front of a chat: into the turn if
+    it is running, else as the next turn."""
+    extra = _origin_meta(origin, from_chat, from_chat_title)
     if chat.meta.get("status") in BUSY and chat.proc is not None:
-        if await provider_of(chat).inject(chat, chat.proc, text):
-            await chat.emit({"type": "user", "text": text, "injected": True, "origin": "system"})
+        if await provider_of(chat).inject(chat, chat.proc, text, extra or None):
+            await chat.emit({"type": "user", "text": text, "injected": True, **extra})
             return
-    chat.meta.setdefault("queue", []).append({"id": uuid.uuid4().hex[:8], "text": text, "images": [], "files": [], "ts": now()})
+    chat.meta.setdefault("queue", []).append({"id": uuid.uuid4().hex[:8], "text": text, "images": [], "files": [], "ts": now(), **extra})
     chat.save_meta()
     if chat.meta.get("status") not in BUSY:
         await drain_queue(chat)
@@ -2080,7 +2098,10 @@ async def wake_waiters(done: Chat, waiting: list[str]) -> None:
             await deliver(chat, text)
 
 
-async def start_turn(chat: Chat, text: str, names: list[str], saved: list[dict], *, origin: str = "person") -> None:
+async def start_turn(chat: Chat, text: str, names: list[str], saved: list[dict], *,
+                     origin: str = "person", from_chat: str | None = None,
+                     from_chat_title: str | None = None) -> None:
+    origin_meta = _origin_meta(origin, from_chat, from_chat_title)
     cancel_quota_resume(chat.id)
     if chat.meta.pop("quota_reset_at", None) is not None:
         chat.save_meta()
@@ -2094,13 +2115,13 @@ async def start_turn(chat: Chat, text: str, names: list[str], saved: list[dict],
             lease.wait(chat.id)
             chat.meta.setdefault("queue", []).insert(
                 0, {"id": uuid.uuid4().hex[:8], "text": text, "images": names, "files": saved, "ts": now(),
-                    **({"origin": origin} if origin != "person" else {})})
+                    **origin_meta})
             chat.save_meta()
             await chat.emit({"type": "queue", "count": len(chat.meta["queue"])})
             return
     chat.meta["done"] = False
     await chat.emit({"type": "user", "text": text,
-                     **({"origin": origin} if origin != "person" else {}),
+                     **origin_meta,
                      **({"images": names} if names else {}),
                      **({"files": [{"name": f["name"], "size": f["size"]} for f in saved]} if saved else {})})
     await chat.set_status("running")
@@ -2126,8 +2147,25 @@ async def drain_queue(chat: Chat) -> bool:
     chat.save_meta()
     await chat.emit({"type": "queue", "count": 0})
     text = "\n\n".join(q["text"] for q in queue if q["text"])
-    origin = "system" if all(q.get("origin") == "system" for q in queue) else "person"
-    await start_turn(chat, text, [n for q in queue for n in q["images"]], [f for q in queue for f in q["files"]], origin=origin)
+    origins = [q.get("origin") or "person" for q in queue]
+    if "person" in origins:
+        origin = "person"
+    elif "other_agent" in origins:
+        origin = "other_agent"
+    else:
+        origin = "system"
+    from_chat = from_chat_title = None
+    if origin == "other_agent":
+        other_items = [q for q in queue if q.get("origin") == "other_agent"]
+        chat_ids = {q.get("from_chat") for q in other_items if q.get("from_chat")}
+        if len(chat_ids) == 1:
+            from_chat = next(iter(chat_ids))
+            from_chat_title = next((q.get("from_chat_title") for q in other_items if q.get("from_chat_title")), None)
+        elif len(other_items) == 1:
+            from_chat = other_items[0].get("from_chat")
+            from_chat_title = other_items[0].get("from_chat_title")
+    await start_turn(chat, text, [n for q in queue for n in q["images"]], [f for q in queue for f in q["files"]],
+                     origin=origin, from_chat=from_chat, from_chat_title=from_chat_title)
     return True
 
 
@@ -3031,7 +3069,7 @@ async def pc_task_result(request: Request):
         return JSONResponse({"detail": f"Not accepted: {exc}"}, status_code=400)
     asker = chats.get(chat.meta["pc_task"].get("from_chat") or "")
     if asker:
-        await deliver(asker, text)
+        await deliver(asker, text, origin="other_agent", from_chat=chat.id, from_chat_title=chat.meta.get("title") or chat.id)
     await chat.emit({"type": "text", "origin": "system", "text": "The code was sent back to the agent that asked." if asker
                      else f"The code was sent back: {chat.meta['pc_task']['results'][-1]['dir']}"})
     return JSONResponse({"ok": True, "delivered": bool(asker)})
@@ -3191,7 +3229,7 @@ async def create_pc_task(request: Request):
             return JSONResponse({"detail": err}, status_code=code)
     (chat.dir / "task.zip").write_bytes(raw)
     chat.save_meta()
-    await start_turn(chat, brief, [], [])
+    await start_turn(chat, brief, [], [], origin="other_agent", from_chat=asker.id, from_chat_title=asker.meta.get("title") or asker.id)
     return JSONResponse(public_meta(chat), status_code=201)
 
 

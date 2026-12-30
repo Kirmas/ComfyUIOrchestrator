@@ -151,7 +151,7 @@ async def revise_agent_task(chat_id: str, project_name: str, inputs: dict) -> bo
     if not meta or not meta.get("supports_task_updates"):
         return False
     result = await _api("POST", f"/api/agent-chats/{chat_id}/messages", {
-        "text": build_task_prompt(chat_id, project_name, inputs), "task_update": True,
+        "text": build_task_prompt(chat_id, project_name, inputs), "task_update": True, "origin": "system",
     })
     return bool(result and result.get("task_updated"))
 
@@ -242,7 +242,7 @@ class AgentTaskBackend:
             cancel_notice = power_manager.pop_pending_task_notice(state.node_id)
             if cancel_notice:
                 prompt_text = f"{cancel_notice}\n\n{prompt_text}"
-            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": prompt_text})
+            await _api("POST", f"/api/agent-chats/{chat_id}/messages", {"text": prompt_text, "origin": "system"})
         except BaseException:  # incl. a cancel arriving mid-submit: don't leave an orphan chat behind
             TASKS.pop(chat_id, None)
             await self._try(_api("DELETE", f"/api/agent-chats/{chat_id}"))
@@ -328,7 +328,7 @@ class AgentTaskBackend:
                                 'asset_ids=[the assets that are your result], message="...") -- or with asset_ids=[] and '
                                 'the reason if you could not do it.'
                             )
-                        await self._try(_api("POST", f"/api/agent-chats/{state.task_id}/messages", {"text": nudge}))
+                        await self._try(_api("POST", f"/api/agent-chats/{state.task_id}/messages", {"text": nudge, "origin": "system"}))
                         continue
                     if status == "error":
                         self._fail(state, "the agent's chat ended as 'error' without finishing the task")

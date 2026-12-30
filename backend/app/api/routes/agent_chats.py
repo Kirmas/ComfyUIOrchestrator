@@ -21,6 +21,7 @@ import base64
 import json
 import re
 import uuid
+from typing import Literal
 from urllib.parse import quote
 
 import httpx
@@ -150,6 +151,9 @@ class AgentMessage(BaseModel):
     images: list[AgentImage] = []
     files: list[AgentFile] = []
     task_update: bool = False
+    origin: Literal["person", "system", "other_agent"] | None = None
+    from_chat: str | None = None
+    from_chat_title: str | None = None
 
 
 class AgentTtsRequest(BaseModel):
@@ -492,7 +496,7 @@ async def delete_chat(chat_id: str):
 @router.post("/{chat_id}/messages")
 async def post_message(chat_id: str, payload: AgentMessage):
     # Files can be tens of MB: longer than the usual 30 s to hand them over.
-    body = payload.model_dump()
+    body = payload.model_dump(exclude_none=True)
     body["text"] = await power_manager.on_chat_message(chat_id, payload.text, task_update=payload.task_update)
     return await _call("POST", f"/chats/{chat_id}/messages", json=body, timeout=httpx.Timeout(600.0))
 
