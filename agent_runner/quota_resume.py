@@ -141,7 +141,7 @@ _WALL_CLOCK_RE = re.compile(
 )
 
 
-def _resolve_tz(tz_name: str | None, now_ts: float):
+def _resolve_tz(tz_name: str | None, now_ts: float, utc_offset_minutes: int | None):
     if tz_name:
         cleaned = tz_name.strip()
         if cleaned.upper() in ("UTC", "GMT", "Z"):
@@ -150,10 +150,14 @@ def _resolve_tz(tz_name: str | None, now_ts: float):
             return ZoneInfo(cleaned)
         except ZoneInfoNotFoundError:
             pass
+    if type(utc_offset_minutes) is int and -1440 < utc_offset_minutes < 1440:
+        return timezone(timedelta(minutes=utc_offset_minutes))
     return datetime.fromtimestamp(now_ts).astimezone().tzinfo or timezone.utc
 
 
-def parse_reset_from_text(text: str, now_ts: float | None = None) -> tuple[float | None, bool]:
+def parse_reset_from_text(
+    text: str, now_ts: float | None = None, *, utc_offset_minutes: int | None = None
+) -> tuple[float | None, bool]:
     """Extract `(resets_at_epoch, is_exact)` from a CLI error message.
     Returns `(None, False)` if the text carries no recognizable reset time."""
     if now_ts is None:
@@ -212,7 +216,7 @@ def parse_reset_from_text(text: str, now_ts: float | None = None) -> tuple[float
         if minute > 59 or second > 59:
             continue
 
-        tz = _resolve_tz(tz_paren or tz_bare, now_ts)
+        tz = _resolve_tz(tz_paren or tz_bare, now_ts, utc_offset_minutes)
         now_dt = datetime.fromtimestamp(now_ts, tz=tz)
 
         if month is not None and day_str is not None:
@@ -330,6 +334,7 @@ def resolve_quota_resume_at(
     limits_data: dict | None = None,
     pools: dict[str, str] | None = None,
     now_ts: float | None = None,
+    *, utc_offset_minutes: int | None = None,
 ) -> float | None:
     """Compute the unix timestamp at which a quota-limited chat should resume,
     including safety buffer, or None if `error_text` is not a recoverable quota
@@ -339,7 +344,7 @@ def resolve_quota_resume_at(
     if not is_quota_limit_error(provider_id, error_text):
         return None
 
-    text_ts, text_exact = parse_reset_from_text(error_text, now_ts=now_ts)
+    text_ts, text_exact = parse_reset_from_text(error_text, now_ts=now_ts, utc_offset_minutes=utc_offset_minutes)
     lim_ts = exhausted_window_reset(provider_id, model_id, limits_data, pools=pools, now_ts=now_ts)
 
     text_resume = (text_ts + (EXACT_RESET_BUFFER_S if text_exact else ROUNDED_RESET_BUFFER_S)) if text_ts is not None else None

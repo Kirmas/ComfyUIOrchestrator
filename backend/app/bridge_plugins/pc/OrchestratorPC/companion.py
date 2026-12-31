@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
@@ -362,6 +363,10 @@ class Turn:
                 except queue.Empty:
                     break
             seq += 1
+            if seq == 1 or "exit" in batch:
+                offset = datetime.now().astimezone().utcoffset()
+                if offset is not None:
+                    batch["utc_offset_minutes"] = int(offset.total_seconds() / 60)
             if not self._post(seq, batch) or "exit" in batch:
                 return
 

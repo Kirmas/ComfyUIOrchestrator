@@ -412,6 +412,13 @@ class Chat:
 chats: dict[str, Chat] = {}
 
 
+def _quota_source(chat: Chat) -> dict:
+    # A PC CLI uses its own clock and account, independent of server limits.
+    if chat.meta.get("kind") == "pc":
+        return {"limits_data": None, "utc_offset_minutes": chat.meta.get("pc_utc_offset_minutes")}
+    return {"limits_data": limits.data, "pools": handoff_config.limits.get("pools")}
+
+
 def _backfill_quota_reset_at(chat: Chat) -> None:
     """Populate `quota_reset_at` for chats that errored out on a quota limit
     before this field existed, evaluating relative/clock strings at the error
@@ -429,7 +436,6 @@ def _backfill_quota_reset_at(chat: Chat) -> None:
         return
     provider = provider_of(chat)
     model_id = provider.model_for(chat.meta)
-    pools = handoff_config.limits.get("pools")
     for raw in reversed(tail):
         if not raw.strip():
             continue
@@ -445,7 +451,7 @@ def _backfill_quota_reset_at(chat: Chat) -> None:
         if ev.get("type") in ("error", "text") and quota_resume.is_quota_limit_error(provider.id, txt):
             ev_ts = float(ev.get("ts") or now())
             resume_at = quota_resume.resolve_quota_resume_at(
-                provider.id, model_id, txt, limits.data, pools=pools, now_ts=ev_ts
+                provider.id, model_id, txt, now_ts=ev_ts, **_quota_source(chat)
             )
             if resume_at is not None:
                 chat.meta["quota_reset_at"] = resume_at
@@ -1190,18 +1196,19 @@ async def prepare_quota_resume(chat: Chat, err_text: str) -> float | None:
         chat.meta.pop("quota_reset_at", None)
         return None
     model_id = provider.model_for(chat.meta)
-    pools = handoff_config.limits.get("pools")
-    _, text_exact = quota_resume.parse_reset_from_text(err_text)
-    have_exact = text_exact or (
-        quota_resume.exhausted_window_reset(provider.id, model_id, limits.data, pools=pools) is not None
-    )
-    if not have_exact and provider.available:
-        try:
-            await asyncio.wait_for(provider.probe_limits(), timeout=10)
-        except Exception:  # noqa: BLE001 -- best-effort; text/fallback still works
-            pass
+    if chat.meta.get("kind") != "pc":
+        pools = handoff_config.limits.get("pools")
+        _, text_exact = quota_resume.parse_reset_from_text(err_text)
+        have_exact = text_exact or (
+            quota_resume.exhausted_window_reset(provider.id, model_id, limits.data, pools=pools) is not None
+        )
+        if not have_exact and provider.available:
+            try:
+                await asyncio.wait_for(provider.probe_limits(), timeout=10)
+            except Exception:  # noqa: BLE001 -- best-effort; text/fallback still works
+                pass
     resume_at = quota_resume.resolve_quota_resume_at(
-        provider.id, model_id, err_text, limits.data, pools=pools
+        provider.id, model_id, err_text, **_quota_source(chat)
     )
     if resume_at is None:
         chat.meta.pop("quota_reset_at", None)
@@ -3025,6 +3032,11 @@ async def pc_output(request: Request):
     if not run:
         return JSONResponse(GONE, status_code=404)
     body = await request.json()
+    offset = body.get("utc_offset_minutes")
+    if type(offset) is int and -1440 < offset < 1440 and (chat := chats.get(run.chat_id)):
+        if chat.meta.get("pc_utc_offset_minutes") != offset:
+            chat.meta["pc_utc_offset_minutes"] = offset
+            chat.save_meta()
     if body.get("tail") and (chat := chats.get(run.chat_id)):  # before the PC compares again
         chat.meta["desktop_seen"] = body["tail"]
         if body.get("held") and not chat.meta.get("desktop_told"):

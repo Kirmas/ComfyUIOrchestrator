@@ -250,6 +250,31 @@ class RunnerQuotaAutoResumeTests(unittest.IsolatedAsyncioTestCase):
         runner.chats[cid] = chat
         return chat
 
+    async def test_pc_clock_and_account_are_independent_of_server(self):
+        chat = self._make_chat()
+        chat.meta["kind"] = "pc"
+        request = MagicMock()
+        request.json = AsyncMock(return_value={"seq": 1, "utc_offset_minutes": 120})
+        run = MagicMock(chat_id=chat.id)
+        with patch.object(runner, "_pc_run", return_value=run), patch.dict(runner.pc_link.procs, {run.id: MagicMock()}):
+            await runner.pc_output(request)
+        now = datetime(2026, 12, 31, 19, 0, tzinfo=timezone.utc).timestamp()
+        error = "You've hit your usage limit. Try again at 9:05 PM."
+        server = {"codex": {"windows": [{"id": "five_hour", "utilization": 1, "resets_at": now + 7200}]}}
+        with patch.object(runner.limits, "data", server), patch.object(quota_resume.time, "time", return_value=now):
+            self.assertEqual(await runner.prepare_quota_resume(chat, error), now + 300 + 65)
+        chat.meta.pop("quota_reset_at")
+        (chat.dir / "events.jsonl").write_text(json.dumps({"type": "error", "ts": now, "text": error}))
+        runner._backfill_quota_reset_at(chat)
+        self.assertEqual(chat.meta["quota_reset_at"], now + 300 + 65)
+
+    def test_pc_midnight_and_explicit_timezone(self):
+        now = datetime(2026, 12, 31, 21, 59, tzinfo=timezone.utc).timestamp()
+        parse = quota_resume.parse_reset_from_text
+        self.assertEqual(parse("try again at 12:05 AM", now, utc_offset_minutes=120), (now + 360, False))
+        self.assertEqual(parse("resets 10:05pm (UTC)", now, utc_offset_minutes=120), (now + 360, False))
+        self.assertEqual(parse("resets in 6m", now, utc_offset_minutes=-300), (now + 360, True))
+
     async def test_multi_reset_overnight_keeps_checkbox_on_and_sends_english_prompt(self):
         # Simulates hitting a limit at midnight AND again at 5 AM: auto_resume_on_reset
         # stays True after firing so subsequent resets also resume automatically.
