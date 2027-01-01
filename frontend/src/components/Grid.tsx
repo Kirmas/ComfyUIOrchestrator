@@ -1519,80 +1519,75 @@ export function Grid({ projectId }: { projectId: string }) {
           its own containing block instead of the real viewport/scroll
           container, breaking position: sticky. Mouse wheel over the canvas
           zooms (onBackgroundPointerDown's pan took over plain scrolling). */}
-      <div className="zoom-indicator">
-        {t("grid.zoom")} {zoomIndex > 2 ? `+${zoomIndex - 2}` : zoomIndex - 2} ({Math.round(zoomScale * 100)}%)
-        <button onClick={() => setZoomIndex(2)} title={t("grid.resetZoomTitle")} disabled={zoomIndex === 2}>
-          {t("common.reset")}
-        </button>
-        <button
-          onClick={() => void toggleAssetOnlyView()}
-          title={t("grid.assetOnlyViewTitle")}
-          className={cx(assetOnlyView && "active")}
-        >
-          {t("grid.assetOnlyView")}
-        </button>
-        {dashboardId && (
-          <button type="button" onClick={() => window.location.assign(dashboardsApi.downloadUrl(dashboardId))}>
-            {t("grid.saveContainer")}
+      <div className="grid-toolbar">
+        <div className="zoom-indicator">
+          {t("grid.zoom")} {zoomIndex > 2 ? `+${zoomIndex - 2}` : zoomIndex - 2} ({Math.round(zoomScale * 100)}%)
+          <button onClick={() => setZoomIndex(2)} title={t("grid.resetZoomTitle")} disabled={zoomIndex === 2}>
+            {t("common.reset")}
           </button>
+          <button
+            onClick={() => void toggleAssetOnlyView()}
+            title={t("grid.assetOnlyViewTitle")}
+            className={cx(assetOnlyView && "active")}
+          >
+            {t("grid.assetOnlyView")}
+          </button>
+          {dashboardId && (
+            <button type="button" onClick={() => window.location.assign(dashboardsApi.downloadUrl(dashboardId))}>
+              {t("grid.saveContainer")}
+            </button>
+          )}
+        </div>
+        {navStack.length > 1 && (
+          <div className="subgraph-breadcrumb">
+            {navStack.map((entry, i) => (
+              <Fragment key={`${entry.dashboardId ?? "root"}-${i}`}>
+                {i > 0 && <span className="crumb-sep">›</span>}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void leaveDashboard(i).catch((err) => {
+                      if (!isAbortError(err)) console.error("Failed to leave subgraph:", err);
+                    })
+                  }
+                  disabled={i === navStack.length - 1}
+                  title={t("subgraph.openTitle")}
+                >
+                  {i === 0 ? t("subgraph.mainGrid") : entry.name || t("subgraph.untitled")}
+                </button>
+              </Fragment>
+            ))}
+          </div>
+        )}
+        {moveSelection.size > 0 && (
+          <div className="track-move-bar">
+            <span>{t("grid.tracksSelected", { n: moveSelection.size })}</span>
+            {moveDestinations.length === 0 && <span className="hint">{t("grid.noMoveDestinations")}</span>}
+            {moveDestinations.map((d) => (
+              <button key={d.id ?? "root"} className="primary" onClick={() => void moveSelectedTracks(d.id)}>
+                → {d.label}
+              </button>
+            ))}
+            <button onClick={() => setMoveSelection(new Set())}>{t("common.cancel")}</button>
+          </div>
+        )}
+        {selectedNodeIds.size > 0 && (
+          <div className="selection-bar">
+            {selectedNodeIds.size === 1
+              ? t("grid.selectedOne", { n: selectedNodeIds.size })
+              : t("grid.selectedMany", { n: selectedNodeIds.size })}
+            <button onClick={commentOnSelection} title={t("grid.addCommentTitle")}>
+              {t("grid.addComment")}
+            </button>
+            <button onClick={attachSelectionToAgent} title={t("agentDock.attachSelectionTitle")}>
+              💬 {t("agentDock.attachSelection")}
+            </button>
+            <button onClick={() => setSelectedNodeIds(new Set())} title={t("grid.clearSelectionTitle")}>
+              {t("common.clearLower")}
+            </button>
+          </div>
         )}
       </div>
-      {/* Only shown once you're actually inside something. Sibling of the
-          scaled wrapper for the same containing-block reason as .zoom-indicator.
-          Each crumb jumps straight to that depth rather than stepping out one
-          level at a time. */}
-      {navStack.length > 1 && (
-        <div className="subgraph-breadcrumb">
-          {navStack.map((entry, i) => (
-            <Fragment key={`${entry.dashboardId ?? "root"}-${i}`}>
-              {i > 0 && <span className="crumb-sep">›</span>}
-              <button
-                type="button"
-                onClick={() =>
-                  void leaveDashboard(i).catch((err) => {
-                    if (!isAbortError(err)) console.error("Failed to leave subgraph:", err);
-                  })
-                }
-                disabled={i === navStack.length - 1}
-                title={t("subgraph.openTitle")}
-              >
-                {i === 0 ? t("subgraph.mainGrid") : entry.name || t("subgraph.untitled")}
-              </button>
-            </Fragment>
-          ))}
-        </div>
-      )}
-      {moveSelection.size > 0 && (
-        <div className="track-move-bar">
-          <span>{t("grid.tracksSelected", { n: moveSelection.size })}</span>
-          {moveDestinations.length === 0 && <span className="hint">{t("grid.noMoveDestinations")}</span>}
-          {moveDestinations.map((d) => (
-            <button key={d.id ?? "root"} className="primary" onClick={() => void moveSelectedTracks(d.id)}>
-              → {d.label}
-            </button>
-          ))}
-          <button onClick={() => setMoveSelection(new Set())}>{t("common.cancel")}</button>
-        </div>
-      )}
-      {selectedNodeIds.size > 0 && (
-        // Same reasoning as .zoom-indicator above: a sibling of the scaled
-        // wrapper, so its position: sticky isn't captured by the zoom
-        // transform's containing block.
-        <div className="selection-bar">
-          {selectedNodeIds.size === 1
-            ? t("grid.selectedOne", { n: selectedNodeIds.size })
-            : t("grid.selectedMany", { n: selectedNodeIds.size })}
-          <button onClick={commentOnSelection} title={t("grid.addCommentTitle")}>
-            {t("grid.addComment")}
-          </button>
-          <button onClick={attachSelectionToAgent} title={t("agentDock.attachSelectionTitle")}>
-            💬 {t("agentDock.attachSelection")}
-          </button>
-          <button onClick={() => setSelectedNodeIds(new Set())} title={t("grid.clearSelectionTitle")}>
-            {t("common.clearLower")}
-          </button>
-        </div>
-      )}
       {/* A sibling of the scaled grid-wrapper, not a descendant -- its path
           coordinates are already computed in real (post-transform) pixels
           via getBoundingClientRect (see ArrowsOverlay), so nesting it inside
